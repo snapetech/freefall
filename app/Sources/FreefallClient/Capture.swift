@@ -193,8 +193,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var fullDisplay: DisplayGeometry
     var targetPID: pid_t?
     var lastRegionCheck: Double = 0
+    // Read and written on the capture queue. Rate and region updates share the stream.
+    private static let burstFPS = 12.0
+    private static let burstDuration = 0.5
+    private var burstUntil: Double = 0
+    private var burstExpiry: DispatchWorkItem?
+    private var burstApplied = false
+    private var ratePending = false
 
-    func configuration(for area: DisplayGeometry) -> SCStreamConfiguration {
+    func configuration(for area: DisplayGeometry, burst: Bool = false) -> SCStreamConfiguration {
         let cfg = SCStreamConfiguration()
         let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: options.maxEdge)
         cfg.width = w
@@ -202,11 +209,52 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if area != fullDisplay {
             cfg.sourceRect = CGRect(x: area.x - fullDisplay.x, y: area.y - fullDisplay.y, width: area.widthPt, height: area.heightPt)
         }
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFPS.rounded())))
+        let fps = burst ? Self.burstFPS : max(1, options.maxFPS.rounded())
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = true
         cfg.queueDepth = 3
         return cfg
+    }
+
+    /// Sample a repaint sooner after input. Encoding, change detection and
+    /// the existing capture scope still apply to every sample.
+    func burstAfterAction() {
+        guard options.maxFPS.rounded() < Self.burstFPS else { return }
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.burstUntil = self.clock.now() + Self.burstDuration
+            self.burstExpiry?.cancel()
+            let expire = DispatchWorkItem { [weak self] in self?.updateBurstRate() }
+            self.burstExpiry = expire
+            self.queue.asyncAfter(deadline: .now() + Self.burstDuration, execute: expire)
+            self.updateBurstRate()
+        }
+    }
+
+    private func updateBurstRate() {
+        guard !stopped, let stream, !regionPending, !ratePending else { return }
+        let active = clock.now() < burstUntil
+        guard active != burstApplied else { return }
+        ratePending = true
+        stream.updateConfiguration(configuration(for: display, burst: active)) { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                self.ratePending = false
+                guard !self.stopped else { return }
+                if let error {
+                    self.onLog?("capture rate update failed: \(error.localizedDescription)")
+                    // Retry restoration if ScreenCaptureKit refused to lower the rate.
+                    if !active {
+                        self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.updateBurstRate() }
+                    }
+                    return
+                }
+                self.burstApplied = active
+                // The burst may have expired or been extended while the change was in flight.
+                self.updateBurstRate()
+            }
+        }
     }
 
     /// The crop for `pid`: the bounding box of exactly the windows the mask
@@ -224,7 +272,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Follow the target app's windows (moved, resized, a dialog opened).
     /// Runs on the capture queue at most once a second.
     func refreshRegionIfDue() {
-        guard let pid = targetPID, let s = stream, !regionPending, clock.now() - lastRegionCheck >= 1 else { return }
+        guard let pid = targetPID, let s = stream, !regionPending, !ratePending,
+              clock.now() - lastRegionCheck >= 1 else { return }
         lastRegionCheck = clock.now()
         if let onLog {
             // Diagnostics: every change in the process's windows (any layer,
@@ -244,7 +293,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // only frames captured after the switch (and of the new size) are
         // used, so no frame is masked or mapped with the other geometry.
         regionPending = true
-        s.updateConfiguration(configuration(for: next)) { [weak self] error in
+        s.updateConfiguration(configuration(for: next, burst: burstApplied)) { [weak self] error in
             guard let self else { return }
             let applied = mach_absolute_time()
             self.queue.async {
@@ -254,6 +303,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.gate.reset()
                 }
                 self.regionPending = false
+                self.updateBurstRate()
             }
         }
     }

@@ -659,7 +659,8 @@ public final class Executor {
         return nil
     }
 
-    /// Return confirms and Escape cancels the focused element when it supports it.
+    /// Return confirms and Escape cancels the focused element (or its immediate
+    /// combo/search field wrapper, such as a browser address bar) when supported.
     func axPress(_ key: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
         guard let f = app.focused else { return nil }
         let action: String
@@ -668,10 +669,20 @@ public final class Executor {
         case "escape": action = kAXCancelAction
         default: return nil
         }
-        guard f.actions.contains(action) else { return nil }
-        let t = clock.now()
-        guard f.perform(action) else { return nil }
-        return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
+        let fieldWrapperRoles: Set<String> = ["AXComboBox", "AXSearchField", "AXTextField"]
+        var candidate: AXNode? = f
+        for step in 0...2 {
+            guard let node = candidate else { break }
+            if step > 0 && !fieldWrapperRoles.contains(node.role) { break }
+            if node.actions.contains(action) {
+                let t = clock.now()
+                if node.perform(action) {
+                    return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: node.summary, planned: planned)
+                }
+            }
+            candidate = node.parent
+        }
+        return nil
     }
 
     // MARK: - open "name"

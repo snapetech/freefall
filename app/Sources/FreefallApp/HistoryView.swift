@@ -77,7 +77,7 @@ struct HistoryView: View {
     func detail(_ t: TaskRecord) -> some View {
         let scale = max(1, t.steps.map(\.totalMs).max() ?? 1)
         let waited = t.steps.compactMap(\.waitedMs).reduce(0, +)
-        return ScrollView {
+        let scroll = ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(t.title).font(T.title).foregroundStyle(P.ink)
@@ -109,6 +109,13 @@ struct HistoryView: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        // A scroll view touching the top edge runs under the transparent title
+        // bar. One point above it (a zero-height view does not count) keeps
+        // the rows below the bar; the surface still fills the bar.
+        return VStack(spacing: 0) {
+            Color.clear.frame(height: 1)
+            scroll
         }
         .background(P.surface)
     }

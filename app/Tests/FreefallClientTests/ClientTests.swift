@@ -590,6 +590,29 @@ import Testing
         #expect(!s.busy && s.queue.isEmpty && s.inFlight == nil)
     }
 
+    @MainActor @Test func embedderCanRefuseACommandBeforeItRuns() async throws {
+        let s = ClientSession(config: SessionConfig())
+        var seen = [String]()
+        var outcomes = [String: ExecOutcome]()
+        s.approve = { cmd, command in
+            seen.append(cmd.cmd_id)
+            guard case .press(let keys) = command, keys.contains("cmd") else { return nil }
+            return "not allowed here"
+        }
+        s.events.commandDone = { cmd, out in outcomes[cmd.cmd_id] = out }
+        s.queue = [
+            WireCommand(cmdID: "refused", line: "press cmd+q", frameSeq: nil, mode: "dry-run"),
+            WireCommand(cmdID: "allowed", line: "press a", frameSeq: nil, mode: "dry-run")
+        ]
+        s.pump()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(seen == ["refused", "allowed"])
+        #expect(outcomes["refused"]?.ok == false)
+        #expect(outcomes["refused"]?.error == "refused: not allowed here")
+        #expect(outcomes["refused"]?.planned.isEmpty == true)
+        #expect(outcomes["allowed"]?.ok == true)
+    }
+
     @Test func dryRunPlansButPostsNothing() {
         let rec = RecordingPoster()
         let ex = Executor(mode: .dryRun, poster: rec)

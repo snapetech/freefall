@@ -44,24 +44,28 @@ struct SettingsView: View {
             }
             .navigationSplitViewColumnWidth(170)
         } detail: {
-            Group {
-                switch pane ?? .general {
-                case .general: general
-                case .models: models
-                case .safety: safety
-                case .privacy: privacy
-                case .shortcuts: shortcuts
-                case .voice: voice
-                case .about: about
-                }
-            }
-            .formStyle(.grouped)
-            .toggleStyle(CanopySwitch())
-            .safeAreaInset(edge: .top, spacing: 0) {
+            // The heading sits above the form, not over it: the form's scroll
+            // view starts below the heading, so rows never run beneath the
+            // heading or the transparent title bar above it.
+            VStack(spacing: 0) {
                 Text((pane ?? .general).rawValue).font(T.title).foregroundStyle(P.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20).padding(.top, 14)
+                Group {
+                    switch pane ?? .general {
+                    case .general: general
+                    case .models: models
+                    case .safety: safety
+                    case .privacy: privacy
+                    case .shortcuts: shortcuts
+                    case .voice: voice
+                    case .about: about
+                    }
+                }
+                .formStyle(.grouped)
+                .toggleStyle(CanopySwitch())
             }
+            .background(Color(nsColor: .controlBackgroundColor))  // the grouped form's own, up through the title bar
         }
         .tint(P.canopy)
         .frame(width: 700, height: 520)

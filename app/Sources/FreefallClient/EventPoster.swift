@@ -132,6 +132,18 @@ public final class CGEventPoster: EventPoster {
             guard let key = e.key, let stroke = downStrokes[key] ?? KeyboardLayout.shared.resolveStroke(key),
                 let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(stroke.code), keyDown: e.kind == .keyDown)
             else { throw PostError.createFailed(e.kind.rawValue) }
+            // Browsers (Firefox/Gecko, Chromium) inspect the event's Unicode
+            // character for unmodified Return/Tab when posted via postToPid.
+            if e.flags == 0 && stroke.flags == 0 {
+                let char: UniChar? = switch key {
+                case "return": 0x000D
+                case "tab": 0x0009
+                default: nil
+                }
+                if var u = char {
+                    ev.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
+                }
+            }
             tag(ev, flags: e.flags | stroke.flags)
             deliver(ev, target)
             downStrokes[key] = e.kind == .keyDown ? stroke : nil

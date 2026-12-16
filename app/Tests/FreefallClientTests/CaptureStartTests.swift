@@ -3,9 +3,24 @@ import Testing
 @testable import FreefallClient
 import FreefallCore
 
-/// No screen capture or system permission prompt. Only exercise the failure callback.
+/// No screen capture or system permission prompt.
 @MainActor
 @Suite struct CaptureStartTests {
+    @Test func burstsOnlyAfterSuccessfulRealInputThatCanChangeTheScreen() {
+        let background = InputMode.background.rawValue
+        let executed = ExecOutcome(ok: true, via: "ax-press")
+        let rejected = ExecOutcome(ok: false, error: "stale_target", via: "none")
+        let noop = ExecOutcome(ok: true, via: "noop")
+
+        #expect(ClientSession.shouldBurstCapture(after: .pressElement(n: 2), mode: background, outcome: executed))
+        #expect(ClientSession.shouldBurstCapture(after: .typeElement(n: 1, text: "Jev"), mode: background, outcome: executed))
+        #expect(!ClientSession.shouldBurstCapture(after: .pressElement(n: 2), mode: background, outcome: rejected))
+        #expect(!ClientSession.shouldBurstCapture(after: .pressElement(n: 2), mode: background, outcome: noop))
+        #expect(!ClientSession.shouldBurstCapture(after: .pressElement(n: 2), mode: InputMode.dryRun.rawValue, outcome: executed))
+        #expect(!ClientSession.shouldBurstCapture(after: .move(x: 10, y: 10), mode: background, outcome: executed))
+        #expect(!ClientSession.shouldBurstCapture(after: .scroll(x: 10, y: 10, dx: 0, dy: 0), mode: background, outcome: executed))
+    }
+
     @Test func reportsOneActionableErrorPerFailureAndAllowsRetry() {
         var config = SessionConfig()
         config.captureMode = .app

@@ -180,6 +180,12 @@ public final class ClientSession {
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
 
+    /// Lets an embedding app veto a command after it is parsed and right before
+    /// it runs (main thread). Return nil to run it, or a reason to refuse it: the
+    /// command is then acknowledged as failed with `refused: <reason>` and nothing
+    /// is posted. Runs in addition to the safety gate, never instead of it.
+    public var approve: (WireCommand, Command) -> String? = { _, _ in nil }
+
     /// For a drawing at a point: the window under it (the drawing follows it)
     /// and the password fields of the app to check (frames only). Tests
     /// replace it so they never read the real screen.
@@ -1103,6 +1109,10 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        if let reason = approve(cmd, command) {
+            finish(cmd, ExecOutcome(ok: false, error: "refused: \(reason)", via: "none"))
+            return
+        }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
             return
@@ -1152,7 +1162,7 @@ public final class ClientSession {
             let out = backend.execute(command, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
-                self.finish(cmd, out)
+                self.finish(cmd, out, action: command)
             }
         }
     }
@@ -1183,7 +1193,7 @@ public final class ClientSession {
                     return
                 }
                 if out.ok, command.isShow { self.show(command, mapping: mapping, outcome: out) }
-                self.finish(cmd, out)
+                self.finish(cmd, out, action: command)
             }
         }
     }
@@ -1197,8 +1207,24 @@ public final class ClientSession {
         return CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
     }
 
-    func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
+    static func shouldBurstCapture(after action: Command, mode: String?, outcome: ExecOutcome) -> Bool {
+        guard outcome.ok, outcome.via != "noop",
+              mode == InputMode.background.rawValue || mode == InputMode.drive.rawValue else { return false }
+        switch action {
+        case .click, .double, .drag, .type, .press, .pressElement, .typeElement, .focusElement, .open, .releaseMouse:
+            return true
+        case .scroll(_, _, let dx, let dy):
+            return dx != 0 || dy != 0
+        default:
+            return false
+        }
+    }
+
+    func finish(_ cmd: WireCommand, _ out: ExecOutcome, action: Command? = nil) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
+        if let action, Self.shouldBurstCapture(after: action, mode: cmd.mode, outcome: out) {
+            capturer?.burstAfterAction()
+        }
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
