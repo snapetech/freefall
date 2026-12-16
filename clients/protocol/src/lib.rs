@@ -402,6 +402,15 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    // v1 permits a single string or a chronological list of notes.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub notes: Value,
+}
+
+impl TaskUpdated {
+    pub fn latest_note(&self) -> Option<&str> {
+        self.notes.as_str().or_else(|| self.notes.as_array()?.last()?.as_str())
+    }
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

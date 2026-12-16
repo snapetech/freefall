@@ -196,7 +196,7 @@ pub fn run_with_output(
         Some(text) => {
             c.send_text(text)?;
             let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output)
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -230,6 +230,7 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -247,7 +248,19 @@ fn wait_for_task<T: Transport>(
         }
         if let Some(BrainEvent::TaskUpdated(t)) = event {
             match t.state.as_str() {
-                "done" => return Ok(()),
+                "done" => {
+                    // A planner can answer entirely in done "..." without a say event.
+                    if c.said.is_empty() {
+                        let summary = t.latest_note().unwrap_or_default().trim();
+                        let text: String = summary.chars().filter(|ch| !ch.is_control() || *ch == '\n').collect();
+                        if text.is_empty() || text == "done" {
+                            output("Task completed without a written reply.".into());
+                        } else {
+                            output(format!("result: {text}"));
+                        }
+                    }
+                    return Ok(());
+                }
                 "stopped" => return Err("task stopped".into()),
                 _ => {}
             }
@@ -296,7 +309,7 @@ mod tests {
             c.start(Duration::from_secs(1)).unwrap();
             c.capture_once().unwrap();
             for (i, state) in states.iter().enumerate() {
-                let task = json!({"task_id": 1, "state": state, "title": "test"});
+                let task = json!({"task_id": 1, "state": state, "title": "test", "notes": ["earlier", "A terminal"]});
                 brain
                     .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 2, &task))
                     .unwrap();
@@ -304,7 +317,15 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let mut lines = Vec::new();
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |line| {
+                lines.push(line)
+            });
+            if outcome.is_ok() {
+                assert_eq!(lines, ["result: A terminal"]);
+            } else {
+                assert!(lines.is_empty());
+            }
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
