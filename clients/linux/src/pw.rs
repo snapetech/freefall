@@ -52,8 +52,22 @@ struct Negotiated {
     size: [u32; 2],
 }
 
+fn has_visible_pixels(frame: &RawFrame) -> bool {
+    frame.data.chunks(frame.stride).take(frame.height as usize).any(|row| {
+        row.chunks_exact(4)
+            .take(frame.width as usize)
+            .any(|p| p[0] | p[1] | p[2] != 0)
+    })
+}
+
 impl Negotiated {
     fn publish(&mut self, latest: &Latest, frame: RawFrame) {
+        // KWin can deliver black placeholder buffers while the portal closes.
+        // Ignore alpha/X and row padding. Once started, always replace the
+        // previous image, even when the desktop legitimately turns black.
+        if self.ready.is_some() && !has_visible_pixels(&frame) {
+            return;
+        }
         if let Ok(mut slot) = latest.lock() {
             *slot = Some(frame);
             if let Some(tx) = self.ready.take() {
@@ -244,7 +258,9 @@ impl PipeWireFrames {
         ready_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .map_err(|e| match e {
-                std::sync::mpsc::RecvTimeoutError::Timeout => "PipeWire: no usable screen frame within 10 seconds",
+                std::sync::mpsc::RecvTimeoutError::Timeout => {
+                    "PipeWire: no non-black frame within 10 seconds. Check the selected source and screen visibility."
+                }
                 std::sync::mpsc::RecvTimeoutError::Disconnected => "PipeWire thread ended before the first frame",
             })??;
         Ok(frames)
@@ -265,7 +281,19 @@ mod tests {
         };
         let latest = Arc::new(Mutex::new(None));
         assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
-        for value in [1, 2] {
+        let blank = RawFrame {
+            width: 1,
+            height: 1,
+            stride: 8,
+            format: PixelFormat::BGRX,
+            data: vec![0, 0, 0, 255, 42, 42, 42, 42],
+        };
+        for _ in 0..2 {
+            n.publish(&latest, blank.clone());
+            assert!(latest.lock().unwrap().is_none());
+            assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }
+        for value in [1, 2, 0] {
             n.publish(
                 &latest,
                 RawFrame {
