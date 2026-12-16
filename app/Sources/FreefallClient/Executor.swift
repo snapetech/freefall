@@ -240,7 +240,13 @@ public final class Executor {
 
     // MARK: - Execute
 
+    /// Marks the time this executor acts, so nothing it posts can approve
+    /// the confirmation pill.
+    var injected = InjectedInput.shared
+
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        injected.begin()
+        defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
         // Guide never acts: refused before planning, so nothing is posted or held.
@@ -870,6 +876,8 @@ public final class Executor {
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false) -> ExecOutcome {
+        injected.begin()
+        defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {

@@ -6,8 +6,9 @@
 //! Also: a full-screen frame, and the hooks seeing Esc twice.
 //!
 //! These inject input and capture the screen, so they only run when
-//! FREEFALL_WINDOWS_E2E=1 (CI sets it). The fixture test uses FREEFALL_PYTHON
-//! or the python on PATH. That interpreter must have the brain installed.
+//! FREEFALL_WINDOWS_E2E=1 (CI sets it); elsewhere they return at once. With
+//! it set, the Private-mode test needs FREEFALL_PYTHON pointing at a Python
+//! with the brain installed, and fails without it rather than skipping.
 #![cfg(windows)]
 
 use std::cell::RefCell;
@@ -64,9 +65,12 @@ fn lines(child: &mut Child) -> Receiver<String> {
 }
 
 /// The real brain with the scripted fake model, reading its replies from `script`.
+/// Only called once `enabled()`: with FREEFALL_WINDOWS_E2E=1 a missing
+/// FREEFALL_PYTHON fails the test, so a CI step without it cannot pass by
+/// skipping.
 fn brain(script: &Path) -> (Proc, String) {
-    // setup-python puts the interpreter on PATH across CI steps. A shell export lasts one step.
-    let python = std::env::var_os("FREEFALL_PYTHON").unwrap_or_else(|| "python".into());
+    let python = std::env::var("FREEFALL_PYTHON")
+        .expect("FREEFALL_WINDOWS_E2E=1 needs FREEFALL_PYTHON: a Python with the brain installed");
     let root = repo();
     let data = root.join(".scratch").join("fake-brain-windows");
     std::fs::create_dir_all(&data).unwrap();

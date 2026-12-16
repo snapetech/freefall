@@ -163,6 +163,9 @@ pub struct ClientState {
     /// The target's name when it is frontmost, else null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_app: Option<String>,
+    /// The bundle id of the app `frontmost_app` names (macOS), same rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmost_bundle: Option<String>,
     pub pointer: Point,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,

@@ -154,6 +154,9 @@ public final class ClientSession {
 
     var queue: [WireCommand] = []
     var inFlight: WireCommand?
+    /// Input this session started and has not finished: a command queued or
+    /// running, or a key or mouse button still held. Stop clears all of it.
+    public var inputUnfinished: Bool { inFlight != nil || !queue.isEmpty || !executor.held.isEmpty }
     let work = DispatchQueue(label: "freefall.exec")
     let axWork = DispatchQueue(label: "freefall.ax")
     public private(set) var live: LiveState?
@@ -296,6 +299,7 @@ public final class ClientSession {
         }
         connection.connect()
         overlay?.model.onStop = { [weak self] in self?.userStop() }
+        overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
@@ -708,6 +712,16 @@ public final class ClientSession {
         return name
     }
 
+    /// The front app's bundle id for client.state, only while a key line
+    /// would go to that same app (`keysPID`: `Executor.targetPID(at: nil)`).
+    /// In Background mode keys go to the app last acted on, which need not be
+    /// in front: a Return for a chat window behind must not borrow the
+    /// exemption of the editor in front. Unknown or over 255 characters: nil.
+    static func reportedBundle(_ bundle: String?, frontPID: pid_t?, keysPID: pid_t?) -> String? {
+        guard let bundle, bundle.count <= 255, let frontPID, let keysPID, frontPID == keysPID else { return nil }
+        return bundle
+    }
+
     /// Frames held for a while (SecureFieldMask): the brain pauses until they
     /// flow again, and the user sees why.
     var framesHeld: (why: SecureFieldMask.Hold, since: Double)?
@@ -758,6 +772,13 @@ public final class ClientSession {
         var s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
                             axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
                             focusAfterCmd: lastFocusAfter)
+        // Its bundle id under the same rule, and only while keys go to it:
+        // the safety gate lets Return in a text area run only in a short list
+        // of editor apps it names.
+        s.frontmost_bundle = Self.reportedBundle(
+            Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
+                                   hasTarget: config.isPrivate, targetPID: targetPID),
+            frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil))
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
         // Only on change, and the pointer only coarsely, to keep traffic low.

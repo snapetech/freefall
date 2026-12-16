@@ -537,6 +537,10 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
     [
         ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", "no app or folder"),
         ("open example.com", 'open "https://example.com"', "open_not_found", "no app or folder"),
+        # Public #923 with the lead's rule: an app name with a spoken full
+        # stop stays an app, and a host keeps its https link.
+        ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
+        ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
         ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
     ],
 )

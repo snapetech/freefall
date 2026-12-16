@@ -150,6 +150,8 @@ fn a_bare_run_says_it_was_a_connection_check() {
     let a = freefall_client_core::runner::parse_args(&args).unwrap();
     let out = freefall_client_core::runner::run("freefall-test/0.1", &a, fakes::backends(None).0).unwrap();
     assert!(out.iter().any(|l| l == "no --text: connection check only"), "{out:?}");
+    // The fake app's window was there, so the first frame went out.
+    assert!(!out.iter().any(|l| l == "first capture sent no frame"), "{out:?}");
 }
 
 #[test]
@@ -165,7 +167,7 @@ fn a_refused_first_capture_leaves_a_line() {
     // backends(None): the bound app has no window, so the plan refuses.
     let out = freefall_client_core::runner::run("freefall-test/0.1", &a, fakes::backends(None).0).unwrap();
     assert!(out.iter().any(|l| l == "first capture sent no frame"), "{out:?}");
-    assert!(out.iter().any(|l| l.contains("NoTargetWindow")), "{out:?}");
+    assert!(out.iter().any(|l| l == "capture: no frame: NoTargetWindow"), "{out:?}");
 }
 
 #[test]

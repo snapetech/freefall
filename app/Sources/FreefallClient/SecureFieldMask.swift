@@ -47,6 +47,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case noAccess = "frame held: Accessibility is off, so password fields cannot be hidden"
         case webFieldUnknown = "frame held: the focused field in a web page could not be checked"
         case webPageTooLarge = "frame held: the web page is too large to check for password fields"
+        case webPageHidden = "frame held: the web page shows no content to Accessibility"
 
         /// What the overlay says: "a password field" only when one is focused.
         public var overlayText: String {
@@ -56,6 +57,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             case .focusedUnknown: return "Freefall can't check the focused field for a password. Click into the app to continue."
             case .webFieldUnknown: return "Freefall can't check this page for password fields. Click into the page to continue."
             case .webPageTooLarge: return "This page is too large to check for password fields. Click into a field to continue."
+            case .webPageHidden: return "Freefall can't see this page's content, so it can't check it for password fields."
             }
         }
     }
@@ -102,6 +104,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .secure(let f): out = [f]
         case .noBounds: return .hold(.noBounds)
         case .unknown: return .hold(.focusedUnknown)
+        case .hiddenPage: return .hold(.webPageHidden)
         case .noAccess: return .hold(.noAccess)
         }
         let pid: pid_t?
@@ -184,6 +187,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     public enum FocusedField: Equatable, Sendable {
         case none  // nothing focused, or not a password field
         case webArea(page: Int)  // a web page (its identity) whose focused element could not be found
+        case hiddenPage  // a web page with no children: its content is not shown to Accessibility
         case secure(CGRect)
         case noBounds  // a password field whose bounds are missing, empty or not finite
         case unknown  // an AX error, a timeout or an unreadable role: cannot tell
@@ -293,7 +297,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             // Its web content is not exposed: ask that app for its tree,
             // whatever it is (a browser this app does not list).
             if case .value(let a) = app { ax.emptyPage(a) }
-            return .unknown
+            return .hiddenPage
         case .failed(let e): return e == .apiDisabled ? .noAccess : .unknown
         }
     }
@@ -617,17 +621,54 @@ public final class SecureFieldMask: @unchecked Sendable {
     // MARK: - Electron apps and Chromium browsers
 
     private static let manualLock = NSLock()
-    /// By process instance, not pid: a process that reuses a pid is asked again.
-    nonisolated(unsafe) private static var manualAsked = Set<ProcessIdentity>()
-    /// Checked and not listed (not Electron, not a known Chromium browser).
-    nonisolated(unsafe) private static var manualSkipped = Set<ProcessIdentity>()
+    nonisolated(unsafe) private static var manual = ManualLedger()
+    /// Writes the flipped list in order, off the probe's lock.
+    private static let saveQueue = DispatchQueue(label: "freefall.manual-accessibility-save")
     /// Where the flipped list is kept, so a crash or a forced quit cannot
     /// leave apps changed: set back at the next launch. Set by the app; nil
     /// (tests, tools) keeps the list in memory only.
     nonisolated(unsafe) public static var manualStateFile: URL?
-    /// The processes this app turned AXManualAccessibility on for (it was
-    /// off): set back to off when capture stops and when the app quits.
-    nonisolated(unsafe) private(set) static var manualFlipped: [ProcessIdentity] = []
+
+    /// What became of asking one process for the flag.
+    enum FlagOutcome: Equatable {
+        case flipped  // it was off and this app turned it on: ours to set back
+        case alreadyOn  // another assistive app, or the user: not ours to turn off
+        case failed  // the set failed: asked again later
+    }
+
+    /// Which processes (by process instance, not pid: a process that reuses a
+    /// pid is asked again) were asked, skipped, refused the flag, or had it
+    /// turned on by this app. Kept apart from AX so its rules are tested.
+    struct ManualLedger {
+        var asked = Set<ProcessIdentity>()
+        /// Checked and not listed (not Electron, not a known Chromium browser).
+        var skipped = Set<ProcessIdentity>()
+        var failedAt: [ProcessIdentity: Double] = [:]
+        /// Turned on by this app: set back when capture stops and when the app quits.
+        var flipped: [ProcessIdentity] = []
+        /// A process whose set failed is asked again after this many seconds.
+        static let retryAfter = 2.0
+
+        func due(_ id: ProcessIdentity, now: Double) -> Bool {
+            guard !asked.contains(id) else { return false }
+            return failedAt[id].map { now - $0 >= Self.retryAfter } ?? true
+        }
+
+        /// Record an answer. True when the flipped list changed.
+        mutating func record(_ id: ProcessIdentity, _ outcome: FlagOutcome, now: Double) -> Bool {
+            switch outcome {
+            case .flipped, .alreadyOn:
+                asked.insert(id)
+                failedAt[id] = nil
+                guard outcome == .flipped else { return false }
+                flipped.append(id)
+                return true
+            case .failed:
+                failedAt[id] = now
+                return false
+            }
+        }
+    }
 
     /// Chromium browsers by bundle id: like Electron apps, they build the
     /// accessibility tree of their web content only when asked.
@@ -647,47 +688,45 @@ public final class SecureFieldMask: @unchecked Sendable {
         electron || bundleID.map(chromiumBrowsers.contains) ?? false
     }
 
-    /// Turn the flag on unless it already is. True when this call turned it
-    /// on, so it is ours to set back; already on (another assistive app, or
-    /// the user) is not ours to turn off.
-    static func turnOn<E>(_ app: E, read: (E) -> AXRead<Bool>, set: (E) -> Bool) -> Bool {
-        if case .value(true) = read(app) { return false }
-        return set(app)
+    /// Turn the flag on unless it already is.
+    static func turnOn<E>(_ app: E, read: (E) -> AXRead<Bool>, set: (E) -> Bool) -> FlagOutcome {
+        if case .value(true) = read(app) { return .alreadyOn }
+        return set(app) ? .flipped : .failed
     }
 
     /// Electron apps and Chromium browsers build their accessibility tree only
     /// when asked, through AXManualAccessibility. That costs the app some
     /// memory and CPU while on, so the value is read first, set only when off,
     /// and set back afterwards (`restoreManualAccessibility`). Once per
-    /// process. (AXEnhancedUserInterface is never set: it changes window
-    /// behaviour.)
+    /// process, or again after `ManualLedger.retryAfter` when the set failed.
+    /// (AXEnhancedUserInterface is never set: it changes window behaviour.)
     /// `force`: whatever the app (its focused page showed no content).
     static func enableManualAccessibility(pid: pid_t, force: Bool = false) {
         manualLock.lock()
         defer { manualLock.unlock() }
-        guard let id = ProcessIdentity.of(pid), !manualAsked.contains(id) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let id = ProcessIdentity.of(pid), manual.due(id, now: now) else { return }
         if !force {
-            guard !manualSkipped.contains(id) else { return }
+            guard !manual.skipped.contains(id) else { return }
             let running = NSRunningApplication(processIdentifier: pid)
             let framework = running?.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
             guard wantsManualAccessibility(bundleID: running?.bundleIdentifier,
                                            electron: framework.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
             else {
-                manualSkipped.insert(id)
+                manual.skipped.insert(id)
                 return
             }
         }
-        manualAsked.insert(id)
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, messagingTimeout)
-        let flipped = turnOn(app, read: { el in
+        let outcome = turnOn(app, read: { el in
             var current: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(el, manualAccessibility, &current)
             return AXRead(err, current as? Bool)
         }, set: { AXUIElementSetAttributeValue($0, manualAccessibility, kCFBooleanTrue) == .success })
-        if flipped {
-            manualFlipped.append(id)
-            if let file = manualStateFile { saveFlipped(manualFlipped, to: file) }
+        if manual.record(id, outcome, now: now), let file = manualStateFile {
+            let list = manual.flipped
+            saveQueue.async { saveFlipped(list, to: file) }  // enqueued in order; written off the lock
         }
     }
 
@@ -700,26 +739,29 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// set back at the next launch (`restoreAfterCrash`).
     public static func restoreManualAccessibility() {
         manualLock.lock()
-        defer { manualLock.unlock() }
-        for id in manualFlipped where ProcessIdentity.stillBound(id, current: ProcessIdentity.of(id.pid)) {
+        for id in manual.flipped where ProcessIdentity.stillBound(id, current: ProcessIdentity.of(id.pid)) {
             let app = AXUIElementCreateApplication(id.pid)
             AXUIElementSetMessagingTimeout(app, messagingTimeout)
             AXUIElementSetAttributeValue(app, manualAccessibility, kCFBooleanFalse)
         }
-        manualFlipped.removeAll()
-        manualAsked.removeAll()
-        manualSkipped.removeAll()
-        if let file = manualStateFile { saveFlipped([], to: file) }
+        manual = ManualLedger()
+        manualLock.unlock()
+        // After any write still queued, and before returning: the app may be quitting.
+        if let file = manualStateFile { saveQueue.sync { saveFlipped([], to: file) } }
     }
 
+    /// The most rows the file keeps (the newest): enough for every app a
+    /// session touches, small enough to read at launch.
+    static let maxSavedRows = 64
+
     /// The flipped list on disk: [pid, start seconds, start microseconds]
-    /// rows; no file when empty.
+    /// rows, the newest `maxSavedRows`; no file when empty.
     static func saveFlipped(_ ids: [ProcessIdentity], to file: URL) {
         guard !ids.isEmpty else {
             try? FileManager.default.removeItem(at: file)
             return
         }
-        let rows = ids.map { [Int($0.pid), $0.startSec, $0.startUsec] }
+        let rows = ids.suffix(maxSavedRows).map { [Int($0.pid), $0.startSec, $0.startUsec] }
         if let data = try? JSONEncoder().encode(rows) { try? data.write(to: file, options: .atomic) }
     }
 

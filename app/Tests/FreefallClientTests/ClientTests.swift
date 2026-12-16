@@ -947,6 +947,9 @@ import Testing
 
     @Test func leavingTheWaitingStateAnswersNoOnce() {
         let m = BuddyModel()
+        var t = 100.0
+        m.clock = { t }
+        m.injectedReason = { nil }  // no input from Freefall in this test
         var answers: [(String, Bool)] = []
         m.onConfirm = { id, ok in answers.append((id, ok)) }
         m.requestConfirm(id: "c1", summary: "Press Send", countdown: 10)
@@ -955,7 +958,8 @@ import Testing
         #expect(answers.count == 1 && answers[0].0 == "c1" && answers[0].1 == false)
         // A user answer is sent once, not followed by a second "no".
         m.requestConfirm(id: "c2", summary: "Press Send", countdown: 10)
-        m.answerConfirm(true)
+        t += 1  // past the first half second
+        m.answerConfirm(true, source: .click)
         #expect(answers.count == 2 && answers[1].0 == "c2" && answers[1].1 == true)
     }
 

@@ -294,13 +294,30 @@ def match(
         rest = match_open[1]
         quoted = _quoted(rest)
         if quoted is not None or not any(c.isspace() for c in rest):
-            if link := instant_link(quoted or rest):
+            link = instant_link(quoted or rest)
+            # A dictated sentence ends in a full stop: "Open Amazon.com."
+            # Retry an unquoted bare name without one trailing period, and
+            # keep the result only when it is an https link to a host with a
+            # real TLD. Quoted addresses and anything with a path, query or
+            # fragment keep the period, which may belong to the address.
+            # App names win: "Notes." and "Safari.app." are no host, so they
+            # stay app names below. The retry runs before accepting a
+            # scheme-like reading ("example.org:8443." reads as a scheme).
+            if (
+                quoted is None
+                and rest.endswith(".")
+                and not any(c in rest for c in "/#?")
+                and (link is None or not link.startswith("https://"))
+            ):
+                retry = instant_link(rest[:-1])
+                if retry is not None and retry.startswith("https://"):
+                    link = retry
+            if link:
                 return Intent("open", text=link)
     s = (request if "‘" in request else request.replace("’", "'")).rstrip(" .!").strip()
     s = _ZH_COMMANDS.get(s.removesuffix("。"), s)
     if not s:
         return None
-    s = unicodedata.normalize("NFC", s)
     low = s.lower()
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
@@ -313,7 +330,10 @@ def match(
 
     # Quoted words are text to act on, never a shortcut ("search 'undo'").
     if not any(q in s for q in "\"'“”‘«»"):
-        m = _SHORTCUT.match(low.lstrip("¡¿").strip())
+        # Dictation and some keyboards send decomposed accents ("atra" plus a
+        # combining acute), which the phrases below never match. Normalise
+        # only this copy: the text that gets typed must stay as it was sent.
+        m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
         if m and m.lastgroup:
             if m.lastgroup in BROWSER_ONLY and not is_browser(app):
                 # Not here, and not as anything else either: "open the find

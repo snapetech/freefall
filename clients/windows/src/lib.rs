@@ -21,6 +21,7 @@
 //! (checked from a Mac with `make check-windows`).
 
 pub mod background;
+pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -65,13 +66,46 @@ pub fn main() -> i32 {
     };
     let print = |line: String| println!("{line}");
     let result = if a.fake {
+        // --fake never starts a brain: it is the Start menu entry's check
+        // for one that already answers.
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
+        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
     } else {
-        eprintln!("{}", disclosure(&a));
-        real(&a, print)
+        run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+/// A real run, with the bundled brain started first when none listens
+/// (public #1213), before anything is shared.
+fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut started = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
+    if let Some(b) = &started {
+        for note in b.notes() {
+            eprintln!("brain: {note}");
+        }
+    }
+    eprintln!("{}", disclosure(a));
+    let result = real(a, print);
+    match &mut started {
+        // The brain this run started: if it died, its own output says why.
+        Some(b) => result.map_err(|e| match b.exited() {
+            Some(why) => format!("{e}\n{why}"),
+            None => e,
+        }),
+        None => result.map_err(explain),
+    }
+}
+
+/// "cannot reach the brain" alone does not say what to do: add how to start
+/// one. Only for a brain this run did not start.
+pub fn explain(error: String) -> String {
+    if error.starts_with("cannot reach the brain:") {
+        format!("{error}\n{}", brain::START_HINT)
+    } else {
+        error
+    }
 }
 
 #[cfg(windows)]
@@ -121,6 +155,17 @@ mod tests {
         assert!(disclosure(&second).contains("display 2"));
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+    }
+
+    #[test]
+    fn a_refused_brain_says_how_to_start_one() {
+        let refused = "cannot reach the brain: connection refused (os error 10061)".to_string();
+        let explained = explain(refused.clone());
+        assert!(explained.starts_with(&refused));
+        assert!(explained.contains("freefall-brain.cmd"), "{explained}");
+        assert!(explained.contains("--port"), "{explained}");
+        let other = "handshake failed: bad response".to_string();
+        assert_eq!(explain(other.clone()), other);
     }
 
     #[test]

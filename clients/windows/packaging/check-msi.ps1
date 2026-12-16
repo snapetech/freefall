@@ -10,7 +10,10 @@
   - the Start menu entry "Freefall" points at freefall.cmd in the install folder;
   - the installed files are there, and the installed brain imports, with the
     parts of pywin32 that mcp uses;
-  - removing it takes away the entry, the Start menu entry and the folder.
+  - bin\ is on the machine PATH, and freefall-brain.cmd and freefall-windows.exe
+    found by name there are the installed ones;
+  - removing it takes away the entry, the Start menu entry, the folder and the
+    PATH entry.
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
@@ -69,12 +72,25 @@ foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd",
 # What a user types in a new CMD window finds both commands on PATH (public
 # #1105: freefall-brain.cmd was only in the install folder, not on PATH). A new
 # terminal reads PATH from the registry; this process still has the old one.
+# The installer adds bin\ to the machine PATH (System="yes"), and the
+# uninstall takes it away again (public #1131).
+function Get-MachinePathEntries {
+  @(([Environment]::GetEnvironmentVariable("Path", "Machine") + "") -split ";" |
+    Where-Object { $_ } | ForEach-Object { $_.TrimEnd("\") })
+}
+$BinDir = Join-Path $InstallDir "bin"
+if ((Get-MachinePathEntries) -notcontains $BinDir) { throw "machine PATH is missing $BinDir" }
+# cmd.exe and where.exe look in the current folder before PATH: run from one
+# with no launcher in it, so only the installed copy can answer (public #1131).
+Push-Location -LiteralPath $env:TEMP
 $OldPath = $env:Path
 $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
 try {
   foreach ($Name in @("freefall-brain.cmd", "freefall-windows.exe")) {
     $Found = @(& where.exe $Name 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $Found) { throw "$Name is not on PATH after install" }
+    $Want = Join-Path $BinDir $Name
+    if ($Found[0].Trim() -ne $Want) { throw "$Name resolves to '$($Found[0])', expected '$Want'" }
     Write-Host "on PATH: $Name -> $($Found[0])"
   }
   # By name, through the bin\ launcher, to the brain: it answers --help.
@@ -83,6 +99,7 @@ try {
   Write-Host "freefall-brain.cmd by name: starts the brain"
 } finally {
   $env:Path = $OldPath
+  Pop-Location
 }
 # The launchers keep CRLF line ends (cmd can miss a goto label in LF-only files).
 $Launcher = [IO.File]::ReadAllText((Join-Path $InstallDir "freefall.cmd"))
@@ -103,4 +120,5 @@ Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $
 if (Get-AppsEntry) { throw "Apps and features still lists Freefall after uninstall" }
 if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
+if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
 Write-Host "install check: PASS"

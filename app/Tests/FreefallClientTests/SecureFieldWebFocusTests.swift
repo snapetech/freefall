@@ -187,11 +187,11 @@ import FreefallCore
 
     /// A page with no children: its web content is not exposed (the
     /// browser's tree is off) or not built yet. Held, never sent unmasked.
-    @Test func aPageThatShowsNoContentIsUnknown() {
+    @Test func aPageThatShowsNoContentIsHeldAsHidden() {
         for empty in [Read<Int>.value(0), .absent] {
             let t = page()
             t.children[2] = empty
-            #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .unknown)
+            #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .hiddenPage)
             #expect(!t.log.contains("focused 2"))  // nothing more is asked of it
             #expect(t.log.contains("emptyPage 42"))  // S3: its app is asked for its tree
         }
@@ -200,7 +200,14 @@ import FreefallCore
         t.focused[2] = .value(3)
         t.role[3] = .value("AXWebArea")
         t.children[3] = .value(0)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .unknown)
+        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .hiddenPage)
+        // Its own hold, which says Freefall cannot see the page, not "click into the app".
+        let (m, _) = mask()
+        m.focused = { _ in .hiddenPage }
+        #expect(m.verdict(.app(42)) == .hold(.webPageHidden))
+        #expect(m.verdict(.screen(front: nil)) == .hold(.webPageHidden))
+        let text = SecureFieldMask.Hold.webPageHidden.overlayText
+        #expect(text.contains("can't see this page's content") && !text.contains("Click into"))
     }
 
     @Test func framesNestedPastTheLimitAreUnknown() {
@@ -388,19 +395,41 @@ import FreefallCore
     @Test func theFlagIsSetOnlyWhenOffAndOnlyThenIsOursToSetBack() {
         var sets = 0
         let set: (Int) -> Bool = { _ in sets += 1; return true }
-        #expect(!SecureFieldMask.turnOn(1, read: { _ in .value(true) }, set: set))  // already on: not ours
+        #expect(SecureFieldMask.turnOn(1, read: { _ in .value(true) }, set: set) == .alreadyOn)  // not ours
         #expect(sets == 0)
         for current in [Read<Bool>.value(false), .absent, .failed(.cannotComplete)] {
-            #expect(SecureFieldMask.turnOn(1, read: { _ in current }, set: set))
+            #expect(SecureFieldMask.turnOn(1, read: { _ in current }, set: set) == .flipped)
         }
         #expect(sets == 3)
-        #expect(!SecureFieldMask.turnOn(1, read: { _ in .value(false) }, set: { _ in false }))  // refused: nothing to set back
+        #expect(SecureFieldMask.turnOn(1, read: { _ in .value(false) }, set: { _ in false }) == .failed)
+    }
+
+    /// A set that failed is asked again later, never marked as asked; an
+    /// answer (turned on, or already on) is final for that process.
+    @Test func aFailedSetIsAskedAgainLater() {
+        var l = SecureFieldMask.ManualLedger()
+        let id = ProcessIdentity(pid: 600, startSec: 1, startUsec: 0)
+        #expect(l.due(id, now: 0))
+        let failed = l.record(id, .failed, now: 0)
+        #expect(!failed)
+        #expect(!l.due(id, now: 1))  // not on every frame
+        #expect(l.due(id, now: SecureFieldMask.ManualLedger.retryAfter))
+        let flipped = l.record(id, .flipped, now: 2)
+        #expect(flipped)  // the flipped list changed
+        #expect(l.flipped == [id] && !l.due(id, now: 100))
+        let other = ProcessIdentity(pid: 601, startSec: 1, startUsec: 0)
+        let alreadyOn = l.record(other, .alreadyOn, now: 3)
+        #expect(!alreadyOn)
+        #expect(!l.due(other, now: 100) && l.flipped == [id])  // not ours to set back
+        // The same pid, another process instance: asked on its own.
+        #expect(l.due(ProcessIdentity(pid: 600, startSec: 9, startUsec: 0), now: 100))
     }
 
     // MARK: Overlay text (S2)
 
     @Test func eachHoldSaysWhyAndOnlyAFocusedPasswordFieldIsNamedAsOne() {
-        let all: [SecureFieldMask.Hold] = [.focusedUnknown, .noBounds, .noAccess, .webFieldUnknown, .webPageTooLarge]
+        let all: [SecureFieldMask.Hold] = [.focusedUnknown, .noBounds, .noAccess, .webFieldUnknown, .webPageTooLarge,
+                                           .webPageHidden]
         #expect(Set(all.map(\.overlayText)).count == all.count)
         for hold in all {
             #expect(hold.overlayText.contains("a password field") == (hold == .noBounds), "\(hold)")
@@ -430,6 +459,11 @@ import FreefallCore
         }, setOff: { setOff.append($0) })
         #expect(setOff == [501])  // only the same process instance
         #expect(!FileManager.default.fileExists(atPath: file.path))  // forgotten once restored
+        // At most the newest maxSavedRows rows are kept.
+        let many = (0..<100).map { ProcessIdentity(pid: Int32(700 + $0), startSec: 1, startUsec: 0) }
+        SecureFieldMask.saveFlipped(many, to: file)
+        let kept = SecureFieldMask.loadFlipped(from: file)
+        #expect(kept.count == SecureFieldMask.maxSavedRows && kept == Array(many.suffix(SecureFieldMask.maxSavedRows)))
         // An empty list leaves no file; a damaged file restores nothing.
         SecureFieldMask.saveFlipped([], to: file)
         #expect(!FileManager.default.fileExists(atPath: file.path))

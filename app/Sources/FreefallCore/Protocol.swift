@@ -423,6 +423,8 @@ public struct ClientState: Codable, Equatable, Sendable {
     }
     public var held: [String]
     public var frontmost_app: String?
+    /// The bundle id of the app `frontmost_app` names, under the same rule.
+    public var frontmost_bundle: String? = nil
     public var pointer: Point
     public var ax_focus: Focus?
     /// While the app holds every frame (a password field it cannot hide,

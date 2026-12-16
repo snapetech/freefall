@@ -16,6 +16,7 @@ use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
 use crate::pixels::PixelFormat;
+use crate::portal::{FIRST_FRAME_TIMEOUT, publish_frame, wait_for_first_frame};
 use crate::portal_dbus::{FrameSource, RawFrame};
 
 type Latest = Arc<Mutex<Option<RawFrame>>>;
@@ -74,11 +75,10 @@ impl Negotiated {
         if self.ready.is_some() && !has_visible_pixels(&frame) {
             return;
         }
-        if let Ok(mut slot) = latest.lock() {
+        if let Some(tx) = self.ready.take() {
+            publish_frame(latest, frame, &tx);
+        } else if let Ok(mut slot) = latest.lock() {
             *slot = Some(frame);
-            if let Some(tx) = self.ready.take() {
-                let _ = tx.send(Ok(()));
-            }
         }
     }
 }
@@ -264,14 +264,7 @@ impl PipeWireFrames {
             .map_err(|e| format!("pipewire thread: {e}"))?;
         // Construct first so Drop stops the worker on timeout or a stream error.
         let frames = PipeWireFrames { latest, stop };
-        ready_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|e| match e {
-                std::sync::mpsc::RecvTimeoutError::Timeout => {
-                    "PipeWire: no non-black frame within 10 seconds. Check the selected source and screen visibility."
-                }
-                std::sync::mpsc::RecvTimeoutError::Disconnected => "PipeWire thread ended before the first frame",
-            })??;
+        wait_for_first_frame(&ready_rx, FIRST_FRAME_TIMEOUT)?;
         Ok(frames)
     }
 }
