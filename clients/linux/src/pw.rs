@@ -5,8 +5,7 @@
 //! Only shared-memory buffers in 32-bit RGB layouts are asked for (no DMA-BUF
 //! modifiers), so the compositor falls back to buffers the CPU can read.
 //!
-//! Never run on real Linux by its author; it needs libpipewire-0.3 and clang
-//! to build, so it is compiled only where those exist (the Linux CI job).
+//! Startup waits for usable pixels, since connecting the stream only starts negotiation.
 
 use std::sync::{Arc, Mutex};
 
@@ -48,8 +47,20 @@ fn layout(f: VideoFormat) -> Option<PixelFormat> {
 }
 
 struct Negotiated {
+    ready: Option<std::sync::mpsc::Sender<Result<(), String>>>,
     format: Option<PixelFormat>,
     size: [u32; 2],
+}
+
+impl Negotiated {
+    fn publish(&mut self, latest: &Latest, frame: RawFrame) {
+        if let Ok(mut slot) = latest.lock() {
+            *slot = Some(frame);
+            if let Some(tx) = self.ready.take() {
+                let _ = tx.send(Ok(()));
+            }
+        }
+    }
 }
 
 impl PipeWireFrames {
@@ -92,8 +103,16 @@ impl PipeWireFrames {
                 };
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
+                        ready: Some(ready_tx.clone()),
                         format: None,
                         size: [0, 0],
+                    })
+                    .state_changed(|_, n, _, state| {
+                        if let pw::stream::StreamState::Error(reason) = state {
+                            if let Some(tx) = n.ready.take() {
+                                let _ = tx.send(Err(format!("pipewire stream: {reason}")));
+                            }
+                        }
                     })
                     .param_changed(|_, n, id, param| {
                         let Some(param) = param else { return };
@@ -135,9 +154,7 @@ impl PipeWireFrames {
                             format,
                             data: bytes[offset..end].to_vec(),
                         };
-                        if let Ok(mut l) = shared.lock() {
-                            *l = Some(frame);
-                        }
+                        n.publish(&shared, frame);
                     })
                     .register();
                 let _listener = match listener {
@@ -218,11 +235,52 @@ impl PipeWireFrames {
                 }
                 let quit = mainloop.clone();
                 let _stop = stop_rx.attach(mainloop.loop_(), move |_| quit.quit());
-                let _ = ready_tx.send(Ok(()));
+                drop(ready_tx);
                 mainloop.run();
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
-        ready_rx.recv().map_err(|_| "pipewire thread ended".to_string())??;
-        Ok(PipeWireFrames { latest, stop })
+        // Construct first so Drop stops the worker on timeout or a stream error.
+        let frames = PipeWireFrames { latest, stop };
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|e| match e {
+                std::sync::mpsc::RecvTimeoutError::Timeout => "PipeWire: no usable screen frame within 10 seconds",
+                std::sync::mpsc::RecvTimeoutError::Disconnected => "PipeWire thread ended before the first frame",
+            })??;
+        Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_is_sent_once_after_pixels_are_available() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut n = Negotiated {
+            ready: Some(tx),
+            format: Some(PixelFormat::BGRX),
+            size: [1, 1],
+        };
+        let latest = Arc::new(Mutex::new(None));
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        for value in [1, 2] {
+            n.publish(
+                &latest,
+                RawFrame {
+                    width: 1,
+                    height: 1,
+                    stride: 4,
+                    format: PixelFormat::BGRX,
+                    data: vec![value; 4],
+                },
+            );
+            if value == 1 {
+                assert_eq!(rx.try_recv(), Ok(Ok(())));
+            }
+            assert_eq!(latest.lock().unwrap().as_ref().unwrap().data[0], value);
+        }
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
     }
 }
