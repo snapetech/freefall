@@ -68,14 +68,12 @@ public struct PCMChunker {
         return Self.littleEndian(pending)
     }
 
-    public static func littleEndian(_ s: [Int16]) -> Data {
-        var d = Data(capacity: s.count * 2)
-        for v in s {
-            let u = UInt16(bitPattern: v)
-            d.append(UInt8(u & 0xFF))
-            d.append(UInt8(u >> 8))
-        }
-        return d
+    public static func littleEndian(_ samples: [Int16]) -> Data {
+        #if _endian(big)
+        return samples.map(\.littleEndian).withUnsafeBytes { Data($0) }
+        #else
+        return samples.withUnsafeBytes { Data($0) }
+        #endif
     }
 }
 
@@ -172,12 +170,12 @@ public final class MicStreamer {
         running = true
     }
 
-    public func stop() {
+    public func stop(discardTail: Bool = false) {
         guard running else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         running = false
-        if let tail = chunker.flush() { onChunk?(tail) }
+        if let tail = chunker.flush(), !discardTail { onChunk?(tail) }
     }
 
     /// Public so tests can feed generated buffers without a microphone.

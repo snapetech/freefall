@@ -106,6 +106,7 @@ public enum InputMode: String, Codable, CaseIterable, Sendable {
 
 public struct SessionCreate: Codable, Equatable, Sendable {
     public var client: String
+    public var platform: String?
     public var displays: [DisplayInfo]
     public var modes: [String]
     public var mode: String
@@ -123,6 +124,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
                 capabilities: [String]? = Freefall.capabilities) {
         self.client = client
+        self.platform = "macos"
         self.displays = displays
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
         self.mode = mode.rawValue

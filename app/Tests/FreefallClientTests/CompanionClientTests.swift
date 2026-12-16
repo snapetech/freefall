@@ -98,6 +98,22 @@ final class FakeInputs: AudioInputListing {
         #expect(pb.items.count == 1)
     }
 
+    @MainActor @Test(arguments: [false, true])
+    func stopCancelsDelayedInsert(doubleEscape: Bool) {
+        let s = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        let old = s.prepareInsert("Old")
+        if doubleEscape { s.userInput(.killAll) } else { s.userStop() }
+        s.resumeInput()
+        #expect(old() == nil)
+        #expect(!s.insertPending && sent.map(\.type) == [EventType.inputNack])
+        let fresh = s.prepareInsert("Fresh")
+        #expect(fresh() == true)
+        #expect(sent.map(\.type) == [EventType.inputNack, EventType.answerInsert])
+        #expect(sent.last?.data["text"]?.string == "Fresh")
+    }
+
     @Test func insertGoesToTheBrainThenRunsInTheDryRunExecutor() async throws {
         var config = SessionConfig()
         config.mode = .dryRun

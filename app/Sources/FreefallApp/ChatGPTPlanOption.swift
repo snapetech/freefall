@@ -13,14 +13,12 @@ extension AppState {
         if on {
             defaults.set(provider, forKey: "providerBeforeChatGPT")
             defaults.set(model, forKey: "modelBeforeChatGPT")
-            provider = ChatGPTPlan.providerName
-            model = BrainLaunch.provider(named: provider).defaultModel
+            selectProvider(ChatGPTPlan.providerName)
         } else {
             // Never back to the Demo model: the user already chose a real one.
             let before = defaults.string(forKey: "providerBeforeChatGPT")
-            provider = ModelChoice.providerAfterChatGPTOff(previous: before)
-            model = (provider == before ? defaults.string(forKey: "modelBeforeChatGPT") : nil)
-                ?? BrainLaunch.provider(named: provider).defaultModel
+            let name = ModelChoice.providerAfterChatGPTOff(previous: before)
+            selectProvider(name, restoring: name == before ? defaults.string(forKey: "modelBeforeChatGPT") : nil)
         }
         brainSettingsChanged()
     }
@@ -41,8 +39,7 @@ extension AppState {
         if name == ChatGPTPlan.providerName {
             setUseChatGPTPlan(true)
         } else {
-            provider = name
-            model = BrainLaunch.provider(named: name).defaultModel
+            selectProvider(name)
             brainSettingsChanged()
         }
         if session == nil { connect() }
@@ -54,8 +51,7 @@ extension AppState {
     func keySaved(account: String) {
         AppState.keyPresence.clear()
         if let name = ModelChoice.providerAfterSavingKey(current: provider, account: account) {
-            provider = name
-            model = BrainLaunch.provider(named: name).defaultModel
+            selectProvider(name)
         }
         brainSettingsChanged()
     }

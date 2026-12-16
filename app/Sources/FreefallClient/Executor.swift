@@ -563,7 +563,9 @@ public final class Executor {
         }
         let t = clock.now()
         let expected = Self.normalizeAXText(text)
-        guard let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable),
+        // WebKit can accept AXSelectedText without editing the field.
+        // The verified selection spans the whole value. Write it once.
+        guard let attribute = [kAXValueAttribute, kAXSelectedTextAttribute].first(where: field.isSettable),
               field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
             // An ambiguous write must never be retried as an append.
             return ExecOutcome(ok: false, error: "replacement_unverified", via: "none")

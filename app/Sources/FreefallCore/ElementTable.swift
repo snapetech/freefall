@@ -87,9 +87,12 @@ public enum ElementOrdering {
         return (out, items.count > out.count)
     }
 
-    /// Same elements, same names, same rects: the brain's table still holds.
+    /// A crop can follow a moving window, leaving screenshot rects unchanged
+    /// even though the stored global frames would fail the action-time check.
     public static func sameTable<Ref>(_ a: [ElementEntry<Ref>], _ b: [ElementEntry<Ref>]) -> Bool {
-        a.count == b.count && zip(a, b).allSatisfy { $0.info == $1.info }
+        a.count == b.count && zip(a, b).allSatisfy {
+            $0.info == $1.info && ElementCheck.changed($0.snapshot, $1.snapshot) == nil
+        }
     }
 }
 

@@ -120,9 +120,7 @@ public final class KeyboardLayout {
         // For non-Latin layouts (e.g. Cyrillic/Kazakh), merge ASCII-capable
         // fallback keys so Latin shortcuts like `cmd+c` / `cmd+l` still resolve.
         if let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
-            for (k, v) in Self.table(for: ascii, kbdType: kbdType) where next[k] == nil {
-                next[k] = v
-            }
+            next = Self.mergingASCII(next, fallback: Self.table(for: ascii, kbdType: kbdType))
         }
 
         lock.lock()
@@ -130,6 +128,22 @@ public final class KeyboardLayout {
         cache = next
         warmed = true
         lock.unlock()
+    }
+
+    private static let mainCodes: [UInt16] = Array(0...50) + [93, 94]
+
+    /// With Pinyin, "." can be present only as keypad decimal. Preserve the
+    /// same main-key preference across layouts that buildTable uses within one.
+    static func mergingASCII(_ active: [String: KeyStroke], fallback: [String: KeyStroke]) -> [String: KeyStroke] {
+        var result = active
+        for (key, candidate) in fallback {
+            if let current = active[key] {
+                guard key.utf8.count == 1, !mainCodes.contains(current.code),
+                      mainCodes.contains(candidate.code) else { continue }
+            }
+            result[key] = candidate
+        }
+        return result
     }
 
     static func buildTable(probe: (UInt16, UInt32) -> String?) -> [String: KeyStroke] {
@@ -146,7 +160,6 @@ public final class KeyboardLayout {
         // Scan main keyboard keys across unshifted/Shift/Option layers before
         // keypad/extended codes so keypad keys never shadow shifted punctuation
         // (e.g. KeypadEquals vs Shift+0 on ISO layouts).
-        let mainCodes: [UInt16] = Array(0...50) + [93, 94]
         let auxCodes: [UInt16] = Array(65..<128)
         var out: [String: KeyStroke] = [:]
         for codes in [mainCodes, auxCodes] {

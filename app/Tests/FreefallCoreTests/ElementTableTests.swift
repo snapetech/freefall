@@ -76,6 +76,18 @@ import Testing
         #expect(!ElementOrdering.sameTable(all, few))
     }
 
+    @Test func tableFollowsTheWindowWhenScreenshotRectsStayTheSame() {
+        func table(at x: Double) -> [ElementEntry<Int>] {
+            var button = entry("AXButton", 28, 28, actionable: true, ref: 1)
+            button.snapshot.frame = [x, 120, 10, 10]
+            return ElementOrdering.numbered([button]).0
+        }
+
+        let original = table(at: 120)
+        #expect(ElementOrdering.sameTable(original, table(at: 121)))  // within rounding tolerance
+        #expect(!ElementOrdering.sameTable(original, table(at: 122)))
+    }
+
     @Test func storeKeepsTheLastTables() {
         var s = ElementTableStore<Int>(capacity: 2)
         let (t, _) = ElementOrdering.numbered([entry("AXButton", 0, 0, actionable: true, ref: 9)])

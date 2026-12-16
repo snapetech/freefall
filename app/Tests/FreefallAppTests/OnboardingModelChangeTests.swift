@@ -102,3 +102,59 @@ import Testing
     #expect(OnboardingView.demoLine.hasPrefix("Demo runs on this Mac and never acts."))
     #expect(!OnboardingView.demoLine.contains("Nothing leaves"))
 }
+
+@MainActor
+@Test func switchingProvidersRestoresTheChosenModelAcrossLaunches() throws {
+    let suite = "ai.freefall.provider-choice.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    // Only the two preferences already written by older Freefall builds.
+    store.set("Local", forKey: "provider")
+    store.set("fixture-vision:4b", forKey: "model")
+    let state = AppState(store: store)
+    state.applyBrainSettings = {}
+
+    state.chooseModel("OpenRouter")
+    #expect(state.model == BrainLaunch.provider(named: "OpenRouter").defaultModel)
+    state.model = "example/fixture-vision"
+    state.chooseModel("Demo")
+    #expect(state.providerSpec == "fake:demo")
+
+    let reopened = AppState(store: store)
+    reopened.applyBrainSettings = {}
+    reopened.chooseModel("Local")
+    #expect(reopened.providerSpec == "ollama:fixture-vision:4b")
+    reopened.chooseModel("OpenRouter")
+    #expect(reopened.providerSpec == "openrouter:example/fixture-vision")
+}
+
+@MainActor
+@Test func emptyModelChoicesUseTheSelectedProvidersDefault() throws {
+    let suite = "ai.freefall.empty-model.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    store.set("Local", forKey: "provider")
+    let state = AppState(store: store)
+    #expect(state.model == BrainLaunch.provider(named: "Local").defaultModel)
+    state.applyBrainSettings = {}
+    state.model = "   "
+    state.chooseModel("OpenAI")
+    state.chooseModel("Local")
+    #expect(state.model == BrainLaunch.provider(named: "Local").defaultModel)
+}
+
+@MainActor
+@Test func turningOffTheChatGPTPlanStillRestoresALegacyModelSelection() throws {
+    let suite = "ai.freefall.restore-plan.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    store.set(ChatGPTPlan.providerName, forKey: "provider")
+    store.set("default", forKey: "model")
+    store.set("Local", forKey: "providerBeforeChatGPT")
+    store.set("fixture-before-plan:4b", forKey: "modelBeforeChatGPT")
+    let state = AppState(store: store)
+
+    state.setUseChatGPTPlan(false)
+    #expect(state.providerSpec == "ollama:fixture-before-plan:4b")
+    #expect(state.session == nil && !state.brain.running)
+}

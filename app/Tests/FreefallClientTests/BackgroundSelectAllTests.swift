@@ -38,6 +38,26 @@ import Testing
         return ex
     }
 
+    @Test func fullSelectionPrefersOneValueWriteWhenSelectedTextIsIgnored() {
+        for canWriteValue in [true, false] {
+            let ex = executor(), input = Field()
+            var field = input.field()
+            field.isSettable = { canWriteValue || $0 != kAXValueAttribute }
+            let write = field.set
+            field.set = { attr, text in
+                if canWriteValue && attr == kAXSelectedTextAttribute {
+                    input.writes.append(attr)
+                    return true  // simulated WebKit no-op
+                }
+                return write(attr, text)
+            }
+            _ = ex.selectAll(field: field, pid: 42, planned: []) { _ in true }
+            #expect(ex.execute(.type(text: "新月🍎"), mapping: nil).ok)
+            #expect(input.value == "新月🍎")
+            #expect(input.writes == [canWriteValue ? kAXValueAttribute : kAXSelectedTextAttribute])
+        }
+    }
+
     @Test func onlyAnExactSelectAllWithoutHeldInputMatches() {
         var held = HeldState()
         #expect(Executor.isSelectAll(["cmd", "a"], held: held))
@@ -59,7 +79,7 @@ import Testing
             #expect(ex.execute(.type(text: text), mapping: nil).ok)
             #expect(input.value == text && ex.selectedAll == nil)
         }
-        #expect(input.writes == [kAXSelectedTextAttribute, kAXSelectedTextAttribute])
+        #expect(input.writes == [kAXValueAttribute, kAXValueAttribute])
         #expect(ex.postedCount == 0)
     }
 

@@ -52,7 +52,7 @@ enum SelfTest {
         let w = window(OnboardingView(state: state, flow: .walked(to: .agent)))
         state.useDemoModel()
         result["provider"] = state.provider
-        result["provider_spec"] = state.providerSpec
+        result["provider_spec"] = state.providerSpec ?? "<config.toml>"
         var disclosureRequests = 0
         state.showDisclosure = { disclosureRequests += 1 }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {

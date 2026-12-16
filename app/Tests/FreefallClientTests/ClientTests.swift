@@ -797,6 +797,14 @@ import Testing
         #expect(c.flush() == nil)
     }
 
+    @Test func flushedPCMUsesSignedLittleEndianSamplesAcrossCallbacks() {
+        var chunker = PCMChunker()
+        #expect(chunker.push([.min, -2]).isEmpty)
+        #expect(chunker.push([0, .max]).isEmpty)
+        #expect(chunker.flush() == Data([0x00, 0x80, 0xfe, 0xff, 0x00, 0x00, 0xff, 0x7f]))
+        #expect(PCMChunker.littleEndian([]).isEmpty)
+    }
+
     @Test func levelFollowsLoudness() {
         #expect(AudioLevel.level([Int16](repeating: 0, count: 100)) == 0)
         let loud = (0..<480).map { Int16(16000 * sin(Double($0) / 3)) }
@@ -982,6 +990,21 @@ import Testing
             let stroke = KeyboardLayout.shared.resolveStroke(ch)
             #expect(stroke != nil)
             if let stroke { #expect(stroke.code <= 50) }
+        }
+    }
+
+    @Test func asciiFallbackReplacesKeypadButKeepsLocalizedMainKeys() {
+        let shifted = KeyStroke(code: 29, flags: Keys.modifierFlags["shift"]!)
+        let active = [".": KeyStroke(code: 65), "=": KeyStroke(code: 81), "a": KeyStroke(code: 12),
+                      "_": KeyStroke(code: 94), "¥": KeyStroke(code: 95), "+": KeyStroke(code: 69)]
+        let fallback = [".": KeyStroke(code: 47), "=": shifted, "a": KeyStroke(code: 0),
+                        "_": KeyStroke(code: 27), "¥": KeyStroke(code: 4), "b": KeyStroke(code: 11)]
+        let table = KeyboardLayout.mergingASCII(active, fallback: fallback)
+        #expect(table["."] == fallback["."])
+        #expect(table["="] == shifted)
+        #expect(table["b"] == fallback["b"])
+        for key in ["a", "_", "¥", "+"] {
+            #expect(table[key] == active[key])
         }
     }
 

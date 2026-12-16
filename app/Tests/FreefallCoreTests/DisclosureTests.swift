@@ -3,6 +3,12 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct DisclosureTests {
+    @Test func sarvamIsNamedOnlyWhileItGetsTheVoice() {
+        #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: nil, openAIKey: false, sarvam: true) == ["Anthropic", "Sarvam"])
+        #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: nil, openAIKey: false, voiceLocal: true, sarvam: true) == ["Anthropic"])
+        #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: nil, openAIKey: false) == ["Anthropic"])
+    }
+
     @Test func firstRunTextNamesTheProvider() {
         #expect(Disclosure.firstRun(recipients: ["OpenAI"])
             == "Freefall sends your screen, your voice and the text of the app you are using to OpenAI, while it is running.")

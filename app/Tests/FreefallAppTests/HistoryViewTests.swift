@@ -2,6 +2,20 @@ import Foundation
 import Testing
 @testable import FreefallApp
 
+@MainActor
+@Test func replayKeepsTheUnsentAskDraft() {
+    let state = onboardingState()
+    state.status = .connecting  // Queue both requests without starting a session.
+    state.draft = "Compare the reports"
+
+    state.ask("Open Calendar", replay: true)
+    #expect(state.pendingText == [PendingText(text: "Open Calendar", replay: true)])
+    #expect(state.draft == "Compare the reports")
+
+    state.ask(state.draft)
+    #expect(state.draft.isEmpty)
+}
+
 @Test func historyDetailIgnoresASelectionHiddenBySearch() {
     let date = Date(timeIntervalSince1970: 0)
     let unrelated = TaskRecord(id: "1", title: "Shopping", state: "done", started: date, mode: "dryRun")

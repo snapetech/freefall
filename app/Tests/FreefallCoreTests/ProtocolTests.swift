@@ -10,6 +10,7 @@ import Testing
         let env = Envelope(type: EventType.sessionCreate, session: nil, ts: 0.0, data: try JSONValue.from(create))
         let text = try env.encoded()
         #expect(text.contains("\"type\":\"session.create\""))
+        #expect(text.contains("\"platform\":\"macos\""))
         #expect(text.contains("\"modes\":[\"dry-run\",\"background\"]"))
         let back = try Envelope.decode(text)
         #expect(back == env)

@@ -79,6 +79,53 @@ import Testing
         return fd
     }
 
+    func ipv6Listener(port: Int) throws -> Int32 {
+        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+        try #require(fd >= 0)
+        var ready = false
+        defer { if !ready { close(fd) } }
+        var yes: Int32 = 1
+        try #require(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes,
+                               socklen_t(MemoryLayout<Int32>.size)) == 0)
+        var addr = sockaddr_in6()
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin6_addr = in6addr_loopback
+        try #require(withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        } == 0)
+        try #require(listen(fd, 4) == 0)
+        ready = true
+        return fd
+    }
+
+    @Test func existingIPv6BrainIsReusedWithoutReadingKeys() throws {
+        let b = BrainProcess()
+        b.install = BrainLaunch.Install(python: "/nonexistent/python", root: "/nonexistent")
+        b.bundlePath = "/nonexistent/Freefall.app"
+        b.logURL = scratchLog("ipv6-foreign")
+        let port = freePort()
+        let fd = try ipv6Listener(port: port)
+        defer { close(fd) }
+        #expect(BrainProcess.listening(host: "::1", port: port))
+        #expect(!BrainProcess.listening(host: "127.0.0.1", port: port))
+        var asked = false
+        #expect(ensure(b, url: "ws://[::1]:\(port)/v1/session", spec: "fake:demo",
+                       keys: { asked = true; return [:] }) == .alreadyRunning)
+        #expect(!asked, "an existing IPv6 brain is not ours: do not read the Keychain")
+        #expect(!b.running && b.process == nil)
+    }
+
+    @Test func ipv4ListenerDoesNotCountAsAnIPv6Brain() {
+        let port = freePort()
+        let fd = foreignListener(port: port)
+        defer { close(fd) }
+        #expect(BrainProcess.listening(host: "127.0.0.1", port: port))
+        #expect(!BrainProcess.listening(host: "::1", port: port))
+    }
+
     @Test func notInstalledSaysWhatToRun() {
         let b = BrainProcess()
         b.install = BrainLaunch.Install(python: "/nonexistent/python", root: "/nonexistent")

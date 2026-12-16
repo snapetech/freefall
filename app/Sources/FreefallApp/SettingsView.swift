@@ -23,6 +23,7 @@ struct SettingsView: View {
     @ObservedObject var state: AppState
     @ViewState var pane: Pane? = .general
     @StateObject var mic = MicrophonePermission()
+    @StateObject var permissions = PermissionsModel()
     @StateObject var appNotes = AppNotesModel()
     @ViewState var noteApp = ""
     @ViewState var noteText = ""
@@ -172,16 +173,20 @@ struct SettingsView: View {
             }
             LabeledContent("Provider and model") {
                 HStack {
-                    Picker("", selection: Binding(get: { state.provider }, set: { name in
-                        state.provider = name
-                        state.model = BrainLaunch.provider(named: name).defaultModel
-                        state.brainSettingsChanged()
-                    })) {
+                    Picker("", selection: Binding(get: { state.provider }, set: state.chooseModel)) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
                     }.labelsHidden().frame(width: 110)
-                    TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
-                        .onSubmit { state.brainSettingsChanged() }
+                    if BrainLaunch.provider(named: state.provider).fromConfigFile {
+                        Text("~/.config/freefall/config.toml").font(T.mono).foregroundStyle(P.ink2)
+                    } else {
+                        TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
+                            .onSubmit { state.brainSettingsChanged() }
+                    }
                 }
+            }
+            if BrainLaunch.provider(named: state.provider).fromConfigFile {
+                Text("The brain's own config.toml picks the planner and any custom endpoint; no key is read from the app. Quit and reopen Freefall to pick up edits to the file.")
+                    .font(T.callout).foregroundStyle(P.ink2)
             }
             ChatGPTPlanRow(state: state)
         }
@@ -230,7 +235,7 @@ struct SettingsView: View {
                     }
                 }
                 if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI or Sarvam key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
@@ -272,10 +277,10 @@ struct SettingsView: View {
             memorySection
             appNotesSection
             Section(header: FormHeader("Permissions")) {
-                permissionRow("Screen Recording", CGPreflightScreenCaptureAccess()) {
+                permissionRow("Screen Recording", permissions.screen) {
                     PermissionsModel.open("Privacy_ScreenCapture")
                 }
-                permissionRow("Accessibility", AXIsProcessTrusted()) {
+                permissionRow("Accessibility", permissions.accessibility) {
                     PermissionsModel.open("Privacy_Accessibility")
                 }
                 permissionRow("Microphone", mic.status == .authorized,
@@ -283,12 +288,17 @@ struct SettingsView: View {
                     Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
                 }
                 .disabled(mic.requesting)
-                .onAppear { mic.refresh() }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    mic.refresh()
-                }
+            }
+            .onAppear { refreshPermissions() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                refreshPermissions()
             }
         }
+    }
+
+    private func refreshPermissions() {
+        permissions.refresh()
+        mic.refresh()
     }
 
     /// Running apps for the Private mode picker, keeping the saved one listed.
@@ -364,6 +374,32 @@ struct SettingsView: View {
                         Text("Voice stays on this Mac")
                         Text("Your speech is turned into text by a Whisper server on this Mac (\(BrainLaunch.Voice.localURL)), never sent to a cloud service. The text of your request still goes to the model you picked. Live mode stays off while this is on, because it streams your voice to its model. Set up the server once: the README section Voice that stays on your Mac.")
                             .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
+                Toggle(isOn: Binding(get: { state.voiceSarvam }, set: { on in
+                    state.voiceSarvam = on
+                    state.brainSettingsChanged()
+                })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Use Sarvam")
+                        Text("For Gujarati, Hindi and other Indian languages, also mixed with English. While you push to talk, your voice goes to Sarvam, up to 30 seconds at a time. Live mode does not use it.")
+                            .font(T.callout).foregroundStyle(P.ink2)
+                        if state.voiceKeptLocal {
+                            Text("Not used while your voice stays on this Mac.").font(T.callout).foregroundStyle(P.ink2)
+                        } else if state.voiceSarvam && !KeychainStore.has(account: BrainLaunch.Voice.sarvamKeyAccount) {
+                            Text("Needs a Sarvam key. Paste it in Settings > Models, under SARVAM_API_KEY.")
+                                .font(T.callout).foregroundStyle(P.cutaway)
+                        }
+                    }
+                }
+                .disabled(state.voiceKeptLocal)
+                if state.voiceToSarvam {
+                    Picker("Sarvam writes", selection: Binding(get: { state.voiceSarvamMixed }, set: { mixed in
+                        state.voiceSarvamMixed = mixed
+                        state.brainSettingsChanged()
+                    })) {
+                        Text("English (translated)").tag(false)
+                        Text("Mixed, as you speak").tag(true)
                     }
                 }
                 Picker("Language", selection: Binding(get: { state.voiceLanguage }, set: { code in
@@ -507,11 +543,16 @@ struct SettingsView: View {
             }
             Picker("App", selection: $noteApp) {
                 Text("Choose a running app").tag("")
-                ForEach(appNotes.choices, id: \.self) { Text($0).tag($0) }
+                ForEach(AppNotesModel.noteChoices(running: appNotes.choices,
+                                                  saved: appNotes.answer.appNames,
+                                                  selected: noteApp), id: \.self) { Text($0).tag($0) }
             }
             TextField("Note", text: $noteText, prompt: Text("One line, up to 200 characters"))
             Button("Add note") {
-                appNotes.add(app: noteApp, note: noteText) { ok in if ok { noteText = "" } }
+                let app = noteApp, note = noteText
+                appNotes.add(app: app, note: note) { ok in
+                    if ok, noteApp == app, noteText == note { noteText = "" }
+                }
             }
             .disabled(appNotes.working || noteApp.isEmpty || noteText.trimmingCharacters(in: .whitespaces).isEmpty)
             if let why = appNotes.error { Text(why).font(T.callout).foregroundStyle(.red) }

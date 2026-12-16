@@ -96,3 +96,33 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(!tasks.contains { $0.id == "stale" })
     #expect(tasks.contains { $0.title == "B" && $0.state == "active" })
 }
+
+@MainActor
+@Test func currentTaskIgnoresUnfinishedRunsFromPreviousSessions() throws {
+    let suite = "ai.freefall.app.current-task-tests-\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    let state = AppState(store: store)
+    let old = TaskRecord(id: "old", run: "s_a/1", title: "Interrupted", state: "active", started: Date(), mode: "guide")
+    let legacy = TaskRecord(id: "1", title: "Legacy", state: "active", started: Date(), mode: "guide")
+    state.tasks = [old, legacy]
+    state.status = .connected
+    #expect(state.current == nil)
+
+    state.brainSession = "s_a"
+    #expect(state.current?.id == old.id)
+    state.status = .unreachable("disconnected")
+    #expect(state.current == nil)
+    state.brainSession = "s_b"
+    state.status = .connected
+    #expect(state.current == nil)
+
+    // The new session reuses task 1. Finishing it must not bring back an old run.
+    TaskBook.update(TaskUpdated(taskID: "1", state: "active", title: "New"),
+                    session: state.brainSession, mode: "guide", in: &state.tasks)
+    #expect(state.current?.run == "s_b/1")
+    TaskBook.update(TaskUpdated(taskID: "1", state: "done", title: "New"),
+                    session: state.brainSession, mode: "guide", in: &state.tasks)
+    #expect(state.current == nil)
+    #expect(Array(state.tasks.suffix(2)) == [old, legacy])
+}

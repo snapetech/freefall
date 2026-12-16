@@ -59,8 +59,10 @@ public enum Disclosure {
     /// this Mac (`session.created.voice_local`). It refuses Live, so no voice
     /// goes to the Live model's company and it is not named. OpenAI stays
     /// named with its key saved: the safety check still uses it.
+    /// `sarvam`: push-to-talk audio goes to Sarvam.
     public static func recipients(provider: String, model: String? = nil, liveProvider: String?, openAIKey: Bool,
-                                  localBaseURL: String? = nil, voiceLocal: Bool = false) -> [String] {
+                                  localBaseURL: String? = nil, voiceLocal: Bool = false,
+                                  sarvam: Bool = false) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
         add(plannerName(provider: provider, model: model))
@@ -69,6 +71,7 @@ public enum Disclosure {
             add(company(vendor: String(vendor)))
         }
         if openAIKey { add("OpenAI") }
+        if sarvam && !voiceLocal { add("Sarvam") }
         return out
     }
 

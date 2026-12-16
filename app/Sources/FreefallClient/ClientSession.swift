@@ -425,7 +425,7 @@ public final class ClientSession {
         let cause = error as NSError
         let message: String
         if !permitted {
-            message = "Check Screen Recording permission"
+            message = "Allow Screen Recording for Freefall in System Settings > Privacy & Security, then quit and reopen Freefall."
         } else if cause.domain == "Freefall", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
         } else {
@@ -436,7 +436,7 @@ public final class ClientSession {
         guard lastCaptureFailure != message else { return }
         lastCaptureFailure = message
         overlay?.model.showError(message)
-        events.error(ErrorEvent(code: "capture_start", message: message))
+        events.error(ErrorEvent(code: permitted ? "capture_start" : "capture_permission", message: message))
     }
 
     /// False when target-app capture refused (app not on screen yet) or the
@@ -510,6 +510,15 @@ public final class ClientSession {
     /// Planner context from the local memory ("" clears it on the brain).
     public func setMemory(_ text: String) {
         send(EventType.memorySet, ["text": text.prefixScalars(WireLimits.memoryChars)])  // the brain refuses longer
+    }
+
+    /// Run after focus returns. A stop cancels this click (nil) even if input resumes.
+    public func prepareInsert(_ text: String) -> () -> Bool? {
+        let ticket = generation
+        return { [weak self] in
+            guard let self, self.generation == ticket else { return nil }
+            return self.insertAnswer(text)
+        }
     }
 
     /// Ask the brain to type `text` into the focused field. It runs as a

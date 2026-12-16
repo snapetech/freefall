@@ -82,6 +82,7 @@ enum Shots {
         s.keyIsSaved = { _ in true }  // the sample has a working model: no Keychain read, no offer
         s.chatgptSignIn = .missing  // and the Codex CLI is never run for a shot
         s.status = .connected
+        s.brainSession = "sample"
         s.label = .waiting
         s.mode = .background
         let now = Date()
@@ -91,7 +92,8 @@ enum Shots {
             x.waitedMs = waited
             return x
         }
-        var current = TaskRecord(id: "9", title: "Search for Jev", state: "active", started: now.addingTimeInterval(-6), mode: "background")
+        var current = TaskRecord(id: "9", run: TaskBook.run(session: s.brainSession, task: "9"), title: "Search for Jev",
+                                 state: "active", started: now.addingTimeInterval(-6), mode: "background")
         current.steps = [
             step("c1", "say \"search for Jev\"", "Heard \"search for Jev\"", .done, [120, 60, 520, 40, 80, 80]),
             step("c2", "click 712 116", "Clicked the search field", .done, [90, 40, 610, 60, 210, 130]),
