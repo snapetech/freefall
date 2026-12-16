@@ -1,0 +1,64 @@
+name: Bug report
+description: Something in Freefall does not work as expected
+title: "Bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. **Before you file**, please search
+        [existing issues](https://github.com/walidboulanouar/freefall/issues)
+        and [pull requests](https://github.com/walidboulanouar/freefall/pulls)
+        — the same bug may already be tracked or fixed.
+
+        Never paste API keys, passwords, or private screen content into
+        this report. For a security vulnerability, please follow
+        [SECURITY.md](https://github.com/walidboulanouar/freefall/blob/main/SECURITY.md)
+        instead of opening a public issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you ask Freefall to do, and what did it do instead? Include the exact wording you used, if you can.
+      placeholder: I said "..." and Freefall ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence that triggers the bug. Note which app was in front.
+      placeholder: |
+        1. Open ...
+        2. Say "..."
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform and Freefall version
+      description: For example "macOS 15.2 on Apple silicon, Freefall 0.2.0 (DMG)" or "Windows 11, MSI build".
+      placeholder: macOS 15.2, Freefall 0.2.0 (DMG)
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and model (if relevant)
+      description: For example "openrouter:anthropic/claude-haiku-5.5". Never paste your API key.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and pull requests and did not find this bug already reported.
+          required: true
+        - label: I removed API keys, passwords, and private screen content from this report.
+          required: true

@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest an improvement or a new capability
+title: "Feature: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. **Before you file**, please
+        search [existing issues](https://github.com/walidboulanouar/freefall/issues)
+        and [pull requests](https://github.com/walidboulanouar/freefall/pulls)
+        — this may already be proposed, in progress, or shipped. Please
+        also check the on-hold list in
+        [CONTRIBUTING.md](https://github.com/walidboulanouar/freefall/blob/main/CONTRIBUTING.md)
+        before proposing a feature the maintainer has paused.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the situation where Freefall falls short today. A concrete example helps more than a feature name.
+      placeholder: When I ask Freefall to ..., it ... instead of ...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+      description: The change you are proposing, in as much detail as you have. If you are offering to implement it, say so here.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Other approaches, workarounds you use today, or how similar tools handle this.
+  - type: input
+    id: platform
+    attributes:
+      label: Platform (if relevant)
+      description: For example "macOS", "Windows", or "Linux" — leave blank if this applies everywhere.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and pull requests and did not find this already proposed.
+          required: true
+        - label: This is not on the maintainer's on-hold list in CONTRIBUTING.md.
+          required: true

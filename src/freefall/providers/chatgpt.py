@@ -805,6 +805,7 @@ class ChatGPTProvider:
         calls_seen: set[str] = set()
         attempt = 0
         attempt_len = 0
+        timer: asyncio.TimerHandle | None = None
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
@@ -812,17 +813,26 @@ class ChatGPTProvider:
             turn = await client.request("turn/start", turn_params)
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
-            # A deadline per read, never around the yields below: those would
-            # make it cancel the brain's own task. asyncio.timeout, not
-            # wait_for: on Python 3.11, wait_for drops a cancel that lands as
-            # the message arrives, and the brain then waits forever for a
-            # turn it cancelled (an early done during the Codex turn).
-            deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.turn_timeout_s
+            # One timer for the whole turn: when it fires it wakes only this
+            # turn's queue, never the brain's own task (the consumer may be
+            # doing its own work at a yield below). A plain queue.get() also
+            # keeps a caller's cancel that lands as the message arrives: on
+            # Python 3.11, wait_for dropped it and the brain then waited
+            # forever for a turn it had cancelled (an early done during the
+            # Codex turn).
+            expired = object()
+            timer = loop.call_at(deadline, queue.put_nowait, expired)
+            received = 0
             while True:
-                if deadline - asyncio.get_running_loop().time() <= 0:
+                if received == 64:  # Give the timer and a cancellation a chance during a burst of queued deltas.
+                    await asyncio.sleep(0)
+                    received = 0
+                msg = await queue.get()
+                if msg is expired or loop.time() >= deadline:
                     raise TimeoutError
-                async with asyncio.timeout_at(deadline):
-                    msg = await queue.get()
+                received += 1
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
@@ -888,10 +898,17 @@ class ChatGPTProvider:
                     text = []
                 elif method == "turn/completed":
                     finished = True
-                    t = params.get("turn") or {}
-                    if t.get("status") == "failed":
-                        err = t.get("error") or {}
-                        raise ProviderError(f"Codex turn failed: {str(err.get('message') or 'unknown')[:200]}")
+                    t = params.get("turn")
+                    status = t.get("status") if isinstance(t, dict) else None
+                    if status == "failed":
+                        err = t.get("error")
+                        message = err.get("message") if isinstance(err, dict) else None
+                        raise ProviderError(f"Codex turn failed: {str(message or 'unknown')[:200]}")
+                    if status == "interrupted":
+                        # Never release the chat text an interrupted turn wrote.
+                        raise ProviderError("Codex turn was interrupted")
+                    if status != "completed":
+                        raise ProviderError("Codex turn did not complete")
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the
@@ -901,6 +918,8 @@ class ChatGPTProvider:
         except TimeoutError as exc:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
+            if timer is not None:
+                timer.cancel()
             client.unsubscribe(thread_id)
             if turn_id and not finished and not client.closed:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.

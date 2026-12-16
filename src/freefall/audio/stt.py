@@ -27,8 +27,10 @@ import io
 import ipaddress
 import math
 import re
+import tempfile
 import time
 import wave
+from pathlib import Path
 from typing import Protocol
 
 import httpx
@@ -261,9 +263,12 @@ class LocalWhisper(OpenAITranscription):
     refused (never followed), proxy settings from the environment are ignored
     (a proxy would carry the audio off the Mac), and no key is sent."""
 
-    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
+    def __init__(
+        self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0, *, foundry: bool = False
+    ):
         super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
         self.timeout_s = timeout_s
+        self.foundry = foundry
 
     @property
     def key_missing(self) -> bool:
@@ -284,7 +289,16 @@ class LocalWhisper(OpenAITranscription):
         url = f"{self.base_url}/audio/transcriptions"
         try:
             async with self._client() as c:
-                resp = await c.post(url, data=data, files={"file": ("audio.wav", wav, "audio/wav")})
+                if self.foundry:
+                    # Foundry Local 0.14 opens the file itself. Close it before the daemon reads it on Windows.
+                    with tempfile.TemporaryDirectory(prefix="freefall-stt-") as folder:
+                        path = Path(folder).resolve() / "audio.wav"
+                        if path.drive.startswith("\\\\"):
+                            raise RuntimeError("Foundry Local needs a local temporary directory, not a network share")
+                        path.write_bytes(wav)
+                        resp = await c.post(url, json={**data, "filename": str(path)})
+                else:
+                    resp = await c.post(url, data=data, files={"file": ("audio.wav", wav, "audio/wav")})
         except httpx.TransportError as exc:
             raise RuntimeError(
                 f"no local speech-to-text server answers at {self.base_url} ({type(exc).__name__}). "
@@ -463,7 +477,9 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == LOCAL_VENDOR:
-        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
+        return LocalWhisper(
+            model, config.base_url_unchecked(LOCAL_VENDOR), language, foundry=config.whisper_local_format == "foundry"
+        )
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":

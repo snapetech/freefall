@@ -235,6 +235,7 @@ class WireSink(Executor):
         # The brain's stop check (SessionBrain sets it): asked again after the
         # last await before a line is posted.
         self.stopping = lambda: False
+        self.releasing = lambda: False
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -288,6 +289,10 @@ class WireSink(Executor):
         if self.stopping():
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+        if cmd.verb != "release" and not self.releasing() and s.frame_hold(frame) is not None:
+            # A hold can arrive during the gate, confirmation or label. Even
+            # after recovery this line still belongs to its pre-hold frame.
+            return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
@@ -378,6 +383,7 @@ class SessionBrain(Brain):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
+            self.executor.releasing = lambda: self._releasing
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when

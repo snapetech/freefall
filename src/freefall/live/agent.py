@@ -154,21 +154,54 @@ def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     return math.sqrt(sum(x * x for x in a[::4]) / len(a[::4])) / 32768 > threshold
 
 
+@dataclass
+class _Screen:
+    rgb: Image.Image
+    _gray: Image.Image | None = field(default=None, init=False)
+
+    @classmethod
+    def decode(cls, jpeg: bytes) -> _Screen:
+        with Image.open(BytesIO(jpeg)) as im:
+            if im.mode != "RGB":
+                return cls(im.convert("RGB"))
+            # convert("RGB") would copy all the pixels. Finish decoding here
+            # so a broken JPEG still fails before the first send.
+            im.load()
+            return cls(im)
+
+    @property
+    def gray(self) -> Image.Image:
+        """Sample only when comparing. The last accepted screen keeps its sample."""
+        if self._gray is not None:
+            return self._gray
+        w = 160
+        h = max(1, round(self.rgb.height * w / self.rgb.width))
+        gray = self.rgb.convert("L").resize((w, h))
+        # A very narrow image can grow enormously at 160 pixels wide.
+        # Keep at most 1 MiB of grayscale pixels per screen between frames.
+        if w * h <= 1024 * 1024:
+            self._gray = gray
+        return gray
+
+
 def diff_box(
-    prev: Image.Image | None, cur: Image.Image, threshold: int = 24
+    prev: Image.Image | _Screen | None, cur: Image.Image | _Screen, threshold: int = 24
 ) -> tuple[float, tuple[int, int, int, int] | None]:
     """(changed fraction 0..1, bounding box in `cur` pixels) between frames."""
-    if prev is None or prev.size != cur.size:
-        return 1.0, (0, 0, cur.width, cur.height)
-    w = 160
-    h = max(1, round(cur.height * w / cur.width))
-    a = prev.convert("L").resize((w, h))
-    b = cur.convert("L").resize((w, h))
+    if not isinstance(cur, _Screen):
+        cur = _Screen(cur)
+    if prev is not None and not isinstance(prev, _Screen):
+        prev = _Screen(prev)
+    width, height = cur.rgb.size
+    if prev is None or prev.rgb.size != cur.rgb.size:
+        return 1.0, (0, 0, width, height)
+    a, b = prev.gray, cur.gray
+    w, h = b.size
     d = ImageChops.difference(a, b).point(lambda v: 255 if v > threshold else 0)
     box = d.getbbox()
     if box is None:
         return 0.0, None
-    sx, sy = cur.width / w, cur.height / h
+    sx, sy = width / w, height / h
     full = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
     frac = (box[2] - box[0]) * (box[3] - box[1]) / (w * h)
     return frac, full
@@ -399,8 +432,7 @@ class LiveAgent:
             f = ring.newest()
             last_seq = f.seq
             try:
-                with Image.open(BytesIO(f.jpeg)) as im:
-                    img = im.convert("RGB")
+                img = _Screen.decode(f.jpeg)
             except Exception:
                 continue
             frac, box = diff_box(prev, img)
@@ -416,7 +448,8 @@ class LiveAgent:
                 last_sent = time.monotonic()
                 prev = img
 
-    def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
+    def _crop(self, f: Frame, screen: _Screen, box) -> tuple[Frame, str]:
+        img = screen.rgb
         x0, y0, x1, y1 = box
         pad = 24
         x0, y0 = max(0, x0 - pad), max(0, y0 - pad)

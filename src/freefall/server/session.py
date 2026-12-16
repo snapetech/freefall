@@ -236,6 +236,12 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        # MCP observe/decide calls can outlive the app socket that supplied the
+        # screen. Only those non-local reads are tracked here, so closing the
+        # app can stop them without changing local sessions or other calls.
+        self.screen_reads: set[asyncio.Task] = set()
+        self._disconnected_reads: set[asyncio.Task] = set()
+        self.closing = False
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -289,6 +295,10 @@ class Session:
         # Accessibility access (client.state frames_held). Turns and Live
         # actions wait: the newest frame may be stale.
         self.frames_held: tuple[str, float] | None = None
+        # A clear report can precede its JPEG. Keep the hold's generation so
+        # neither that gap nor a later command can reuse a pre-hold frame.
+        self._frame_hold: tuple[str, float] | None = None
+        self._frame_generation = 0
         # The brain's half of the owner proof (Hub.owner_proof), sent back in
         # session.created so the app knows this is the brain it started.
         self.owner_proof = None
@@ -365,7 +375,8 @@ class Session:
             self.held.clear()
         if value != self.status:
             self.status = value
-            await self.emit("computer.label.updated", label=value)
+            if not self.closing:
+                await self.emit("computer.label.updated", label=value)
 
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
@@ -541,6 +552,9 @@ class Session:
         if self.cfg.ring_size:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
+        meta = {"client_ts": ts, "display": self.display}
+        if self._frame_generation:
+            meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         self.ring.push(
             Frame(
                 payload,
@@ -548,7 +562,7 @@ class Session:
                 h,
                 self.clock.now(),
                 changed=not prev or prev.jpeg != payload,
-                meta={"client_ts": ts, "display": self.display},
+                meta=meta,
             ),
             seq=seq,
         )
@@ -890,6 +904,7 @@ class Session:
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
+            frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
@@ -1032,19 +1047,56 @@ class Session:
         (brain time) may be stale."""
         if reason is None:
             self.frames_held = None
+            self.ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
+        if self.frames_held is None:
+            self._frame_generation += 1
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
+        self._frame_hold = self.frames_held
+        self.ring.notify()
+
+    def frame_hold(self, frame=None):
+        """A hold includes recovery until a frame accepted after clear arrives.
+
+        A command keeps the generation of the frame it was planned on, even
+        when a newer frame has since arrived. Client seq and clock ties do
+        not decide this: a capture can restart, or several frames share a tick.
+        """
+        if self.frames_held is not None:
+            return self.frames_held
+        frame = frame if frame is not None else self.ring.newest()
+        if self._frame_hold and (frame is None or frame.meta.get("hold_generation", 0) != self._frame_generation):
+            return self._frame_hold
+        return None
 
     def held_message(self):
-        return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
+        if self.frames_held is not None:
+            return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
+        return "held: waiting for a fresh frame after the app resumed sending the screen"
 
-    async def fresh(self):
-        if self.fresh_after is not None:
-            if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, 5):
+    async def fresh(self, *, allow_held=False):
+        while True:
+            if self.frames_held is not None:
+                if allow_held:
+                    return  # the planner waits for recovery within frames_held_max_s
+                raise ValueError(self.held_message())
+            after = self.fresh_after
+            if after is None and self.frame_hold() is None:
+                return
+            if not await self.ring.wait_for(
+                lambda f, after=after: (
+                    self.frames_held is not None or (self.frame_hold(f) is None and (after is None or f.t > after))
+                ),
+                5,
+            ):
                 raise ValueError("waiting for a fresh frame")
+            # Another hold or Stop can land while this wait is pending.
+            if self.frames_held is not None or self.fresh_after != after:
+                continue
             self.fresh_after = None
+            return
 
     async def _cancelled_job(self, t):
         # Closing Live can cancel a job through its delegate watcher.
@@ -1064,7 +1116,7 @@ class Session:
             await self.publish_tasks()
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
-                await self.fresh()
+                await self.fresh(allow_held=True)
                 self.planning = b
                 try:
                     if routine is None:
@@ -1175,7 +1227,7 @@ class Session:
         status = "stopped"
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
-                await self.fresh()
+                await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
@@ -1481,6 +1533,12 @@ class Session:
             await self.publish_tasks()
 
     async def close(self):
+        self.closing = True
+        reads = tuple(self.screen_reads)
+        for read in reads:
+            if not read.done():
+                self._disconnected_reads.add(read)
+                read.cancel()
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
@@ -1488,6 +1546,24 @@ class Session:
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
+            if reads:
+                # Registered last, so the reads finish before any resource that
+                # they might still use is closed. Shield the join from the close
+                # caller's cancellation: cleanup must finish before the remaining
+                # resource callbacks run, then that cancellation is re-raised.
+                async def join_reads():
+                    joined = asyncio.gather(*reads, return_exceptions=True)
+                    try:
+                        await asyncio.shield(joined)
+                    except asyncio.CancelledError:
+                        while not joined.done():
+                            try:
+                                await asyncio.shield(joined)
+                            except asyncio.CancelledError:
+                                continue
+                        raise
+
+                cleanup.push_async_callback(join_reads)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):
@@ -1495,6 +1571,46 @@ class Session:
             await self.stop(False)
 
     async def call(self, op, **args):
+        if self.local or op not in ("observe", "decide"):
+            return await self._call(op, **args)
+        if self.closing:
+            raise ValueError("app disconnected")
+
+        # MCP reads run independently of the app socket. Track them so close
+        # can stop a read that is still waiting for the screen.
+        read = asyncio.create_task(self._call(op, **args))
+        self.screen_reads.add(read)
+        caller = asyncio.current_task()
+        cancel_count = caller.cancelling() if caller is not None else 0
+
+        def caller_cancelled():
+            return caller is not None and caller.cancelling() > cancel_count
+
+        try:
+            try:
+                result = await read
+            except asyncio.CancelledError:
+                if not caller_cancelled() and read in self._disconnected_reads:
+                    raise ValueError("app disconnected") from None
+                raise
+            except Exception:
+                if caller_cancelled():
+                    raise asyncio.CancelledError() from None
+                if read in self._disconnected_reads:
+                    raise ValueError("app disconnected") from None
+                raise
+            if caller_cancelled():
+                raise asyncio.CancelledError()
+            # A result that was ready before close is still valid. A result
+            # produced after close cancelled the read is not.
+            if read in self._disconnected_reads:
+                raise ValueError("app disconnected")
+            return result
+        finally:
+            self.screen_reads.discard(read)
+            self._disconnected_reads.discard(read)
+
+    async def _call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
@@ -1522,6 +1638,7 @@ class Session:
             case "observe":
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
+                await self.fresh()
                 f = self.ring.newest()
                 return dict(
                     jpeg=f.b64(),
@@ -1586,6 +1703,7 @@ class Session:
                 if thinking:
                     await self.label("Thinking")
                 try:
+                    await self.fresh()
                     answers = await get_decider(self.cfg.decider, self.cfg).decide(
                         [Question(**q) for q in args["questions"]],
                         images=self.ring.latest(),

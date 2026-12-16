@@ -101,6 +101,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # another company than the one the user chose.
         "provider",
         "stt",
+        "whisper_local_format",  # a checkout must not opt voice into temporary files
         "stt_early",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
@@ -249,6 +250,7 @@ class Config:
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
+    whisper_local_format: str = "multipart"  # "foundry" sends a temporary WAV path in JSON
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
@@ -580,6 +582,9 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    cfg.whisper_local_format = cfg.whisper_local_format.strip().lower()
+    if cfg.whisper_local_format not in {"multipart", "foundry"}:
+        raise ConfigError("whisper_local_format must be multipart or foundry (check FREEFALL_WHISPER_LOCAL_FORMAT)")
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

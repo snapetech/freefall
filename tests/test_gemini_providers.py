@@ -714,6 +714,71 @@ def test_live_frame_rate_cap_allows_after_one_second():
     asyncio.run(_run())
 
 
+def test_live_goaway_waits_for_a_new_resumable_checkpoint():
+    first, second = AsyncMock(), AsyncMock()
+    first.__aenter__.return_value.recv.side_effect = [
+        '{"setupComplete":{}}',
+        '{"sessionResumptionUpdate":{"newHandle":"old","resumable":true}}',
+        '{"sessionResumptionUpdate":{"resumable":false}}',
+        '{"goAway":{"timeLeft":"30s"}}',
+        '{"serverContent":{"turnComplete":true}}',
+        '{"sessionResumptionUpdate":{"newHandle":"current","resumable":true}}',
+    ]
+    replacement = second.__aenter__.return_value
+    replacement.recv.side_effect = [
+        '{"setupComplete":{}}',
+        '{"serverContent":{"outputTranscription":{"text":"after"}}}',
+    ]
+
+    async def run():
+        with patch("freefall.providers.gemini_live.connect", side_effect=[first, second]) as connect:
+            async with GeminiLiveProvider(api_key="k").open_session() as session:
+                for _ in range(3):
+                    await session.recv_message()
+                # Rotating now would omit the remainder of the current turn.
+                assert await session.recv_message() == {"serverContent": {"turnComplete": True}}
+                assert connect.call_count == 1
+                await session.recv_message()
+                assert (await session.recv_message())["serverContent"]["outputTranscription"]["text"] == "after"
+                assert connect.call_count == 2
+                setup = json.loads(replacement.send.await_args_list[0].args[0])["setup"]
+                assert setup["sessionResumption"] == {"handle": "current"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"sessionResumptionUpdate": {"resumable": False}},
+        {"sessionResumptionUpdate": {}},  # protobuf default values omitted
+        {"session_resumption_update": {"new_handle": "", "resumable": False}},
+    ],
+)
+def test_live_drop_does_not_resume_a_non_resumable_turn(update):
+    ws = AsyncMock()
+    ws.recv.side_effect = [
+        '{"setupComplete":{}}',
+        '{"sessionResumptionUpdate":{"newHandle":"old","resumable":true}}',
+        json.dumps(update),
+        ConnectionClosedOK(Close(1000, "closed"), None),
+        '{"setupComplete":{}}',
+        '{"serverContent":{"turnComplete":true}}',
+    ]
+
+    async def run():
+        provider = GeminiLiveProvider(api_key="k")
+        with patch("freefall.providers.gemini_live.connect") as connect:
+            connect.return_value.__aenter__.return_value = ws
+            with pytest.raises(ProviderError, match="WebSocket closed"):
+                async for _ in provider.stream([Message("user", "go")]):
+                    pass
+            assert connect.call_count == 1
+            assert provider.state.valid_handle() is None
+
+    asyncio.run(run())
+
+
 def test_live_server_barge_in_and_tool_cancellation():
     interrupted_flags: list[bool] = []
     ws = AsyncMock()

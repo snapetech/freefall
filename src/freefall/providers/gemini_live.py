@@ -511,13 +511,19 @@ class GeminiLiveSession:
         self._cancel_event.clear()
 
     def _handle_control_fields(self, msg: Mapping[str, Any]) -> None:
-        update = msg.get("sessionResumptionUpdate") or msg.get("session_resumption_update")
+        update = msg.get("sessionResumptionUpdate", msg.get("session_resumption_update"))
         if isinstance(update, Mapping):
-            self.state.resumable = bool(update.get("resumable", False))
+            # A previous handle loses data during generation or tool calls.
+            # Even an empty update (the default false) invalidates it.
             handle = update.get("newHandle") or update.get("new_handle")
-            if isinstance(handle, str) and handle:
+            if update.get("resumable") is True and isinstance(handle, str) and handle:
+                self.state.resumable = True
                 self.state.resumption_handle = handle
                 self.state.resumption_handle_at = self._clock()
+            else:
+                self.state.resumable = False
+                self.state.resumption_handle = None
+                self.state.resumption_handle_at = None
 
         go_away = msg.get("goAway") or msg.get("go_away")
         if isinstance(go_away, Mapping):
