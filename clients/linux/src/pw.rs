@@ -20,6 +20,12 @@ use crate::portal_dbus::{FrameSource, RawFrame};
 
 type Latest = Arc<Mutex<Option<RawFrame>>>;
 
+// Some compositors offer one fixed frame rate instead of a range (COSMIC
+// offers 60/1), so the range asked for must reach past it, or negotiation
+// fails with "no more output formats" and no frame ever arrives. 5/1 stays
+// the preferred rate where the compositor offers a range.
+const MAX_FRAMERATE: u32 = 360;
+
 pub struct PipeWireFrames {
     latest: Latest,
     stop: pw::channel::Sender<()>,
@@ -221,7 +227,10 @@ impl PipeWireFrames {
                         Fraction,
                         spa::utils::Fraction { num: 5, denom: 1 },
                         spa::utils::Fraction { num: 0, denom: 1 },
-                        spa::utils::Fraction { num: 30, denom: 1 }
+                        spa::utils::Fraction {
+                            num: MAX_FRAMERATE,
+                            denom: 1
+                        }
                     ),
                 );
                 let values: Vec<u8> = match spa::pod::serialize::PodSerializer::serialize(

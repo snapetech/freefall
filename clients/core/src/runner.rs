@@ -190,9 +190,20 @@ pub fn run_with_output(
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
-    c.capture_once()?;
+    let sent = c.capture_once()?;
+    for why in c.log.drain(..) {
+        output(format!("capture: {}", why.escape_debug()));
+    }
+    if !sent {
+        // A refused first capture (Private-mode plan or guard) used to leave
+        // no trace: the run exited 0 with nothing on screen (#793).
+        output("first capture sent no frame".into());
+    }
     let outcome = match &a.text {
-        None => Ok(()), // a connection check
+        None => {
+            output("no --text: connection check only".into());
+            Ok(())
+        }
         Some(text) => {
             c.send_text(text)?;
             let start = Instant::now();
@@ -218,6 +229,9 @@ pub fn run_with_output(
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
+    }
+    for why in c.log.drain(..) {
+        output(format!("capture: {}", why.escape_debug()));
     }
     outcome
 }
