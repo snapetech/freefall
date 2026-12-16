@@ -75,15 +75,46 @@ _RISKY_WORDS = (
     "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликуй|опубликовать|переведи|перевести|"
     "отправка|удаление|стереть|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ|"
     "отправки|отправляю|отправлять|отправляет|отправьте|удаления|удаляю|удалять|удаляет|удалите|оплаты|"
-    "оплачиваю|оплатите|покупка|покупки|купите|пароли|пароля|паролем|войдите|отпишитесь|отписка"  # ru
+    "оплачиваю|оплатите|покупка|покупки|купите|пароли|пароля|паролем|войдите|отпишитесь|отписка|"  # ru
+    # Hinglish: Hindi in Latin letters, as speech-to-text often writes it. The
+    # Devanagari forms are in RISKY_I18N_PLAIN; English loanwords said with a
+    # Hindi verb (delete karo, pay karo, password daalo) already match.
+    "bhejo|bhej do|bhej de|bhejdo|bhejiye|bhejna|bhejen|bhejein|"  # send
+    "mita do|mita de|mitado|mitao|mitaiye|mitana|"  # erase
+    "hata do|hata de|hatado|hatao|hataiye|hatana|"  # remove
+    "kharido|kharid lo|kharid do|kharidiye|kharidna|khareedo|khareed lo|khareed do|"  # buy
+    "chuka do|chukao|chukaiye|bhugtan|"  # pay (a bill), payment
+    "order karo|order kar do|order kardo|order kijiye|order karna|"  # place an order
+    "jama karo|jama kar do|jama kijiye"  # submit, deposit
 )
-RISKY_I18N = re.compile(rf"\b({_RISKY_WORDS})\b", re.I)
+_MORE_RISKY_WORDS = (
+    # Languages speech-to-text hears that the docs do not list yet. Verbs and
+    # phrases only: a word that is also an ordinary noun stays out ("ordina"
+    # also sorts, "plaats" is a place, "pesan" a message, "masuk" to enter).
+    "invia|inviare|invialo|inviala|manda|mandare|cancella|cancellare|elimina|eliminare|paga|pagare|"
+    "pagamento|acquista|acquistare|compra|trasferisci|bonifico|pubblica|pubblicare|inoltra|rispondi|"
+    "svuota il cestino|effettua l'ordine|conferma l'ordine|accedi|disiscriviti|annulla l'abbonamento|"  # it
+    "stuur|verstuur|versturen|verzend|verzenden|verwijder|verwijderen|wis|wissen|betaal|betalen|betaling|"
+    "koop|kopen|bestel|bestellen|publiceer|maak over|overmaken|wachtwoord|inloggen|aanmelden|afmelden|"
+    "uitschrijven|beantwoord|doorsturen|stuur door|"  # nl
+    "wyślij|wysłać|usuń|usunąć|skasuj|kasuj|zapłać|zapłacić|płatność|kup|kupić|zamów|zamówić|"
+    "złóż zamówienie|opublikuj|przelej|przelew|hasło|hasła|zaloguj|wypisz się|odpowiedz|przekaż|"  # pl
+    "gönder|gönderin|yolla|sil|silin|öde|ödeyin|ödeme|satın al|satın alın|sipariş ver|yayınla|havale|"
+    "şifre|parola|giriş yap|aboneliği iptal et|yanıtla|ilet|"  # tr
+    "надішли|надіслати|відправ|відправити|видали|видалити|зітри|оплати|оплатити|купи|купити|замов|"
+    "замовити|опублікуй|переказ коштів|переказати гроші|увійди|увійти|відпишись|перешли|"  # uk
+    "kirim|kirimkan|hapus|hapuskan|bayar|pembayaran|beli|belikan|buat pesanan|publikasikan|kata sandi|"
+    "berhenti berlangganan|"  # id
+    "gửi|xóa|xoá|thanh toán|trả tiền|mua|đặt hàng|đăng bài|chuyển khoản|chuyển tiền|mật khẩu|"
+    "đăng nhập|hủy đăng ký|huỷ đăng ký|trả lời|chuyển tiếp"  # vi
+)
+RISKY_I18N = re.compile(rf"\b({_RISKY_WORDS}|{_MORE_RISKY_WORDS})\b", re.I)
 RISKY_I18N_PLAIN = re.compile(
     "أرسل|ارسل|احذف|امسح|اشتر|ادفع|انشر|حذف|إرسال|ارسال|دفع|شراء|نشر|إزالة|ازالة|حوالة|"
     "تحويل الأموال|تحويل الاموال|تحويل المبلغ|تحويل مالي|"
     "كلمة المرور|كلمات المرور|كلمة السر|تسجيل الدخول|إلغاء الاشتراك|الغاء الاشتراك|يرسل|ترسل|"  # ar
     "भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|सबमिट|जमा करें|पासवर्ड|"
-    "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|"  # hi
+    "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|ऑर्डर कर|चुका दो|चुकाओ|जमा कर|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
     "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh (simplified, traditional)
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
@@ -165,7 +196,10 @@ def normalize(text: str) -> str:
     Ｓｅｎｄ, math 𝐒𝐞𝐧𝐝 and ligatures become Send; decomposed accents are
     composed), case folded (Paßwort becomes passwort) and invisible
     characters dropped."""
-    return _INVISIBLE.sub("", unicodedata.normalize("NFKC", text)).casefold()
+    # Every format character (Cf) is invisible, not only the ones listed by
+    # hand: tag characters and interlinear annotations can split a word too.
+    n = unicodedata.normalize("NFKC", text)
+    return _INVISIBLE.sub("", "".join(ch for ch in n if unicodedata.category(ch) != "Cf")).casefold()
 
 
 def strip_marks(text: str) -> str:
@@ -178,7 +212,9 @@ def strip_marks(text: str) -> str:
 # Accented words that say something safe but read as a risk word once their
 # marks are stripped: "pagó" (paid) is not "pago" (payment). Left out of the
 # stripped copy only.
-_MARKED_SAFE = re.compile(r"\bpagó\b")
+# Vietnamese "mùa" (season), "múa" (dance) and "mưa" (rain) read as "mua" (buy)
+# without their marks, Italian "pagò" (paid) as "pago".
+_MARKED_SAFE = re.compile(r"\b(?:pagó|pagò|mùa|múa|mưa)\b")
 
 
 def readings(text: str) -> list[str]:

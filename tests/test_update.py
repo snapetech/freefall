@@ -114,6 +114,14 @@ def test_signed_manifest_cannot_downgrade(gh, feed_dir, key):
         update.check("0.2.0", "macos-arm64", feed(gh, keys))
 
 
+def test_release_response_must_be_a_list(gh, key, monkeypatch):
+    _, keys = key
+    monkeypatch.setattr(update, "fetch", lambda *args, **kwargs: b'{"message": "Temporarily unavailable"}')
+
+    with pytest.raises(UpdateError, match="answer was not readable"):
+        update.check("0.2.0", "macos-arm64", feed(gh, keys))
+
+
 def test_no_build_for_platform(gh, feed_dir, key):
     priv, keys = key
     release(feed_dir, "0.3.0", priv)
@@ -211,16 +219,27 @@ def test_manifest_schema_is_strict(raw):
 
 # ---------------------------------------------------------------- download
 def test_download_verifies_and_writes_only_into_folder(gh, feed_dir, key, tmp_path):
+    from unittest.mock import patch
+
     priv, keys = key
     release(feed_dir, "0.3.0", priv)
     out_dir = tmp_path / "profile" / "updates"
     before = set(tmp_path.rglob("*"))
     seen = []
-    out = update.download("0.2.0", out_dir, "macos-arm64", feed(gh, keys), progress=lambda g, t: seen.append(g))
+    with patch.object(Path, "mkdir", autospec=True, side_effect=Path.mkdir) as mkdir:
+        out = update.download("0.2.0", out_dir, "macos-arm64", feed(gh, keys), progress=lambda g, t: seen.append(g))
     assert out["status"] == "downloaded"
     assert Path(out["path"]) == out_dir / "Freefall-macOS.dmg"
     assert Path(out["path"]).read_bytes() == DMG
     assert seen[-1] == len(DMG)
+    # mkdir can retry after creating a parent. Check every request for the
+    # destination itself, even where stat cannot report the mode.
+    modes = set()
+    for call in mkdir.call_args_list:
+        path, *args = call.args
+        if path == out_dir:
+            modes.add(args[0] if args else call.kwargs.get("mode"))
+    assert modes == {0o700}
     if sys.platform != "win32":  # POSIX modes; Windows reports 0o777 for any folder
         assert oct(out_dir.stat().st_mode & 0o777) == "0o700"
     new = set(tmp_path.rglob("*")) - before
@@ -329,6 +348,25 @@ def test_real_feed_github_hosts_ok(url):
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com:bad/x",  # a port that is not a number
+        "https://github.com:99999/x",  # a port out of range
+        "https://[::1/x",  # an unclosed IPv6 literal
+    ],
+)
+def test_malformed_url_is_refused_as_update_error(url):
+    """urlsplit and .port raise ValueError for these; the refusal contract is UpdateError."""
+    with pytest.raises(UpdateError, match="Refused"):
+        Feed().check_url(url)
+
+
+def test_malformed_test_feed_is_refused_as_update_error():
+    with pytest.raises(UpdateError, match="127.0.0.1"):
+        Feed.loopback("http://127.0.0.1:bad")
+
+
+@pytest.mark.parametrize(
     "base", ["http://10.0.0.1:80", "https://127.0.0.1:443", "http://127.0.0.1", "http://evil.com:80"]
 )
 def test_test_feed_only_on_loopback(base):
@@ -431,6 +469,36 @@ def test_cli_error_is_json_with_exit_1(gh, feed_dir, key, monkeypatch, capsys):
     assert out["status"] == "error" and "not signed" in out["error"]
 
 
+def test_cli_download_reports_destination_errors_as_json(gh, feed_dir, key, tmp_path, monkeypatch, capsys):
+    priv, keys = key
+    release(feed_dir, "0.3.0", priv)
+    monkeypatch.setenv(update.TEST_FEED_ENV, gh.base)
+    monkeypatch.setenv(update.TEST_KEYS_ENV, str(keys))
+    destination = tmp_path / "existing.txt"
+    destination.write_text("keep this file", encoding="utf-8")
+
+    assert (
+        main(
+            [
+                "update",
+                "download",
+                "--json",
+                "--current",
+                "0.2.0",
+                "--platform",
+                "macos-arm64",
+                "--to",
+                str(destination),
+            ]
+        )
+        == 1
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "error"
+    assert "save the update" in output["error"]
+    assert destination.read_text(encoding="utf-8") == "keep this file"
+
+
 def test_cli_parser_has_update():
     args = build_parser().parse_args(["update", "download", "--to", "x", "--json"])
     assert args.update_cmd == "download" and args.json
@@ -444,3 +512,14 @@ def test_check_makes_no_request_without_being_called(monkeypatch):
     build_parser().parse_args(["doctor"])
     assert calls == []
     assert os.environ.get(update.TEST_FEED_ENV) is None
+
+
+@pytest.mark.parametrize("bad_assets", [42, [{"name": ["manifest"]}]])
+def test_malformed_release_asset_listing_does_not_hide_valid_release(gh, feed_dir, key, bad_assets):
+    priv, keys = key
+    release(feed_dir, "0.3.0", priv)
+    path = feed_dir / "releases.json"
+    rows = json.loads(path.read_text())
+    rows.insert(0, {"tag_name": "v0.4.0", "draft": False, "prerelease": False, "assets": bad_assets})
+    path.write_text(json.dumps(rows))
+    assert update.check("0.2.0", "macos-arm64", feed(gh, keys))["version"] == "0.3.0"

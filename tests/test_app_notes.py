@@ -2,6 +2,7 @@
 that app, stay capped, can be turned off, and never weaken safety."""
 
 import asyncio
+import codecs
 import json
 import sys
 
@@ -68,6 +69,24 @@ def test_removing_the_last_app_deletes_the_file(store):
     assert not store.path.exists()
 
 
+@pytest.mark.parametrize("keep_other", [True, False])
+def test_remove_forgets_all_names_for_one_app_in_an_edited_file(store, keep_other):
+    store.path.parent.mkdir(parents=True)
+    apps = {"Notepad": ["first"], "NOTEPAD.EXE": ["older"], "notepad.app": ["another"]}
+    if keep_other:
+        apps["Notepad++"] = ["keep"]
+    store.path.write_text(json.dumps({"version": 1, "apps": apps}), encoding="utf-8")
+
+    assert store.remove(" notepad.exe ") == "Notepad"
+    reopened = AppNotes(store.path)
+    assert reopened.for_app("Notepad") is None
+    assert reopened.remove("NOTEPAD.EXE") is None
+    if keep_other:
+        assert reopened.all() == {"Notepad++": ["keep"]}
+    else:
+        assert not store.path.exists()
+
+
 def test_caps_on_apps_lines_and_length(store):
     for i in range(MAX_APPS):
         store.add(f"App {i}", "note")
@@ -108,6 +127,30 @@ def test_a_hand_edited_file_is_trimmed_to_the_caps(store):
     notes = store.all()
     assert len(notes) == MAX_APPS
     assert notes["App 0"] == ["a", "d", "e", "f", "g"]
+
+
+def test_notes_saved_by_windows_powershell(store):
+    store.path.parent.mkdir(parents=True)
+    apps = {"Mail": ["Répondre en français"], "Chat": ["Reply in the thread"]}
+    data = json.dumps({"version": 1, "apps": apps}, ensure_ascii=False).encode("utf-8")
+    store.path.write_bytes(codecs.BOM_UTF8 + data + b"\r\n")
+
+    assert store.for_app("Mail.exe") == ("Mail", apps["Mail"])
+    assert store.for_app("Calendar") is None
+    store.add("mail", MAIL_NOTE)
+    saved = json.loads(store.path.read_text(encoding="utf-8"))
+    assert saved["apps"] == {"Mail": [*apps["Mail"], MAIL_NOTE], "Chat": apps["Chat"]}
+
+
+@pytest.mark.parametrize("body", [b"{not json", b'{"apps":{"Mail":["\xff"]}}', codecs.BOM_UTF8 + b'{"apps":{}}'])
+def test_invalid_notes_after_a_utf8_bom_are_never_overwritten(store, body):
+    store.path.parent.mkdir(parents=True)
+    original = codecs.BOM_UTF8 + body
+    store.path.write_bytes(original)
+    assert store.for_app("Mail") is None
+    with pytest.raises(AppNotesError, match="cannot read"):
+        store.add("Mail", MAIL_NOTE)
+    assert store.path.read_bytes() == original
 
 
 def test_a_broken_file_means_no_notes_and_is_never_overwritten(store):
@@ -252,6 +295,67 @@ def cli(tmp_path, capsys):
         return code, out.out, out.err
 
     return run
+
+
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_failed_replace_keeps_the_saved_notes_after_retries(cli, store, monkeypatch, winerror):
+    store.add("Mail", MAIL_NOTE)
+    original = store.path.read_bytes()
+    other = store.path.with_name("app-notes.json.tmp")
+    other.write_bytes(b"another writer")
+    before = set(store.path.parent.iterdir())
+    attempts = []
+
+    def locked(src, dst):
+        attempts.append(src)
+        raise _sharing_error(winerror)
+
+    with monkeypatch.context() as m:
+        m.setattr("freefall.app_notes.SHARING_RETRY_S", (0.0, 0.0))
+        m.setattr("freefall.app_notes.os.replace", locked)
+        code, out, err = cli("add", "Mail", "unsaved text")
+    assert len(attempts) == 3 and code == 2 and not out
+    assert "app-notes.json" in err and "cannot access" in err and "unsaved text" not in err
+    assert store.path.read_bytes() == original and other.read_bytes() == b"another writer"
+    assert set(store.path.parent.iterdir()) == before
+    assert cli("add", "Mail", "retry")[0] == 0
+    assert store.for_app("Mail") == ("Mail", [MAIL_NOTE, "retry"])
+
+
+@pytest.mark.parametrize("args", [("remove", "Mail"), ("clear",)])
+def test_failed_delete_does_not_report_success(cli, store, monkeypatch, args):
+    store.add("Mail", MAIL_NOTE)
+
+    def locked(path, **kwargs):
+        raise PermissionError(13, "file in use")
+
+    with monkeypatch.context() as m:
+        m.setattr(type(store.path), "unlink", locked)
+        code, out, err = cli(*args)
+    assert code == 2 and not out and "app-notes.json" in err and "file in use" in err
+    assert store.for_app("Mail") == ("Mail", [MAIL_NOTE])
+    assert cli(*args)[0] == 0 and not store.path.exists()
+
+
+def test_cli_add_reports_a_notes_folder_it_cannot_create(cli, store):
+    store.path.parent.write_bytes(b"occupied")
+    code, out, err = cli("add", "Mail", MAIL_NOTE)
+    assert code == 2 and not out and "app-notes.json" in err
+    assert store.path.parent.read_bytes() == b"occupied"
+
+
+def test_cli_json_returns_the_saved_notes_when_replace_fails(cli, store, monkeypatch):
+    store.add("Mail", MAIL_NOTE)
+
+    def locked(src, dst):
+        raise PermissionError(13, "file in use")
+
+    monkeypatch.setattr("freefall.app_notes.os.replace", locked)
+    code, out, err = cli("--json", "add", "Mail", "unsaved text")
+    got = json.loads(out)
+    assert code == 1 and not err and not got["ok"]
+    assert "file in use" in got["error"] and "unsaved text" not in out
+    assert got["apps"] == {"Mail": [MAIL_NOTE]}
 
 
 def test_cli_adds_lists_removes_and_clears_notes(cli, tmp_path):
@@ -516,8 +620,9 @@ def test_other_permission_errors_are_not_retried(tmp_path, monkeypatch):
         raise PermissionError(13, "Permission denied")  # no winerror: not a sharing violation
 
     monkeypatch.setattr(module.os, "replace", denied)
-    with pytest.raises(PermissionError):
+    with pytest.raises(AppNotesError, match="Permission denied") as error:
         AppNotes.in_data_dir(tmp_path).add("Mail", "Sign with Sam")
+    assert isinstance(error.value.__cause__, PermissionError)
     assert len(calls) == 1 and not list(tmp_path.glob("*.tmp"))
 
 

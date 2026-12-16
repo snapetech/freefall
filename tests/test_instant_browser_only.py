@@ -25,7 +25,8 @@ NOT_BROWSERS = [
     "code.exe",
     "Outlook",
     "Finder",
-    "Arcade",  # a name that only starts like a browser
+    "Arcade",
+    "Mullvad VPN",  # the VPN app, not Mullvad Browser  # a name that only starts like a browser
     "",
     None,  # the brain does not know the app (no target, nothing reported)
 ]
@@ -34,6 +35,10 @@ BROWSERS = [
     "Safari Technology Preview",
     "Google Chrome",
     "Google Chrome Canary",
+    "Tor Browser",
+    "torbrowser",
+    "Mullvad Browser",
+    "mullvadbrowser",
     "chrome.exe",
     "Chromium",
     "Firefox",

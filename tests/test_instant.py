@@ -27,7 +27,12 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
 @pytest.mark.parametrize(
     "text, kind, extra",
     [
+        ("向下滚动。", "scroll", dict(dy=360)),
+        ("向上翻页", "scroll", dict(pages=-1.0)),
+        ("下一个标签页", "press", dict(keys=("control", "tab"))),
         ("scroll down", "scroll", dict(dy=360)),
+        ("type “hello”", "type", dict(text="hello")),
+        ("type ‘hello’", "type", dict(text="hello")),
         ("Scroll up 5", "scroll", dict(dy=-600)),
         ("scroll down by 2 notches", "scroll", dict(dy=240)),
         ("scroll down a bit", "scroll", dict(dy=120)),
@@ -70,6 +75,11 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("right\u2003click", "click", dict(button="right")),
         ("type hello world", "type", dict(text="hello world")),
         ('type "see you at 5, ok"', "type", dict(text="see you at 5, ok")),
+        ('type "Meet at 5, then call"', "type", dict(text="Meet at 5, then call")),
+        ('type "She said "then press Tab" twice"', "type", dict(text='She said "then press Tab" twice')),
+        ("type 'Don't stop, we'll call'", "type", dict(text="Don't stop, we'll call")),
+        ('type "Say "yes" and "no""', "type", dict(text='Say "yes" and "no"')),
+        ('type "["yes", "no"]"', "type", dict(text='["yes", "no"]')),
         ("type\thello", "type", dict(text="hello")),
         ("type\u00a0hello", "type", dict(text="hello")),
         ("open Safari", "open", dict(text="Safari")),
@@ -95,6 +105,13 @@ def test_grammar_matches(text, kind, extra):
         "open the file in Preview",
         "type a reply to Anna",
         "type thanks, see you then",
+        'type "Ada" then press Tab and type "Lovelace"',
+        'type "Ada" into "First Name"',
+        'type "Ada" into First Name',
+        "type 'O'Neil' in James' 'Last Name'",
+        "type 'Ada' into John's 'First Name'",
+        r'type "Say \"yes\"" then type "no"',
+        "type “Ada”, THEN type “Lovelace”",
         "press the blue button",
         "scroll down and click buy",
         "scroll down 500",
@@ -477,6 +494,12 @@ def test_spoken_click_lands_at_the_pointer_from_push_to_talk(monkeypatch):
 
 
 def test_unmatched_text_still_goes_to_the_model(monkeypatch):
+    requests = (
+        "find the cheapest flight",
+        "again",  # no scroll in the last 15 s
+        'type "Ada" then press Tab and type "Lovelace"',
+        'type "Ada" into "First Name"',
+    )
     built = []
 
     class Planner:
@@ -497,15 +520,51 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
 
     async def run():
         async with client("dry-run", decider="fake") as (ws, s):
-            await send(ws, "input.text.append", text="find the cheapest flight")
-            await until(ws, "computer.label.updated", label="Thinking")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])  # the model's done line
-            await asyncio.wait_for(s.job, 3)
-            # "again" with no scroll in the last 15 s is not instant either.
-            await send(ws, "input.text.append", text="again")
-            await until(ws, "computer.label.updated", label="Thinking")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await asyncio.wait_for(s.job, 3)
+            for text in requests:
+                await send(ws, "input.text.append", text=text)
+                await until(ws, "computer.label.updated", label="Thinking")
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                assert cmd["line"] == 'done "ok"'
+                await ack(ws, cmd)
+                await asyncio.wait_for(s.job, 3)
 
     asyncio.run(run())
-    assert built == ["openai:gpt-6-luna", "openai:gpt-6-luna"]
+    assert built == ["openai:gpt-6-luna"] * len(requests)
+
+
+@pytest.mark.parametrize(
+    "request_text, expected_line, refusal, expected_err",
+    [
+        ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", "no app or folder"),
+        ("open example.com", 'open "https://example.com"', "open_not_found", "no app or folder"),
+        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+    ],
+)
+def test_open_refusals_stay_instant_and_never_call_planner(
+    monkeypatch, request_text, expected_line, refusal, expected_err
+):
+    as_brain_host(monkeypatch, "macos")
+    net = NoNetwork(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def run():
+        async with client("background", decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text=request_text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == expected_line
+            await ack(ws, c, ok=False, error=refusal)
+            err = await until(ws, "error", code="instant")
+            assert expected_err in err["message"]
+            await until(ws, "computer.label.updated", label="Listening")
+            await asyncio.wait_for(s.job, 3)
+            assert s.stopped
+
+    asyncio.run(run())
+    assert net.calls == []
+
+
+def test_mandarin_shortcuts_respect_platform_and_browser_scope():
+    assert instant.match("放大", platform="windows").keys == ("control", "=")
+    assert instant.match("刷新页面。", platform="windows", app="msedge.exe").keys == ("control", "r")
+    assert instant.match("刷新页面", platform="windows", app="notepad") is None
+    assert instant.match("向下滚动然后点击确认", platform="windows") is None

@@ -241,8 +241,7 @@ def test_cleartext_override_never_lets_local_stt_leave_the_mac(monkeypatch):
 def test_run_with_a_remote_local_stt_url_exits_with_a_plain_message(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEFALL_WHISPER_LOCAL_BASE_URL", "http://203.0.113.7:8178/v1")
     _fake_capture(monkeypatch)
-    conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
+    conf = _cli_config(tmp_path)
     wav = tmp_path / "x.wav"
     write_wav(wav, b"\0\0" * 1600, 16000)
     with pytest.raises(SystemExit, match="must listen on 127.0.0.1"):
@@ -368,6 +367,14 @@ def test_doctor_says_whether_the_local_server_answers(offline, whisper):
     assert asyncio.run(probe_local("http://10.0.0.1:8178/v1")).startswith("REFUSED")
 
 
+def test_doctor_voice_check_reports_an_unusable_server_url(monkeypatch):
+    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "http://example.com/v1")
+    line, fix = voice_check(Config(stt="openai:gpt-4o-mini-transcribe"))
+    assert line.startswith("MISCONFIGURED")
+    assert "cleartext" in line
+    assert fix and "speech-to-text server URL" in fix
+
+
 def test_doctor_prints_the_voice_line(offline, whisper, capsys, monkeypatch):
     import freefall.cli as cli
 
@@ -437,6 +444,15 @@ def test_offline_decider_hears_requests_and_risk_in_other_languages():
 
 
 # ------------------------------------------------- the done checks, offline
+def _cli_config(tmp_path: Path) -> Path:
+    # The config reader expects UTF-8 even when Windows defaults to a legacy code page.
+    data = json.dumps(tmp_path.as_posix(), ensure_ascii=False)
+    runs = json.dumps((tmp_path / "runs").as_posix(), ensure_ascii=False)
+    conf = tmp_path / "c.toml"
+    conf.write_text(f"data_dir = {data}\nruns_dir = {runs}\n", encoding="utf-8")
+    return conf
+
+
 def _fake_capture(monkeypatch):
     from PIL import Image
 
@@ -462,8 +478,7 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
     script = tmp_path / "script.txt"
     script.write_text('press cmd+t\ndone "opened a new tab"\n')
     monkeypatch.setenv("FREEFALL_FAKE_SCRIPT_FILE", str(script))
-    conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
+    conf = _cli_config(tmp_path)
     _fake_capture(monkeypatch)
     code = main(
         [
@@ -525,7 +540,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
         seen = []
         async with serve(hub.websocket, "127.0.0.1", 0, origins=[None]) as server:
             port = server.sockets[0].getsockname()[1]
-            async with connect(f"ws://127.0.0.1:{port}/v1/session") as ws:
+            async with connect(f"ws://127.0.0.1:{port}/v1/session", proxy=None) as ws:
                 await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
                 await ws.send(frame())
                 step = int(rate * 0.04) * 2

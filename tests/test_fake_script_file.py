@@ -16,6 +16,18 @@ def test_missing_script_file_names_the_variable(tmp_path, monkeypatch):
         create("bench", None)
 
 
+def test_powershell_utf8_script_keeps_the_first_command(tmp_path, monkeypatch):
+    from freefall.commands import parse_all
+
+    path = tmp_path / "script.txt"
+    script = 'press return\r\ndone "ok"\r\n---\r\nsay "a\ufeffb"\r\n'
+    path.write_bytes(script.encode("utf-8-sig"))
+    monkeypatch.setenv("FREEFALL_FAKE_SCRIPT_FILE", str(path))
+    first, second = create("bench", None).scripts
+    assert [cmd.verb for cmd in parse_all(first)] == ["press", "done"]
+    assert second == 'say "a\ufeffb"\n'
+
+
 def test_non_utf8_script_file_names_the_variable(tmp_path, monkeypatch):
     path = tmp_path / "script.txt"
     path.write_bytes(b"\xff\xfe not utf-8 \x80")

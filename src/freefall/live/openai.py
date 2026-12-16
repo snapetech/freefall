@@ -218,9 +218,18 @@ class OpenAIRealtimeBackend:
                     args = {"_raw": ev.get("arguments")}
                 yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
             elif kind == "response.done":
-                resp = ev.get("response") or {}
-                if resp.get("status") == "cancelled":
+                resp = ev.get("response")
+                if not isinstance(resp, dict):
+                    resp = {}
+                status = resp.get("status")
+                if not isinstance(status, str) or not status:
+                    yield LiveEvent("error", text="Realtime response missing status")
+                elif status == "cancelled":
                     yield LiveEvent("interrupted")
+                elif status in ("failed", "incomplete"):
+                    # The session stays open. Report the outcome without the
+                    # provider's free-form details, then finish this turn.
+                    yield LiveEvent("error", text=f"Realtime response: {status}")
                 if resp.get("usage"):
                     yield LiveEvent("usage", usage=usage_from(resp["usage"]))
                 yield LiveEvent("turn_complete")

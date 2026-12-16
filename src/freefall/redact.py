@@ -107,6 +107,17 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    # Credentials with distinctive prefixes that gateways and logs echo back:
+    # GitHub (classic and fine-grained), Google OAuth client secrets, AWS
+    # access key ids, Slack, GitLab, npm, PyPI and Docker Hub tokens.
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})"), MARK),
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{28,}"), MARK),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), MARK),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), MARK),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), MARK),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36,}\b"), MARK),
+    (re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}"), MARK),
+    (re.compile(r"\bdckr_(?:pat|oat)_[A-Za-z0-9_-]{27,}"), MARK),
 ]
 
 

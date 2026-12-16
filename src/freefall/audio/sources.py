@@ -8,6 +8,7 @@ import asyncio
 import os
 import wave
 from pathlib import Path
+from time import monotonic
 from typing import AsyncIterator
 
 CHUNK_MS = 30
@@ -19,6 +20,8 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
         if w.getsampwidth() != 2:
             raise ValueError("only 16-bit PCM WAV is supported")
         rate = w.getframerate()
+        if rate <= 0:
+            raise ValueError("WAV sample rate must be positive")
         ch = w.getnchannels()
         frames = w.getnframes()
         data = w.readframes(frames)
@@ -29,6 +32,11 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
             raise ValueError("truncated PCM WAV: incomplete final frame")
     if ch == 1:
         return data, rate
+    if ch == 2:
+        # Advance one iterator twice per frame without copying or slicing the samples.
+        stereo = iter(memoryview(data).cast("h"))
+        mono = array.array("h", ((left + right) // 2 for left, right in zip(stereo, stereo, strict=True)))
+        return mono.tobytes(), rate
     samples = array.array("h")
     samples.frombytes(data)
     mono = array.array("h", (sum(samples[i : i + ch]) // ch for i in range(0, len(samples), ch)))
@@ -89,9 +97,12 @@ async def wav_chunks(
             exc.filename = str(path)
         raise
     step = rate * chunk_ms // 1000 * 2
+    started = monotonic() if realtime else 0.0
     for i in range(0, len(pcm), step):
         if realtime:
-            await asyncio.sleep(chunk_ms / 1000)
+            # Include consumer time and pace the final chunk by its actual sample count.
+            deadline = started + min(i + step, len(pcm)) / (2 * rate)
+            await asyncio.sleep(max(0.0, deadline - monotonic()))
         yield pcm[i : i + step], rate
 
 
@@ -102,12 +113,33 @@ async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterat
     except ImportError as exc:  # pragma: no cover - optional
         raise RuntimeError("live mic needs the voice extra: pip install 'freefall[voice]'") from exc
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue[bytes] = asyncio.Queue()
+    q: asyncio.Queue[bytes | RuntimeError] = asyncio.Queue()
 
-    def cb(indata, frames, t, status):  # pragma: no cover - needs hardware
+    def fail(message: str) -> None:
+        # Raise on the reader's side. Normal EOF would flush a cut-off phrase.
+        loop.call_soon_threadsafe(q.put_nowait, RuntimeError(message))
+
+    def cb(indata, frames, t, status) -> None:
+        if status and status.input_overflow:
+            # The device can keep recording across a gap in the request.
+            fail("microphone dropped audio. Restart voice input and repeat your request.")
+            return
         loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
 
+    def finished() -> None:
+        fail("microphone stream stopped unexpectedly. Check your input device and try again.")
+
     blocksize = rate * chunk_ms // 1000
-    with sd.RawInputStream(samplerate=rate, channels=1, dtype="int16", blocksize=blocksize, callback=cb):
+    with sd.RawInputStream(
+        samplerate=rate,
+        channels=1,
+        dtype="int16",
+        blocksize=blocksize,
+        callback=cb,
+        finished_callback=finished,
+    ):
         while True:
-            yield await q.get(), rate
+            pcm = await q.get()
+            if isinstance(pcm, RuntimeError):
+                raise pcm
+            yield pcm, rate

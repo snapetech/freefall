@@ -47,11 +47,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
+from ..commands import MAX_TYPE_CHARS, _clean
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
+# Allow one escape per character plus the verb, element id, quotes and optional numbering.
+MAX_TYPE_LINE_CHARS = 2 * MAX_TYPE_CHARS + 32
 
 TOOL_DESCRIPTION = (
     "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
@@ -637,7 +640,12 @@ async def shared_client(
     async with _LOCKS[key][1]:
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
-            return client
+            if client.account:
+                return client
+            # Signed out when it started, and the account is read only then:
+            # after `codex login` a new app-server has to look again.
+            del _CLIENTS[key]
+            await client.close()
         if transport_factory is not None:
             transport = transport_factory(argv, cwd)
         else:
@@ -677,9 +685,15 @@ def split_lines(raw: Any) -> list[str]:
             continue
         for line in item.replace("\r", "\n").split("\n"):
             line = line.strip()
-            if line:
-                out.append(line[:MAX_LINE_CHARS])
-    return out[:MAX_LINES_PER_CALL]
+            if not line:
+                continue
+            prefix = line[:MAX_LINE_CHARS]
+            if len(line) > MAX_LINE_CHARS and re.match(r"(?:type|write)\b", _clean(prefix.lstrip("`")), re.I):
+                # A truncated type can still parse. Keep its slot even when dropping it.
+                out.append(line if len(line) <= MAX_TYPE_LINE_CHARS else "")
+            else:
+                out.append(prefix)
+    return [line for line in out[:MAX_LINES_PER_CALL] if line]
 
 
 def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[str, list[dict]]:

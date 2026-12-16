@@ -79,7 +79,11 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
 
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
+    first_line = True
     async for line in resp.aiter_lines():
+        if first_line:
+            line = line.removeprefix("\ufeff")
+            first_line = False
         if not line:
             yield None
         elif line.startswith("data:"):

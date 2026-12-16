@@ -197,6 +197,48 @@ def test_hold_applies_flags_to_clicks_and_release_all():
     assert held.describe() == "none"
 
 
+def test_shortcut_keeps_explicit_hold_until_release():
+    async def go():
+        backend = DryRunBackend()
+        ex = Executor(backend, SessionClock())
+        for line in ("hold shift", "press shift+right", "press right"):
+            await ex.execute(parse_line(line), None)
+        assert ex.held.keys == ["shift"]
+        assert all(e.flags == MODIFIER_FLAGS["shift"] for e in backend.posted)
+        await ex.execute(parse_line("release shift"), None)
+        assert [(e.kind, e.key) for e in backend.posted] == [
+            ("key_down", "shift"),
+            ("key_down", "right"),
+            ("key_up", "right"),
+            ("key_down", "right"),
+            ("key_up", "right"),
+            ("key_up", "shift"),
+        ]
+        assert not ex.held.keys and backend.posted[-1].flags == 0
+
+    asyncio.run(go())
+
+
+def test_shortcut_releases_only_the_modifiers_it_added():
+    held = HeldState()
+    plan("hold ctrl", held)
+    events = plan("press control+shift+shift+tab", held)
+    assert [(e.kind, e.key) for e in events] == [
+        ("key_down", "shift"),
+        ("key_down", "tab"),
+        ("key_up", "tab"),
+        ("key_up", "shift"),
+    ]
+    assert events[1].flags == MODIFIER_FLAGS["control"] | MODIFIER_FLAGS["shift"]
+    assert events[-1].flags == MODIFIER_FLAGS["control"]
+    assert plan("press ctrl", held) == []
+
+
+def test_shortcut_keeps_shared_flag_until_both_sides_are_up():
+    events = plan("press shift+rightshift+tab")
+    assert [(e.key, e.flags) for e in events[-2:]] == [("rightshift", MODIFIER_FLAGS["shift"]), ("shift", 0)]
+
+
 def test_type_chunks_and_scroll_direction():
     evs = plan('type "' + "x" * 45 + '"')
     assert [len(e.text) for e in evs] == [20, 20, 5]

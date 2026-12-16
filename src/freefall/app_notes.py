@@ -127,7 +127,8 @@ class AppNotes:
     def _read(self) -> dict[str, list[str]]:
         """The stored notes; raises AppNotesError when the file is unreadable."""
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
+            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
@@ -223,11 +224,21 @@ class AppNotes:
         except FileNotFoundError:
             pass
 
+    @contextmanager
+    def _edit(self):
+        # Both the lock and the final replace/delete can fail (e.g. an
+        # open reader on Windows). Report either through the notes CLI.
+        try:
+            with self._locked():
+                yield
+        except OSError as exc:
+            raise AppNotesError(f"cannot update {self.path}: {exc.strerror or exc}") from exc
+
     def add(self, app: str, line: str) -> tuple[str, list[str]]:
         """Append one note for `app`; returns the app's stored name (as first
         added, so "mail.app" adds to "Mail") and its notes."""
         app, line = _check_app(app), _check_line(line)
-        with self._locked():
+        with self._edit():
             notes = self._read()
             stored = next((a for a in notes if app_key(a) == app_key(app)), None)
             if stored is None:
@@ -247,18 +258,21 @@ class AppNotes:
     def remove(self, app: str) -> str | None:
         """Forget every note for `app`; returns its stored name, or None when
         it had none."""
-        if not app_key(app):
+        key = app_key(app)
+        if not key:
             return None
-        with self._locked():
+        with self._edit():
             notes = self._read()
-            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
-            if stored is None:
+            # A hand-edited file can have several spellings of the same app.
+            matches = [name for name in notes if app_key(name) == key]
+            if not matches:
                 return None
-            del notes[stored]
+            for name in matches:
+                del notes[name]
             self._write(notes)
-        return stored
+        return matches[0]
 
     def clear(self) -> None:
         """Delete the notes file (all apps)."""
-        with self._locked():
+        with self._edit():
             self._unlink()

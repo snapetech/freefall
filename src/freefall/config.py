@@ -32,8 +32,10 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
+    "sarvam": ["SARVAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
+    "doubao": ["ARK_API_KEY"],
     # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
     "dexter": ["FREEFALL_DEXTER_KEY"],
 }
@@ -44,6 +46,9 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
+    "sarvam": "https://api.sarvam.ai",  # speech-to-text only
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "doubao": "https://ark.cn-beijing.volces.com/api/v3",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
@@ -247,6 +252,10 @@ class Config:
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
+    # What stt = "sarvam:..." writes: "translate" (English, whatever is spoken),
+    # "codemix" (English words in English, Indian words in their own script),
+    # "transcribe", "verbatim" or "translit".
+    sarvam_mode: str = "translate"
     partial_every_s: float = 1.0
     # Start transcribing in the pause before push to talk is released (or the
     # VAD closes an utterance), so the transcript is ready sooner
@@ -332,6 +341,14 @@ class Config:
             envs.remove(env_name)
         envs.insert(0, env_name)
 
+    @property
+    def planner_language(self) -> str:
+        """The spoken language to name in the planner prompt. "" when Sarvam
+        already turned the speech into English."""
+        if split_spec(self.stt)[0] == "sarvam" and self.sarvam_mode == "translate":
+            return ""
+        return self.stt_language
+
     def turns_for(self, mode: str) -> int:
         """The turn limit for a run in `mode` (dry-run, background, drive,
         guide). The user's own max_turns wins; otherwise Drive gets more
@@ -361,7 +378,10 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     elif isinstance(current, float):
         expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ValueError(f"config {key!r} must be a finite number") from None
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):
@@ -411,7 +431,15 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
 
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
     if isinstance(current, bool):
-        return raw.lower() in {"1", "true", "yes", "on"}
+        # A typo must not read as False: that would turn dry_run or
+        # confirmations off. Blank stays False, as before.
+        value = raw.strip().lower()
+        if value in {"1", "true", "yes", "on"}:
+            return True
+        if value in {"", "0", "false", "no", "off"}:
+            return False
+        name = env or "value"
+        raise ConfigError(f"{name} must be one of 1/0, true/false, yes/no, on/off, got {raw!r}")
     if isinstance(current, int):
         try:
             return int(raw)
@@ -429,7 +457,9 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
             raise ConfigError(f"{name} must be a finite number, got {raw!r}")
         return value
     if isinstance(current, list):
-        return [p for p in raw.split(",") if p]
+        # Strip each item: "a, b" must not keep the leading space, and a
+        # whitespace-only entry ("a, , b") is not a real value.
+        return [p.strip() for p in raw.split(",") if p.strip()]
     return raw
 
 
@@ -464,6 +494,45 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _read_toml(path: Path) -> dict[str, Any]:
+    # Windows PowerShell writes UTF-16 with a BOM when redirecting to a file.
+    raw = path.read_bytes()
+    return tomllib.loads(raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"))
+
+
+def check_config_file(path: str | Path) -> list[str]:
+    """Problems in a config TOML file, for `freefall config check`.
+
+    Returns warning lines (unknown keys, keys a working-directory config may
+    not set, values that would be rejected at load) and raises ConfigError
+    when the file itself cannot be read or parsed. An empty list means the
+    file loads cleanly.
+    """
+    out: list[str] = []
+    try:
+        data = _read_toml(Path(path).expanduser())
+    except (OSError, ValueError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+        raise ConfigError(f"cannot read config {path}: {detail}") from exc
+    if not isinstance(data, dict):
+        return out
+    names = {f.name for f in fields(Config)}
+    allowed = names | {"keys", "base_urls", "ollama"}
+    for raw_key in data:
+        key = str(raw_key).replace("-", "_")
+        if key not in allowed:
+            out.append(f"unknown key {raw_key!r} (not a Freefall setting; check spelling)")
+    if Path(path).resolve() == CWD_CONFIG.resolve():
+        for raw_key in data:
+            if str(raw_key).replace("-", "_") in CWD_CONFIG_UNTRUSTED:
+                out.append(f"{raw_key!r} is ignored from ./freefall.toml (use the user config or --config)")
+    try:
+        _apply(Config(), data)
+    except ValueError as exc:
+        out.append(str(exc))
+    return out
+
+
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
@@ -471,8 +540,7 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         if path is None and not p.is_file():
             continue
         try:
-            # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
-            data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
+            data = _read_toml(p)
             if path is None and p == CWD_CONFIG:
                 data = _only_adds_exclusions(cfg, _untrusted(data))
             _apply(cfg, data)
@@ -489,6 +557,11 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
     if overrides:
         _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+    # Check the effective value so a valid override can replace a TOML nan or inf.
+    for f in fields(cfg):
+        value = getattr(cfg, f.name)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ConfigError(f"config {f.name!r} must be a finite number")
     # Path("") is the current directory. Only store notes, tasks or logs
     # there if the user chose it explicitly (e.g. ".").
     if not cfg.data_dir.strip():

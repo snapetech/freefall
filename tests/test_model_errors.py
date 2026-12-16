@@ -92,6 +92,25 @@ def test_responses_failed_event_keeps_the_reason(key, responses):
     assert fail_with(provider) == "OpenAI Responses: response.failed: overloaded (server_error)"
 
 
+@pytest.mark.parametrize(
+    "fields, reason",
+    [
+        (
+            {"message": "Retry in 20 seconds.", "code": "rate_limit_exceeded"},
+            ": Retry in 20 seconds. (rate_limit_exceeded)",
+        ),
+        ({"message": "x" * 190 + FAKE_KEY + " tail"}, ": " + "x" * 190 + "[redacted]"),
+        ({"code": "server_error"}, ": server_error"),
+        ({"message": {"input": "private"}}, ""),
+        ({"error": {"message": "overloaded"}, "message": "private"}, ": overloaded"),
+    ],
+)
+def test_responses_error_event_keeps_only_the_reason(key, responses, fields, reason):
+    event = {"type": "error", "sequence_number": 1, "param": "private", **fields}
+    provider = responses(lambda r: httpx.Response(200, content=f"data: {json.dumps(event)}\n\n".encode()))
+    assert fail_with(provider) == "OpenAI Responses: error" + reason
+
+
 def test_error_text_names_the_host_and_hides_urls():
     request = httpx.Request("POST", "https://user:pw" + AT + "api.example.com/v1/models/x?key=AIza" + "S" * 35)
     assert error_text(httpx.ConnectError("All connection attempts failed", request=request)) == (

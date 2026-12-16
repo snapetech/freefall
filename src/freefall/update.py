@@ -104,9 +104,13 @@ class Feed:
         return f"{self.download_base}/{self.repo}/releases/download/{tag}/{name}"
 
     def check_url(self, url: str) -> None:
-        parts = urlsplit(url)
+        try:
+            parts = urlsplit(url)
+            port = parts.port  # a malformed port is a refusal, not a crash
+        except ValueError:
+            raise UpdateError("Refused a download: updates come only from GitHub over HTTPS.") from None
         host = (parts.hostname or "").lower()
-        netloc = host if parts.port is None else f"{host}:{parts.port}"
+        netloc = host if port is None else f"{host}:{port}"
         if parts.scheme != self.scheme or netloc not in self.allowed or parts.username or parts.password:
             raise UpdateError(
                 f"Refused a download from {parts.scheme}://{netloc or '?'}: updates come only from GitHub over HTTPS."
@@ -115,15 +119,19 @@ class Feed:
     @classmethod
     def loopback(cls, base: str, keys_file: Path | None = None, repo: str = FEED_REPO) -> "Feed":
         """A fake GitHub on this machine (tests). Refuses any other address."""
-        parts = urlsplit(base.rstrip("/"))
+        try:
+            parts = urlsplit(base.rstrip("/"))
+            port = parts.port
+        except ValueError:
+            raise UpdateError(f"{TEST_FEED_ENV} must be http://127.0.0.1:PORT, got {base!r}") from None
         host = (parts.hostname or "").lower()
         try:
             loop = host == "localhost" or ipaddress.ip_address(host).is_loopback
         except ValueError:
             loop = False
-        if parts.scheme != "http" or not loop or parts.port is None:
+        if parts.scheme != "http" or not loop or port is None:
             raise UpdateError(f"{TEST_FEED_ENV} must be http://127.0.0.1:PORT, got {base!r}")
-        netloc = f"{host}:{parts.port}"
+        netloc = f"{host}:{port}"
         root = f"http://{netloc}"
         return cls(
             repo=repo,
@@ -398,7 +406,10 @@ def pick_release(releases: list, current: tuple[int, int, int]) -> dict | None:
         v = tag_version(r.get("tag_name") if isinstance(r.get("tag_name"), str) else "")
         if v is None or v <= best_v:
             continue
-        names = {a.get("name") for a in r.get("assets") or [] if isinstance(a, dict)}
+        assets = r.get("assets")
+        if not isinstance(assets, list):
+            continue
+        names = {a["name"] for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
         if MANIFEST_NAME in names and SIGNATURE_NAME in names:
             best, best_v = r, v
     return best
@@ -436,6 +447,8 @@ def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[b
         releases = json.loads(raw)
     except ValueError:
         raise UpdateError("GitHub's answer was not readable. Try again later.") from None
+    if not isinstance(releases, list):
+        raise UpdateError("GitHub's answer was not readable. Try again later.")
     rel = pick_release(releases, current)
     if rel is None:
         return {"status": "up_to_date", "message": "Freefall is up to date."}
@@ -549,7 +562,11 @@ def cmd_update(args) -> int:
                         step["last"] = pct
                         print(json.dumps({"progress": got, "total": total}), file=sys.stderr, flush=True)
 
-            out = download(current, args.to, args.platform, progress=report)
+            try:
+                out = download(current, args.to, args.platform, progress=report)
+            except OSError as exc:
+                detail = exc.strerror or type(exc).__name__
+                raise UpdateError(f"Could not save the update to {args.to}: {detail}.") from None
     except UpdateError as exc:
         # The releases page, so the app can offer "View releases".
         out = {"status": "error", "current": current, "error": str(exc), "releases_url": Feed().releases_page}

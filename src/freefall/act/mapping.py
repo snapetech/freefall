@@ -10,6 +10,7 @@ NSScreen space is the bottom-left one).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..types import DisplayGeometry, Frame
@@ -24,6 +25,18 @@ class Mapping:
     width_pt: float
     height_pt: float
     display_id: int = 0
+
+    def __post_init__(self) -> None:
+        if self.shot_w <= 0 or self.shot_h <= 0:
+            raise ValueError("Mapping screenshot dimensions must be positive")
+        if not (math.isfinite(self.origin_x) and math.isfinite(self.origin_y)):
+            raise ValueError("Mapping origin must be finite")
+        if (
+            not (math.isfinite(self.width_pt) and math.isfinite(self.height_pt))
+            or self.width_pt <= 0
+            or self.height_pt <= 0
+        ):
+            raise ValueError("Mapping display dimensions must be positive and finite")
 
     @classmethod
     def for_frame(cls, frame: Frame) -> "Mapping":

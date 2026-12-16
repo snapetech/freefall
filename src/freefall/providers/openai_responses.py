@@ -102,11 +102,19 @@ class OpenAIResponses:
 
 
 def _event_reason(event: dict) -> str:
-    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+    """Return a scrubbed reason for a failed stream, or an empty string."""
     err = event.get("error")
     if not isinstance(err, dict):
         response = event.get("response")
         err = response.get("error") or response.get("incomplete_details") if isinstance(response, dict) else None
+    if not isinstance(err, dict) and event.get("type") == "error":
+        # Responses puts these fields on the event itself. Never echo the whole event.
+        message = event.get("message")
+        code = event.get("code")
+        if isinstance(message, str) and message.strip():
+            err = {"message": message, "code": code}
+        elif isinstance(code, str) and code.strip():
+            err = {"message": code}
     if not isinstance(err, dict):
         return ""
     text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)

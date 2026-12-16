@@ -99,3 +99,10 @@ def test_wire_opens_without_planner_and_refuses_unknown_scheme():
             await asyncio.wait_for(session.job, 2)
 
     asyncio.run(asyncio.wait_for(run(), 6))
+
+
+@pytest.mark.parametrize("folder", [r"C:\Projects\demo", "D:/data", r"c:\temp"])
+def test_windows_drive_path_is_a_folder_not_an_unknown_scheme(folder):
+    command = parse_line("open " + quote(folder))
+    assert isinstance(command, Command) and command.args["text"] == folder
+    assert instant.plan(instant.match("open " + folder), 640, 400) == ["open " + quote(folder)]

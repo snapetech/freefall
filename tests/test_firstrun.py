@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
+from types import SimpleNamespace
 
 from PIL import Image
 
@@ -17,6 +18,7 @@ from freefall.cli import (
     doctor_fixes,
     doctor_notes,
     exit_with_app,
+    interpreter_line,
     main,
     selected_key_report,
     serve_notes,
@@ -144,6 +146,7 @@ def test_serve_says_where_the_key_came_from(monkeypatch):
 
 
 def test_serve_without_key_says_who_should_supply_it(monkeypatch):
+    monkeypatch.setattr("freefall.cli.sys", SimpleNamespace(platform="darwin"))
     _clear_keys(monkeypatch)
     monkeypatch.setenv("FREEFALL_APP_KEYS", "")  # started by the app, nothing saved
     assert "not saved in Freefall.app" in serve_notes(Config(provider="openrouter:x/y", decider="local"))[0]
@@ -152,13 +155,28 @@ def test_serve_without_key_says_who_should_supply_it(monkeypatch):
     assert "export OPENROUTER_API_KEY=" in note and "reach only the brain the app starts" in note
 
 
+def test_windows_serve_without_key_points_to_powershell(monkeypatch):
+    monkeypatch.setattr("freefall.cli.sys", SimpleNamespace(platform="win32"))
+    _clear_keys(monkeypatch)
+    monkeypatch.delenv("FREEFALL_APP_KEYS", raising=False)
+    cfg = Config(provider="openrouter:x/y", decider="local")
+    (note,) = serve_notes(cfg)
+    assert "$env:OPENROUTER_API_KEY" in note and "PowerShell" in note
+    assert "restart freefall serve" in note
+    assert "export " not in note and "Freefall.app" not in note
+
+    monkeypatch.delenv("MY_MODEL_KEY", raising=False)
+    cfg.set_key_env("openrouter", "MY_MODEL_KEY")
+    assert "$env:MY_MODEL_KEY" in serve_notes(cfg)[0]
+    monkeypatch.setenv("MY_MODEL_KEY", FAKE_OR_KEY)
+    assert serve_notes(cfg) == ["model openrouter:x/y uses MY_MODEL_KEY, from this environment"]
+
+
 class _Run:
     def __init__(self, provider, has_key):
         self.provider, self.has_key, self.calls = provider, has_key, []
 
     def __call__(self, argv):
-        from types import SimpleNamespace
-
         self.calls.append(argv)
         if argv[0].endswith("defaults"):
             return SimpleNamespace(returncode=0 if self.provider else 1, stdout=(self.provider or "") + "\n")
@@ -215,8 +233,9 @@ def test_serve_parser_accepts_provider_flags():
 
 
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
-    async def fake_serve(*args, **kwargs):
-        return None
+    async def fake_serve(*args, on_listening=None, **kwargs):
+        if on_listening is not None:
+            on_listening()
 
     monkeypatch.setattr("freefall.server.serve", fake_serve)
     for value in ("off", "none"):
@@ -224,6 +243,17 @@ def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
         assert args.func(args) in (None, 0)
     captured = capsys.readouterr()
     assert "unknown pointer" not in captured.err and captured.out.count("brain listening on") == 2
+
+
+def test_bundled_brain_python_needs_no_manifest(tmp_path):
+    # The Windows MSI ships brain/python without the macOS manifest (#1048).
+    prefix = tmp_path / "brain" / "python"
+    prefix.mkdir(parents=True, exist_ok=True)
+    line = interpreter_line(str(prefix / "python.exe"), str(prefix), str(prefix))
+    assert "bundled" in line and "not bundled" not in line
+    (tmp_path / "brain" / "manifest.json").write_text("{}")
+    line = interpreter_line(str(prefix / "python.exe"), str(prefix), str(prefix))
+    assert "bundled in Freefall.app" in line
 
 
 def test_demo_script_is_valid_and_harmless():

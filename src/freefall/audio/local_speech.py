@@ -34,16 +34,21 @@ THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
 
 
+if sys.platform == "win32":
+    _INSTALL = 'From the Freefall source folder, run python -m pip install -e ".[local-stt]"'
+    _PYTHON_FIX = f"Create and activate a new virtual environment with a supported Python version. {_INSTALL}"
+    _RUNTIME_FIX = f"Activate the virtual environment you use for Freefall. {_INSTALL}"
+else:
+    _PYTHON_FIX = "Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
+    _RUNTIME_FIX = (
+        "Freefall.dmg includes it; for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
+    )
+
 UNSUPPORTED = (
     "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
-    f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
+    f"{sys.version_info[0]}.{sys.version_info[1]} here. {_PYTHON_FIX}"
 )
-
-
-NO_RUNTIME = (
-    "On-device speech is not part of this brain (the local-stt extra). Freefall.dmg includes it; "
-    "for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
-)
+NO_RUNTIME = f"On-device speech is not part of this brain (the local-stt extra). {_RUNTIME_FIX}"
 
 
 class LocalSpeechError(RuntimeError):
@@ -203,13 +208,13 @@ def runtime_available() -> bool:
 
 def problem(spec: str) -> str | None:
     """Why this model cannot run now and what to do about it, or None."""
-    fix = f"Download it in Settings > Voice, or run: freefall speech-model install {spec}"
     if not python_supported():
         return UNSUPPORTED
     if not runtime_available():
         return NO_RUNTIME
     if not installed(spec):
-        return f"The speech model {spec} is not downloaded. {fix}"
+        action = "Run" if sys.platform == "win32" else "Download it in Settings > Voice, or run:"
+        return f"The speech model {spec} is not downloaded. {action} freefall speech-model install {spec}"
     return None
 
 
@@ -313,9 +318,10 @@ def language(supported: tuple[str, ...]) -> str:
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
             pass
-    wanted.append(os.environ.get("LANG", ""))
+    wanted.append(os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", ""))
     for tag in wanted:
-        code = tag.replace("_", "-").split("-")[0].lower()
+        locale_tag = tag.partition(".")[0].partition("@")[0]
+        code = locale_tag.replace("_", "-").split("-")[0].lower()
         if code in supported:
             return code
     return supported[0]
@@ -337,12 +343,33 @@ class Model:
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
 
-    def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
+    def _waveform(self, pcm: bytes, rate: int):
         np = self.np
-        wave = np.frombuffer(pcm[: len(pcm) // 2 * 2], np.int16).astype(np.float32) / 32768
+        samples = np.frombuffer(pcm, np.int16, count=len(pcm) // 2)
+        if rate == 24_000:
+            # For the app's 24 kHz audio, sample at 0, 1.5, 3, 4.5 and so on.
+            # Each triple gives its first sample and the midpoint of the next
+            # two. A trailing pair gives one sample and a lone sample gives none.
+            wave = np.empty(len(samples) * 2 // 3, dtype=np.float32)
+            wave[::2] = samples[:-1:3]
+            # Widen before adding so loud pairs cannot overflow int16.
+            np.add(samples[1:-1:3], samples[2::3], out=wave[1::2], dtype=np.float32)
+            wave[1::2] *= 0.5
+            wave *= 1 / 32768
+            return wave
+        if rate > RATE and rate % RATE == 0:
+            # Integer steps land exactly on input samples. Keep only full steps.
+            step = int(rate // RATE)
+            samples = samples[: len(samples) // step * step : step]
+            rate = RATE
+        wave = np.multiply(samples, 1 / 32768, dtype=np.float32)
         if rate != RATE and len(wave):
             at = np.arange(int(len(wave) * RATE / rate)) * rate / RATE
             wave = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
+        return wave
+
+    def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
+        wave = self._waveform(pcm, rate)
         if len(wave) < RATE // 10:
             return ""
         # The loaded model is shared. Override its default only for this utterance.

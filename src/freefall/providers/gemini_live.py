@@ -235,6 +235,9 @@ class GeminiLiveSession:
         self._ws_cm: Any = None
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
+        self._rotation_done = asyncio.Event()
+        self._rotation_done.set()
+        self._rotation_deadline: float | None = None
         self._last_frame_at: float | None = None
         self._cancel_event = asyncio.Event()
         self._closed = False
@@ -310,6 +313,14 @@ class GeminiLiveSession:
 
     async def close(self) -> None:
         self._closed = True
+        self._rotation_done.set()
+        await self._close_socket()
+
+    async def _close_socket(self) -> None:
+        # A close during __aenter__ must leave its manager for the rotation
+        # to exit once the socket actually opens.
+        if self._ws is None:
+            return
         cm = self._ws_cm
         self._ws_cm = None
         self._ws = None
@@ -327,23 +338,32 @@ class GeminiLiveSession:
             return False
         if not self.state.valid_handle(self._clock()):
             return False
-        await self.close()
-        self.state.reconnect_count += 1
-        self.state.go_away_received = False
-        await self.connect(timing=timing)
+        await self._replace_socket(timing)
         return True
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
-        if self._ws is None and not self._closed:
-            # A socket rotation (goAway or drop) is in progress: wait for it.
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                if self._ws is not None or self._closed:
-                    break
-        if self._ws is None:
-            raise ProviderError("Gemini Live WebSocket is not connected")
+        # Setup alone can use the new socket while the first queued writer
+        # holds the send lock waiting for setupComplete.
+        if "setup" in payload and not self._rotation_done.is_set():
+            await self._write_json(payload)
+            return
         async with self._send_lock:
-            await self._ws.send(json.dumps(payload))
+            # Rotation may start while we're queued behind an earlier send.
+            while not self._rotation_done.is_set():
+                # Share the old five-second wait budget across queued writers.
+                if self._rotation_deadline is None:
+                    self._rotation_deadline = asyncio.get_running_loop().time() + 5
+                try:
+                    async with asyncio.timeout_at(self._rotation_deadline):
+                        await self._rotation_done.wait()
+                except TimeoutError as exc:
+                    raise ProviderError("Gemini Live WebSocket rotation timed out") from exc
+            await self._write_json(payload)
+
+    async def _write_json(self, payload: dict[str, Any]) -> None:
+        if self._ws is None or self._closed:
+            raise ProviderError("Gemini Live WebSocket is not connected")
+        await self._ws.send(json.dumps(payload))
         self.last_send_at = self._clock()
 
     async def send_tool_response(self, responses: Sequence[Mapping[str, Any]]) -> None:
@@ -376,21 +396,30 @@ class GeminiLiveSession:
 
     async def _rotate(self) -> bool:
         """Open a new socket with the resumption handle (no reconnect budget)."""
-        cm = self._ws_cm
-        self._ws_cm = None
-        self._ws = None
-        if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
-        self.state.reconnect_count += 1
-        self.state.go_away_received = False
         try:
-            await self.connect()
+            await self._replace_socket()
         except Exception:
             return False
         return True
+
+    async def _replace_socket(self, timing: StreamTiming | None = None) -> None:
+        """Keep queued sends in order across both kinds of reconnect."""
+        self._rotation_deadline = None
+        self._rotation_done.clear()
+        try:
+            await self._close_socket()
+            if self._closed:
+                raise ProviderError("Gemini Live WebSocket is not connected")
+            self.state.reconnect_count += 1
+            self.state.go_away_received = False
+            await self.connect(timing=timing)
+        except BaseException:
+            # Wake waiting writers on failure or cancellation without letting
+            # them write to a half-open socket.
+            await self.close()
+            raise
+        finally:
+            self._rotation_done.set()
 
     async def send_audio(self, pcm_chunk: bytes, *, sample_rate: int | None = None) -> None:
         """Send one raw 16-bit little-endian mono PCM audio chunk."""

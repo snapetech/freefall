@@ -58,6 +58,9 @@ def guard_for(cfg: Config) -> Callable[[bytes], None] | None:
         x0, y0, x1, y1 = (int(v) for v in cfg.pointer_guard_box.split(","))
     except ValueError as exc:
         raise PointerError("pointer_guard_box must be x0,y0,x1,y1") from exc
+    # A reversed box would only fail later, inside Pillow, on every frame.
+    if x1 < x0 or y1 < y0:
+        raise PointerError(f"pointer_guard_box must have x0 <= x1 and y0 <= y1, got {cfg.pointer_guard_box!r}")
     from ..privacy import check
 
     return lambda jpeg: check(jpeg, (x0, y0, x1, y1))

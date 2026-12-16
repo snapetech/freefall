@@ -19,6 +19,8 @@ from ..config import load_config
 from ..server import Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
+CONTROL_QUERY_TIMEOUT_S = 10.0
+CONTROL_QUERIES = {"observe", "tasks", "task_status"}
 
 
 class LocalHTTP(FastMCP):
@@ -94,9 +96,12 @@ class Bridge:
             if token is not None:
                 request["token"] = token
             try:
-                writer.write(json.dumps(request).encode() + b"\n")
-                await writer.drain()
-                response = json.loads(await reader.readline())
+                async with asyncio.timeout(CONTROL_QUERY_TIMEOUT_S if op in CONTROL_QUERIES else None):
+                    writer.write(json.dumps(request).encode() + b"\n")
+                    await writer.drain()
+                    response = json.loads(await reader.readline())
+            except TimeoutError:
+                raise ValueError("Brain control query timed out") from None
             finally:
                 writer.close()
             if token is not None and response.get("error") == "unauthorized":
@@ -156,7 +161,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def freefall_task_status(id: int) -> dict:
         """Look up one task by numeric ID, including notes and completion state. An ID from
-        before the app reconnected is an unknown task, never another one."""
+        before the app reconnected or the brain restarted is an unknown task, never another one."""
         return await bridge.call("task_status", id=id)
 
     @m.tool()
@@ -174,6 +179,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
+        if not isinstance(instruction, str) or not instruction.strip() or not instruction.isprintable():
+            raise ValueError("point instruction must be a single printable line")
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
@@ -198,15 +205,23 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 def run(http):
     if not http:
         return build().run()
-    host, port = http.rsplit(":", 1)
+    if ":" not in http:
+        raise ValueError("MCP HTTP listen address must be 127.0.0.1:PORT")
+    host, port_str = http.rsplit(":", 1)
     if host != "127.0.0.1":
         raise ValueError("MCP HTTP requires 127.0.0.1")
+    try:
+        port = int(port_str)
+    except ValueError:
+        raise ValueError(f"invalid MCP HTTP port: {port_str!r}") from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"invalid MCP HTTP port: {port}")
 
     async def serve_http():
         # A shared local brain must survive individual stateless HTTP requests.
         bridge = Bridge()
         try:
-            await build(bridge, host, int(port), http=True).run_streamable_http_async()
+            await build(bridge, host, port, http=True).run_streamable_http_async()
         finally:
             await bridge.close()
 

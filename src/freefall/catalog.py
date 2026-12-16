@@ -111,7 +111,9 @@ def parse(vendor: str, body: Any) -> list[Model]:
         raise CatalogError(f"{vendor} catalog: no model list in the answer")
     out = []
     for entry in data:
-        if not isinstance(entry, dict) or not entry.get("id"):
+        # A blank id ("  ") would pass truthiness, land in the cache, then fail the
+        # stricter strip() check on read and invalidate the whole cached catalog.
+        if not isinstance(entry, dict) or not str(entry.get("id") or "").strip():
             continue
         try:
             model = PARSERS[vendor](entry)
@@ -144,22 +146,28 @@ def fetch(url: str, transport: httpx.BaseTransport | None = None) -> Any:
     """GET the public model list. Only user-agent and accept headers are sent:
     no key, no cookie (a fresh client with no cookie jar shared with anything)."""
     # trust_env=False: no ~/.netrc credentials and no proxy auth from the environment.
-    with httpx.Client(
-        timeout=TIMEOUT,
-        transport=transport,
-        follow_redirects=False,
-        trust_env=False,
-        headers={"user-agent": USER_AGENT, "accept": "application/json"},
-    ) as c:
-        resp = c.get(url)
+    with (
+        httpx.Client(
+            timeout=TIMEOUT,
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+            headers={"user-agent": USER_AGENT, "accept": "application/json"},
+        ) as c,
+        c.stream("GET", url) as resp,
+    ):
+        host = httpx.URL(url).host
         if resp.status_code >= 400:
-            raise CatalogError(f"HTTP {resp.status_code} from {httpx.URL(url).host}")
-        if len(resp.content) > MAX_BYTES:
-            raise CatalogError(f"catalog from {httpx.URL(url).host} is larger than {MAX_BYTES // 2**20} MB")
+            raise CatalogError(f"HTTP {resp.status_code} from {host}")
+        body = bytearray()
+        for chunk in resp.iter_bytes():
+            if len(body) + len(chunk) > MAX_BYTES:
+                raise CatalogError(f"catalog from {host} is larger than {MAX_BYTES // 2**20} MB")
+            body.extend(chunk)
         try:
-            return resp.json()
+            return json.loads(body)
         except ValueError:
-            raise CatalogError(f"catalog from {httpx.URL(url).host} is not JSON") from None
+            raise CatalogError(f"catalog from {host} is not JSON") from None
 
 
 def cache_path(cfg: Config, vendor: str) -> Path:

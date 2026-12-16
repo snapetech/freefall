@@ -1,4 +1,4 @@
-"""Exercise doctor through the real Gemini adapter without sending requests."""
+"""Exercise doctor through the real provider adapters without sending requests."""
 
 from unittest.mock import AsyncMock
 
@@ -6,19 +6,25 @@ import pytest
 
 from freefall import cli
 from freefall.config import Config
-from freefall.providers import gemini
+from freefall.providers import gemini, vercel
 from freefall.providers.base import ProviderError
 
 
 @pytest.fixture
 def doctor(monkeypatch, capsys):
-    cfg = Config(provider="gemini:selected", decider="local", key_envs={"gemini": ["TEST_GEMINI_KEY"]})
+    cfg = Config(
+        provider="gemini:selected",
+        decider="local",
+        key_envs={"gemini": ["TEST_GEMINI_KEY"], "vercel": ["TEST_VERCEL_KEY"]},
+    )
     monkeypatch.setenv("TEST_GEMINI_KEY", "fixture")
+    monkeypatch.setenv("TEST_VERCEL_KEY", "fixture")
     monkeypatch.setattr(cli, "_config_from_args", lambda args: cfg)
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "_local_servers", AsyncMock(return_value=[]))
     monkeypatch.setattr(cli, "_port_open", lambda *args: True)
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
+    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
     for check in ("pointer_check", "voice_check", "chatgpt_plan_check"):
         monkeypatch.setattr(cli, check, lambda cfg: ("ok", None))
 
@@ -37,7 +43,12 @@ def doctor(monkeypatch, capsys):
                 raise ProviderError("model unavailable")
             yield {"candidates": [{"content": {"parts": parts if parts is not None else [{"text": "ok"}]}}]}
 
+        async def vercel_stream(url, *, payload, **kwargs):
+            calls.append(payload["model"])
+            yield {"error": {"message": "model unavailable"}}
+
         monkeypatch.setattr(gemini, "sse_json", stream)
+        monkeypatch.setattr(vercel, "sse_json", vercel_stream)
         assert cli.main(["doctor", *args]) == 0
         return calls, capsys.readouterr().out
 
@@ -51,6 +62,14 @@ def test_ping_uses_configured_model_even_with_alias(doctor, provider):
     assert "All good" in output
 
 
+def test_ping_reports_failure_from_configured_vercel_model(doctor, monkeypatch):
+    monkeypatch.delenv("TEST_GEMINI_KEY")
+    calls, output = doctor("--ping", provider="vercel:google/selected")
+    assert calls == ["google/selected"]
+    assert "model unavailable" in output
+    assert "To fix" in output and "All good" not in output
+
+
 @pytest.mark.parametrize("parts", [[], [{"text": "  "}], [{"thought": True, "text": "internal"}]])
 def test_empty_or_thought_only_reply_is_not_a_success(doctor, parts):
     _, output = doctor("--ping", parts=parts)
@@ -61,7 +80,15 @@ def test_empty_or_thought_only_reply_is_not_a_success(doctor, parts):
 
 
 def test_explicit_pings_replace_defaults_and_failures_reach_summary(doctor):
-    calls, output = doctor("--ping", "--ping-spec", "gemini:first", "--ping-spec", "google:second", fail=True)
+    calls, output = doctor(
+        "--ping",
+        "--ping-spec",
+        "gemini:first",
+        "--ping-spec",
+        "google:second",
+        provider="vercel:google/selected",
+        fail=True,
+    )
     assert calls == ["first", "second"]
     assert "model unavailable" in output
     assert "To fix" in output and "All good" not in output

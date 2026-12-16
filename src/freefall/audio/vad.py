@@ -24,7 +24,17 @@ def rms_dbfs(pcm: bytes) -> float:
     s.frombytes(pcm[: len(pcm) // 2 * 2])
     if not s:
         return -120.0
-    acc = sum(x * x for x in s) / len(s)
+    if hasattr(math, "sumprod"):
+        # Short integer sums are faster on loud PCM on Windows. Divide only once
+        # so the final partial block has the same weight per sample.
+        block_size = 80
+        energy = 0
+        for i in range(0, len(s), block_size):
+            block = s[i : i + block_size]
+            energy += math.sumprod(block, block)
+    else:  # Python 3.11
+        energy = sum(x * x for x in s)
+    acc = energy / len(s)
     if acc <= 0:
         return -120.0
     return 20 * math.log10(math.sqrt(acc) / 32768.0)
@@ -69,6 +79,8 @@ class EnergyVAD:
         # Count PCM16 samples so fractional milliseconds survive across chunks.
         if not pcm:
             return []
+        if len(pcm) % 2:
+            raise ValueError("PCM16 audio must contain whole samples")
         samples = len(pcm) // 2
         self._total_samples += samples
         db = rms_dbfs(pcm)
@@ -86,14 +98,17 @@ class EnergyVAD:
                 self._steady_samples = 0
                 self._buf = bytearray(b"".join(self._pre))
                 out.append(VADEvent("start", t=self._t))
+                if len(self._buf) / 2 / self.rate >= self.max_utterance_s:
+                    out.append(self._end(bytes(self._buf)))
             return out
         self._buf.extend(pcm)
         if voiced:
             self._peak_db = max(self._peak_db, db)
         self._silent_samples = 0 if voiced else self._silent_samples + samples
         self._steady(db, voiced, samples)
-        if emit_speech:
-            out.append(VADEvent("speech", bytes(self._buf), self._t))
+        snapshot = bytes(self._buf) if emit_speech else None
+        if snapshot is not None:
+            out.append(VADEvent("speech", snapshot, self._t))
         escaped = self.noise_escape_ms > 0 and self._steady_samples * 1000 >= self.noise_escape_ms * self.rate
         if escaped:
             # That steady sound is the room now: the next request has to rise
@@ -104,13 +119,16 @@ class EnergyVAD:
             or escaped
             or len(self._buf) / 2 / self.rate >= self.max_utterance_s
         ):
-            out.append(VADEvent("end", bytes(self._buf), self._t))
-            self._active = False
-            self._voiced_samples = 0
-            self._peak_db = -120.0
-            self._buf = bytearray()
-            self._pre = []
+            out.append(self._end(snapshot if snapshot is not None else bytes(self._buf)))
         return out
+
+    def _end(self, pcm: bytes) -> VADEvent:
+        self._active = False
+        self._voiced_samples = 0
+        self._peak_db = -120.0
+        self._buf = bytearray()
+        self._pre = []
+        return VADEvent("end", pcm, self._t)
 
     def utterance(self) -> bytes:
         """The open utterance so far (pre-roll included), or b"" between utterances."""

@@ -42,7 +42,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, unreadable_reply
+from ..providers.base import Message, Provider, ProviderError, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.acting import acting
@@ -94,6 +94,21 @@ RETARGET_POLL_S = 0.05
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+
+_RepeatAction = str | tuple[str, tuple[int, int]]
+
+
+def _action_line(action: _RepeatAction) -> str:
+    return action if isinstance(action, str) else action[0]
+
+
+def _pointer_after(cmd: Command, current: tuple[int, int] | None) -> tuple[int, int] | None:
+    a = cmd.args
+    if cmd.verb in ("move", "click", "double", "scroll") and "x" in a:
+        return a["x"], a["y"]
+    if cmd.verb == "drag":
+        return a["x2"], a["y2"]
+    return current
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -263,12 +278,18 @@ def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
     return keys in GLOBAL_COMBOS[resolve_platform(platform)]
 
 
-def same_app(opened: str, front: str) -> bool:
+def same_app(opened: str, front: str, *, confirmed_app: bool = False) -> bool:
     """Is `front` (the frontmost app's name) what `open "opened"` asked for?
-    Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
+    "Chrome" matches "Google Chrome". Allow Finder for possible folders,
+    but a confirmed app like "Path Finder" must not match Finder."""
     a = opened.strip().lower().removesuffix(".app").strip()
     b = front.strip().lower().removesuffix(".app").strip()
-    return bool(a and b) and (a in b or b in a or b == "finder")
+    if not a or not b:
+        return False
+    if b == "finder":
+        # Apps.find also matches a running app's exact bundle ID, ignoring case.
+        return not confirmed_app or a == b or opened.lower() == "com.apple.finder"
+    return a in b or b in a
 
 
 @dataclass
@@ -292,11 +313,16 @@ class Printer:
         self.out = out or sys.stdout
 
     def __call__(self, msg: str) -> None:
-        self.out.write(f"[{self.clock.now():7.3f}] {msg}\n")
-        self.out.flush()
+        self.raw(f"[{self.clock.now():7.3f}] {msg}")
 
     def raw(self, msg: str) -> None:
-        self.out.write(msg + "\n")
+        line = msg + "\n"
+        try:
+            self.out.write(line)
+        except UnicodeEncodeError:
+            # A redirected Windows stream can use a legacy code page.
+            encoding = getattr(self.out, "encoding", None) or "ascii"
+            self.out.write(line.encode(encoding, errors="backslashreplace").decode(encoding))
         self.out.flush()
 
 
@@ -451,6 +477,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._opened_is_app = False
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -458,8 +485,9 @@ class Brain:
         self.draw_budget = draw.DrawBudget()
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
-        self._turn_actions: list[str] = []
-        self._prev_actions: list[str] = []
+        self._posted_pointer: tuple[int, int] | None = None
+        self._turn_actions: list[_RepeatAction] = []
+        self._prev_actions: list[_RepeatAction] = []
         self._repeat_streak = 0
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -839,10 +867,7 @@ class Brain:
             out += self._focused()
         targets = [e for e in out if e]
         # Planned state after this line.
-        if v in ("move", "click", "double", "scroll") and "x" in a:
-            self._pointer_at = (a["x"], a["y"])
-        elif v == "drag":
-            self._pointer_at = (a["x2"], a["y2"])
+        self._pointer_at = _pointer_after(cmd, self._pointer_at)
         if v == "hold" and a.get("key") == "mouse":
             self._hold_points[id(cmd)] = self._pointer_at
             self._planned_held.add("mouse")
@@ -995,7 +1020,7 @@ class Brain:
             # finalize counted a hold (or a release) that never reached the OS.
             self.gate.held.clear()
             self.gate.held.update(held)
-        if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
+        if cmd.verb in MUTATING and self._turn_actions and _action_line(self._turn_actions[-1]) == cmd.as_written:
             self._turn_actions.pop()  # _repeats recorded a line that never ran
         if cmd.verb in draw.ALL_DRAW_VERBS:
             self.draw_budget.release(cmd)
@@ -1376,6 +1401,7 @@ class Brain:
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
+            self._posted_pointer = _pointer_after(cmd, self._posted_pointer)
             await self._retarget(cmd)
         if mouse and res.error is None:
             self._held_at = hold_at if cmd.verb == "hold" else None
@@ -1406,6 +1432,7 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            self._opened_is_app = res.open_is_app
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1794,6 +1821,10 @@ class Brain:
                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
                     self._log("stream_gap", turn=turn, waiting=guard.missing)
                     self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
+                elif not guard.text.strip() and not self._stopping():
+                    # A stream of role or usage events can end normally. Sending
+                    # the screen again with command feedback would waste a turn.
+                    raise ProviderError("the planner returned no text")
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
@@ -1856,8 +1887,13 @@ class Brain:
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
         turns ran these same actions and this turn is starting a third copy."""
+        action: _RepeatAction = cmd.as_written
+        # A mouse hold presses where the last posted move left it. A planned move
+        # may be skipped, for example when a stroke reaches its point limit.
+        if cmd.verb == "hold" and cmd.args.get("key") == "mouse" and self._posted_pointer is not None:
+            action = (cmd.as_written, self._posted_pointer)
         i = len(self._turn_actions)
-        self._turn_actions.append(cmd.as_written)
+        self._turn_actions.append(action)
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
@@ -1883,8 +1919,9 @@ class Brain:
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
         if self._repeat_streak == 1:
+            lines = "; ".join(map(_action_line, acts))
             self.feedback.append(
-                "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
+                f"You wrote exactly the same actions as last turn: {lines}. They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
             )
@@ -1905,7 +1942,11 @@ class Brain:
             checked_seq = f.seq
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
-            if self._already_changing(f) and await self._same_elements(f, base):
+            rect = f.meta.get("changed_rect")
+            if not (isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect)):
+                rect = None
+            known = rect is not None and self._already_changing(rect)
+            if known and await self._same_elements(f, base):
                 # The area that changed was already changing (a video, a
                 # ticker) and accessibility sees nothing new: the plan still
                 # holds, and no frame goes to a model. A change in a new area
@@ -1919,28 +1960,24 @@ class Brain:
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
             )
-            if answers and (answers[0].probability or 0) >= 0.6:
-                self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
+            p = answers[0].probability if answers else None
+            if p is not None and p >= 0.6:
+                self.print(f"needs_replan p={p:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
                 self.interrupt("needs_replan")
                 return
+            # Only learn an area when the decider says the plan still holds.
+            # Otherwise its bounding box could hide a later dialog.
+            if p is not None and 0 <= p <= 1 and rect is not None and not known:
+                self._changing_areas = (self._changing_areas + [list(rect)])[-16:]
 
-    def _already_changing(self, f: Frame, margin: int = 8) -> bool:
-        """True when the area that changed in `f` lies inside an area that
-        already changed on its own earlier in this task. Records the area
-        either way. False for a first change anywhere, or when the client
-        did not say where the frame changed."""
-        rect = f.meta.get("changed_rect")
-        if not (isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect)):
-            return False
+    def _already_changing(self, rect: list[int], margin: int = 8) -> bool:
+        """True when rect lies inside an area already changing on its own."""
         x, y, w, h = rect
-        known = any(
+        return any(
             x >= ax - margin and y >= ay - margin and x + w <= ax + aw + margin and y + h <= ay + ah + margin
             for ax, ay, aw, ah in self._changing_areas
         )
-        if not known:
-            self._changing_areas = (self._changing_areas + [list(rect)])[-16:]
-        return known
 
     async def _same_elements(self, f: Frame, base: Frame | None) -> bool:
         """True when the accessibility table read for frame `f` is the one
@@ -2064,7 +2101,7 @@ class Brain:
         if self._opened is None or self.cfg.dry_run or self.cfg.background:
             return None
         front = self.frontmost_app()
-        if not front or same_app(self._opened, front):
+        if not front or same_app(self._opened, front, confirmed_app=self._opened_is_app):
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 

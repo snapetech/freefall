@@ -104,13 +104,33 @@ class GeminiProvider:
                 ):
                     if "error" in ev:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
-                        status = err.get("status", "unknown")
+                        status = err.get("status")
+                        if not isinstance(status, str):
+                            status = "unknown"
+                        status = redact_provider_text(status)[:200]
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
                         raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
-                    for cand in ev.get("candidates", []):
-                        for part in cand.get("content", {}).get("parts", []):
+                    feedback = ev.get("promptFeedback")
+                    if isinstance(feedback, dict) and feedback.get("blockReason"):
+                        raise ProviderError("Gemini blocked the prompt")
+                    candidates = ev.get("candidates", [])
+                    if not isinstance(candidates, list):
+                        raise ProviderError("Gemini sent invalid candidates")
+                    for cand in candidates:
+                        if not isinstance(cand, dict):
+                            raise ProviderError("Gemini sent an invalid candidate")
+                        content = cand.get("content", {})
+                        if not isinstance(content, dict) or not isinstance(content.get("parts", []), list):
+                            raise ProviderError("Gemini sent invalid candidate content")
+                        for part in content.get("parts", []):
+                            if not isinstance(part, dict):
+                                raise ProviderError("Gemini sent an invalid part")
+                            if part.get("thought"):
+                                continue
                             text = part.get("text")
-                            if text and not part.get("thought"):
+                            if text is not None and not isinstance(text, str):
+                                raise ProviderError("Gemini sent a non-string text part")
+                            if text:
                                 self.timing.mark_token()
                                 # Any output rules out retrying the first request.
                                 # Only a nonblank reply confirms the fallback.
@@ -118,9 +138,13 @@ class GeminiProvider:
                                     yielded = not retried or not text.isspace()
                                 yield text
                     usage = ev.get("usageMetadata")
-                    if usage:
-                        self.timing.input_tokens = usage.get("promptTokenCount")
-                        self.timing.output_tokens = usage.get("candidatesTokenCount")
+                    if isinstance(usage, dict):
+                        prompt = usage.get("promptTokenCount")
+                        output = usage.get("candidatesTokenCount")
+                        if type(prompt) is int and prompt >= 0:
+                            self.timing.input_tokens = prompt
+                        if type(output) is int and output >= 0:
+                            self.timing.output_tokens = output
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True

@@ -62,6 +62,37 @@ def test_match_ax_targets_and_ordinals():
     assert get("send button") is None
 
 
+@pytest.mark.parametrize("target, element", [("Close button", FIXTURE[2]), ("second result", FIXTURE[4])])
+def test_live_local_choice_does_not_turn_a_miss_into_the_only_button(target, element):
+    from freefall.decide.local import LocalDecider
+
+    query = AsyncMock(return_value=[element])
+    resolver = Resolver(query, None, lambda: None, chooser=LocalDecider())
+    assert asyncio.run(resolver.find(target, wait_s=0)) is None
+
+
+@pytest.mark.parametrize("score, via", [(0.45, "grounder:fake"), (0.5, "grounder:fake"), (0.55, "ax+choice")])
+def test_live_ax_choice_must_beat_none_of_these(score, via):
+    from freefall.decide import Answer
+
+    async def choose(questions):
+        (q,) = questions
+        button, none = q.options
+        return [Answer(q.name, q.kind, choice=button, probabilities={button: score, none: 1 - score})]
+
+    frame = Frame(jpeg(), 1280, 831, 0)
+    grounder = Mock(locate=AsyncMock(return_value=(100, 80)))
+    grounder.name = "fake"
+    resolver = Resolver(AsyncMock(return_value=[FIXTURE[2]]), grounder, lambda: frame, chooser=Mock(decide=choose))
+    found = asyncio.run(resolver.find("Look up", wait_s=0))
+    assert found.via == via
+    if via == "ax+choice":
+        grounder.locate.assert_not_awaited()
+    else:
+        grounder.locate.assert_awaited_once_with("Look up", frame)
+        assert (found.x, found.y) == (100, 80)
+
+
 def test_voiced_and_resample():
     assert voiced(tone(0.04)) and not voiced(silence(0.04))
     out = resample_pcm16(tone(0.1), 24000, 16000)
@@ -619,6 +650,31 @@ def test_live_protocol_events_route_audio_and_stop():
 
 
 @pytest.mark.parametrize(
+    "provider, field, voiced",
+    [
+        ("openai-realtime", "output_modalities", ["audio"]),
+        ("qwen", "modalities", ["text", "audio"]),
+    ],
+)
+@pytest.mark.parametrize("data", [{}, {"speak": False}, {"speak": "yes"}, {"speak": True}])
+def test_live_start_requests_audio_only_on_opt_in(monkeypatch, provider, field, voiced, data):
+    cm, ws = AsyncMock(), AsyncMock()
+    cm.__aenter__.return_value = ws
+    monkeypatch.setattr("freefall.live.openai.connect", Mock(return_value=cm))
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "k")
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.live_provider = provider
+        await s.receive(json.dumps({"type": "live.start", "data": data}))
+        await s.live_stop()
+
+    asyncio.run(run())
+    update = json.loads(ws.send.await_args_list[0].args[0])
+    assert update["session"][field] == (voiced if data.get("speak") is True else ["text"])
+
+
+@pytest.mark.parametrize(
     ("data", "voiced"),
     [({}, False), ({"speak": False}, False), ({"speak": "yes"}, False), ({"speak": True}, True)],
 )
@@ -650,6 +706,46 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
     voice, sent = asyncio.run(run())
     assert any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in sent)
     assert voice == ([3] if voiced else [])
+
+
+@pytest.mark.parametrize(
+    ("provider", "speak", "field", "expected"),
+    [
+        ("openai-realtime:gpt-realtime-2.1", True, "output_modalities", ["audio"]),
+        ("openai-realtime:gpt-realtime-2.1", False, "output_modalities", ["text"]),
+        ("qwen:qwen3.8-omni-flash-realtime", True, "modalities", ["text", "audio"]),
+        ("qwen:qwen3.8-omni-flash-realtime", False, "modalities", ["text"]),
+    ],
+)
+def test_live_start_configures_spoken_output_modalities_on_backend(monkeypatch, provider, speak, field, expected):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+
+    async def fake_connect(self, system, tools):
+        return None
+
+    async def fake_events(self):
+        await asyncio.Event().wait()
+        yield LiveEvent("closed")
+
+    monkeypatch.setattr(OpenAIRealtimeBackend, "connect", fake_connect)
+    monkeypatch.setattr(OpenAIRealtimeBackend, "events", fake_events)
+
+    async def run():
+        cfg = Config(provider="fake:scripted", decider="local", live_provider=provider, grounder="")
+        s = Session(cfg, ws=AsyncMock())
+        s.owner = True
+        try:
+            await s.receive(json.dumps({"type": "live.start", "data": {"speak": speak}}))
+            assert s.live is not None
+            backend = s.live.backend
+            return backend.speak, backend.session_update("sys", [])["session"][field]
+        finally:
+            await s.close()
+
+    got_speak, modalities = asyncio.run(run())
+    assert got_speak is speak
+    assert modalities == expected
 
 
 @pytest.mark.parametrize("complete_after_interrupt", [False, True])
@@ -719,7 +815,7 @@ def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, comple
                 await agent._on_event(LiveEvent("turn_complete"))
             await asyncio.gather(*list(agent.tasks))
             assert agent.agent_text == ""
-            assert acted == [] and assessed == [] and agent.metrics.tool_calls == []
+            assert acted == [] and assessed == [] and not agent.metrics.tool_calls
 
             # Next turn: a real tool call and a fresh reply.
             await agent._on_event(LiveEvent("tool_call", name="act", args={"lines": ["press tab"]}, call_id="c1"))
@@ -786,6 +882,16 @@ def test_grounder_follows_the_provider_coordinate_space():
     px = Stub("pixels", "click 500 500")
     assert asyncio.run(grounder(px).locate("Search", frame)) == (500, 500)
     assert "1000x800" in px.prompt
+
+    # Gemini may narrate before pointing at the visible target.
+    for verb in ("click", "double", "move"):
+        reply = f'say "Here is Search"\n{verb} 250 200'
+        assert asyncio.run(grounder(Stub("pixels", reply)).locate("Search", frame)) == (250, 200)
+        assert asyncio.run(grounder(Stub("norm1000", reply)).locate("Search", frame)) == (250, 160)
+
+    # A document scroll is anchored at the screen center, not on Search.
+    for reply in ("scroll 500 400 0 100", "scroll 500 400 0 100\nclick 20 30"):
+        assert asyncio.run(grounder(Stub("pixels", reply)).locate("Search", frame)) is None
 
 
 def test_act_failed_ignores_words_inside_the_command():
@@ -1176,6 +1282,35 @@ def test_stop_does_not_wait_long_for_a_stalled_live_tool_reply(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("provider_cancel", [False, True])
+def test_live_stop_answers_a_queued_call_unless_the_provider_cancelled_it(provider_cancel):
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        try:
+            agent = s.live
+            agent.backend.send_tool_result = send = AsyncMock()
+            # Two calls in one provider message, with no event-loop turn between them.
+            status = LiveEvent("tool_call", call_id="status", name="task", args={"op": "status"})
+            await agent._on_event(LiveEvent("tool_call", call_id="stop", name="task", args={"op": "stop"}))
+            await agent._on_event(status)
+            if provider_cancel:
+                await agent._on_event(LiveEvent("tool_cancel", args={"ids": ["status"]}))
+            await asyncio.gather(*agent.tasks, return_exceptions=True)
+            replies = {c.args[0]: c.args[2] for c in send.await_args_list}
+            assert replies["stop"]["ok"]
+            if provider_cancel:
+                assert send.await_count == 1
+            else:
+                assert send.await_count == 2 and not replies["status"]["ok"]
+                await agent._on_event(status)
+                assert send.await_args.args == ("status", "task", replies["status"])
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_stop_never_leaves_the_session_busy_when_its_caller_is_cancelled():
     async def run():
         s, _ = local_session()
@@ -1192,9 +1327,20 @@ def test_stop_never_leaves_the_session_busy_when_its_caller_is_cancelled():
     asyncio.run(run())
 
 
-def test_make_backend_specs():
+def test_make_backend_specs(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
     cfg = Config()
     assert make_backend("fake:fixture", cfg).name == "fake:fixture"
+    for spec in (
+        "fake:fixture",
+        "gemini-live:gemini-4-live",
+        "openai-realtime:gpt-realtime-2.1",
+        "qwen:qwen3.8-omni-flash-realtime",
+    ):
+        assert make_backend(spec, cfg, speak=True).speak is True
+        assert make_backend(spec, cfg, speak=False).speak is False
     try:
         make_backend("nope:x", cfg)
     except ValueError as exc:
@@ -1406,3 +1552,72 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_live_pixel_click_on_risky_element_triggers_safety_floor(monkeypatch):
+    # Live tool_act resolves @"target" to raw pixel coordinates before calling
+    # Session.live_act -> SessionBrain.raw. Even when the decider scores 0.0,
+    # SafetyGate.floor must still catch risky elements under the click.
+    from freefall.decide.fake import FakeDecider
+    from freefall.server import dispatch
+
+    monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set())
+
+    async def run():
+        cfg = Config(provider="fake:scripted", decider="local", grounder="", live_provider="fake:fixture")
+        s = Session(cfg)
+        s.local, s.target_app, s.capture_mode = False, "FixtureApp", "app"
+        s.modes, s.mode = {"dry-run", "background"}, "background"
+        s.capabilities = {"ax.query", "ax.elements"}
+        s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now()))
+        elements = [
+            dict(n=1, role="AXButton", label="Search", id="search-button", x=100, y=100, w=80, h=30),
+            dict(n=2, role="AXButton", title="Send", id="send-button", x=400, y=500, w=100, h=40),
+        ]
+        s.ax_query = AsyncMock(return_value=elements)
+        sent = asyncio.Queue()
+
+        async def emit(kind, **data):
+            sent.put_nowait((kind, data))
+
+        s.emit = emit
+        monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
+        await s.live_start()
+        try:
+            await s.receive(
+                json.dumps(
+                    dict(
+                        type="ax.elements",
+                        data=dict(table="t1", frame_seq=1, frame=[1280, 831], elements=elements),
+                    )
+                )
+            )
+            async with asyncio.timeout(5):
+                # Non-risky pixel click resolves to Search and runs without asking.
+                search_task = asyncio.create_task(s.live.tool_act(['click @"Search"']))
+                cmd = (await next_of(sent, "computer.commands"))["cmds"][0]
+                assert cmd["line"] == "click 140 115"
+                await s.receive(
+                    json.dumps(
+                        dict(
+                            type="computer.command.results",
+                            data=dict(results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)]),
+                        )
+                    )
+                )
+                assert (await search_task)["ok"]
+
+                # Risky pixel click resolves to Send (click 450 520) and must ask.
+                send_task = asyncio.create_task(s.live.tool_act(['click @"Send"']))
+                ask = await next_of(sent, "confirm.request")
+                assert 'button "Send"' in ask["summary"]
+                await s.receive(
+                    json.dumps(dict(type="confirm.reply", data=dict(confirm_id=ask["confirm_id"], approved=False)))
+                )
+                out = await send_task
+                assert not out["ok"] and "not confirmed" in out["error"]
+                assert all(k != "computer.commands" for k, _ in list(sent._queue))
+        finally:
+            await s.close()
+
+    asyncio.run(run())

@@ -32,6 +32,7 @@ import shutil
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import wave
@@ -332,6 +333,7 @@ class Bench:
 
         r = RunResult(mode, i, client)
         counter = {"calls": 0, "images": 0}
+        previous_planner = self.cfg.provider
         orig = session_mod.get_decider
         session_mod.get_decider = lambda spec, cfg: CountingDecider(orig(spec, cfg), counter)
         orig_provider = session_mod.get_provider
@@ -340,9 +342,20 @@ class Bench:
 
             session_mod.get_provider = lambda spec, cfg: FakeProvider("fixture", script=self.planner_scripts)
         self.cfg.provider = planner
-        await self.fixture_up()
-        tag = mode if client == "headless" else f"{mode}-{client}"
-        proc, s, fh = await self.client_up(self.out_dir / f"freefall-{tag}-{i}.log", client)
+
+        def restore_models():
+            session_mod.get_decider = orig
+            session_mod.get_provider = orig_provider
+            self.cfg.provider = previous_planner
+
+        try:
+            await self.fixture_up()
+            tag = mode if client == "headless" else f"{mode}-{client}"
+            proc, s, fh = await self.client_up(self.out_dir / f"freefall-{tag}-{i}.log", client)
+        except BaseException:
+            # Setup can fail or be cancelled before there is a client to clean up.
+            restore_models()
+            raise
         tele = None
         guard = None
         watchdog = None
@@ -353,7 +366,11 @@ class Bench:
             if mode == "planner":
                 tele = s.telemetry = Telemetry(self.out_dir / "runs", s.clock)
             else:
-                await s.live_start(live_provider)
+                s.bench_live_trace = True
+                try:
+                    await s.live_start(live_provider)
+                finally:
+                    s.bench_live_trace = False
                 agent = s.live  # Keep this run's metrics even if the provider disconnects.
                 await asyncio.sleep(1.5)  # let the first frames reach the model
             stop = asyncio.Event()
@@ -388,8 +405,8 @@ class Bench:
             mins = max(r.active_s, 1e-3) / 60
             if mode == "live":
                 summ = agent.summary()
-                r.frames_to_model = agent.metrics.frames_sent
-                r.model_calls = len(agent.metrics.tool_calls)
+                r.frames_to_model = summ["frames_sent"]
+                r.model_calls = summ["tool_calls"]
                 g = agent.resolver.grounder
                 r.grounder_calls = g.calls if g else 0
                 r.cost_usd = summ["cost_usd"]
@@ -402,7 +419,7 @@ class Bench:
                     f"error {e}" for e in summ["errors"]
                 ]
                 (self.out_dir / f"trace-{tag}-{i}.json").write_text(
-                    json.dumps(agent.trace, indent=1, default=str), encoding="utf-8"
+                    json.dumps(list(agent.trace), indent=1, default=str), encoding="utf-8"
                 )
                 audio.cancel()
                 await asyncio.gather(audio, return_exceptions=True)
@@ -442,11 +459,10 @@ class Bench:
             r.guard_tripped = str(exc)
             r.notes.append(f"GuardTripped: {exc}")
         finally:
+            restore_models()
             if watchdog is not None:
                 watchdog.cancel()
                 await asyncio.gather(watchdog, return_exceptions=True)
-            session_mod.get_decider = orig
-            session_mod.get_provider = orig_provider
             if s.live is not None:
                 await s.live_stop()
             if guard is not None:
@@ -616,6 +632,20 @@ def _fmt(v, nd=0):
 
 
 async def bench_live(args, cfg: Config) -> int:
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    if not modes or set(modes) - {"live", "planner"} or len(modes) != len(set(modes)):
+        print("bench live: --modes must list live, planner, or both without repeats", file=sys.stderr)
+        return 2
+    if args.runs <= 0:
+        print("bench live: --runs must be positive", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("bench live: --timeout must be finite and positive", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.pause) or args.pause < 0:
+        print("bench live: --pause must be finite and nonnegative", file=sys.stderr)
+        return 2
+
     root = Path(__file__).resolve().parents[2]
     freefall = Path(args.freefall or root / "app/build/freefall-client")
     fixture = Path(args.fixture or root / "app/build/FixtureApp.app")
@@ -633,6 +663,10 @@ async def bench_live(args, cfg: Config) -> int:
     pcm, rate = read_wav(wav)
     span = voiced_span(pcm, rate)
     print(f"request: {wav} ({len(pcm) / 2 / rate:.2f} s, voiced {span[0]:.2f}-{span[1]:.2f} s)")
+    # The flag is the user's choice of Live model, like --planner: the brain
+    # lets a client pick only the configured one (safety/egress.py), and the
+    # bench session is not the app that owns the brain.
+    cfg.live_provider = args.live_provider
     # Offline: fake models, fake STT, local decider, no grounder. Nothing
     # leaves the machine; this measures Freefall's own pipeline.
     if args.live_provider.startswith("fake"):
@@ -645,7 +679,6 @@ async def bench_live(args, cfg: Config) -> int:
     bench.planner_scripts = await bench.calibrate() if args.planner.startswith("fake:fixture") else []
     await bench.start_brain()
     results: list[RunResult] = []
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     tripped = None
     try:
         for i in range(1, args.runs + 1):

@@ -313,6 +313,23 @@ def test_normalize_gemini_key_aliases():
     assert normalize_gemini_key("UnknownKeyXYZ") is None
 
 
+@pytest.mark.parametrize(
+    ("action", "args", "expected"),
+    [
+        ("press_key", {"key": "+"}, ["press plus"]),
+        ("press_key", {"key": "plus"}, ["press plus"]),
+        ("hotkey", {"keys": ["cmd", "+"]}, ["press cmd+plus"]),
+        ("key_combination", {"keys": "Control_L++"}, ["press control+plus"]),
+        ("key_combination", {"keys": "Control_L+Shift_L++"}, ["press control+shift+plus"]),
+    ],
+)
+def test_the_plus_key_is_not_eaten_by_the_combo_separator(action, args, expected):
+    lines = action_to_lines(action, args, width=1280, height=800)
+    assert lines == expected
+    for line in lines:
+        assert isinstance(parse_line(line, width=1280, height=800), Command)
+
+
 # ---------------------------------------------------------------------------
 # Mocked HTTP SSE tests for GeminiComputerUseProvider
 # ---------------------------------------------------------------------------
@@ -427,6 +444,55 @@ def test_computer_use_stream_sse_and_request_shape():
     assert provider.timing.done_at is not None
     assert provider.timing.input_tokens == 1200
     assert provider.timing.output_tokens == 45
+
+
+def _cu_event(*parts):
+    event = {"candidates": [{"content": {"parts": parts}}]}
+    return f"data: {json.dumps(event)}\n\n".encode()
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["Ready.\nWhich report?"],
+        ["Ready.\nWhich re", "port?"],
+        ["Ready.\n", "Which report?"],
+        ["Rea", "", "dy.\r", "\n\nWhich re", None, "port?\n"],
+        ["Ready.\n  \nWhich report?\n\n"],
+    ],
+)
+def test_computer_use_speaks_complete_lines_across_chunks(chunks):
+    body = b"".join(_cu_event({"text": text}) for text in chunks)
+
+    async def read():
+        provider = GeminiComputerUseProvider(api_key="fixture")
+        return [chunk async for chunk in provider.stream([])]
+
+    with mock_http(lambda _: httpx.Response(200, content=body)):
+        assert asyncio.run(read()) == ['say "Ready."\n', 'say "Which report?"\n']
+
+
+def test_computer_use_emits_a_complete_line_immediately_and_flushes_before_tools():
+    received = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _cu_event({"text": "Ready.\nLook"}, {"text": "ignored", "thought": True})
+            assert received == ['say "Ready."\n']
+            yield _cu_event(
+                {"text": "ing up"},
+                {"functionCall": {"name": "wait", "args": {"seconds": 0.25}}},
+                {"text": "Found it."},
+            )
+
+    async def read():
+        provider = GeminiComputerUseProvider(api_key="fixture")
+        async for chunk in provider.stream([]):
+            received.append(chunk)
+
+    with mock_http(lambda _: httpx.Response(200, stream=Stream())):
+        asyncio.run(read())
+    assert received == ['say "Ready."\n', 'say "Looking up"\n', "wait 250\n", 'say "Found it."\n']
 
 
 def test_computer_use_error_does_not_leak_key():

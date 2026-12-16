@@ -126,20 +126,22 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
 
     if v == "press":
         keys = a["keys"]
-        mods = [k for k in keys if k in MODIFIERS]
-        mains = [k for k in keys if k not in MODIFIERS] or []
-        flags = f | flags_for(mods)
+        # A shortcut releases only the modifiers it pressed. Releasing a
+        # previous hold here would change the next command.
+        mods = [k for k in dict.fromkeys(keys) if k in MODIFIERS and k not in held.keys]
+        mains = [k for k in keys if k not in MODIFIERS]
         evs = []
-        acc = f
+        flags = f
         for m in mods:
-            acc |= flags_for([m])
-            evs.append(OSEvent("key_down", keycode=KEY_CODES[m], key=m, flags=acc))
+            flags |= flags_for([m])
+            evs.append(OSEvent("key_down", keycode=KEY_CODES[m], key=m, flags=flags))
         for k in mains:
             evs.append(OSEvent("key_down", keycode=KEY_CODES[k], key=k, flags=flags))
             evs.append(OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=flags))
-        for m in reversed(mods):
-            acc &= ~flags_for([m]) | f
-            evs.append(OSEvent("key_up", keycode=KEY_CODES[m], key=m, flags=acc))
+        while mods:
+            m = mods.pop()
+            # Left and right modifiers have distinct key codes but share a flag.
+            evs.append(OSEvent("key_up", keycode=KEY_CODES[m], key=m, flags=f | flags_for(mods)))
         return evs
 
     if v == "hold" and a["key"] == "mouse":

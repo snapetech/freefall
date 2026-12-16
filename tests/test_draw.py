@@ -2,8 +2,8 @@
 failures, draw.event feedback and the answer card (docs/draw.md).
 
 No model calls, no OS input: the server runs on a unix socket (loopback TCP on
-Windows, ws_test_server.py), the planner is the scripted fake provider and the
-test plays a Mac client: only the Mac client draws so far.
+Windows, ws_test_server.py) and the planner is the scripted fake provider.
+The tests simulate Mac, Windows and Linux clients. Only the Mac client draws.
 """
 
 import asyncio
@@ -25,6 +25,7 @@ from freefall.commands import (
     parse_line,
 )
 from freefall.config import Config
+from freefall.platforms import PLATFORM_NAMES
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
 
@@ -279,6 +280,7 @@ def test_repeated_draw_feedback_is_dropped():
 
 
 # ----------------------------------------------------------------- prompts
+@pytest.mark.usefixtures("mac_brain")
 def test_prompts_offer_drawing_only_to_clients_that_draw():
     assert DRAW_SECTION in system_prompt() and DRAW_SECTION not in system_prompt(draw=False)
     # The Mac wording: the guide prompts name the client's OS (None: the brain's own).
@@ -294,16 +296,21 @@ def test_prompts_offer_drawing_only_to_clients_that_draw():
 
 # ----------------------------------------------------------------- server
 @asynccontextmanager
-async def client(mode="guide", capabilities=("ax.query", "ax.elements", "draw", "draw.visible"), target="FixtureApp"):
+async def client(
+    mode="guide",
+    capabilities=("ax.query", "ax.elements", "draw", "draw.visible"),
+    target="FixtureApp",
+    platform="macos",
+):
     hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-            # A Mac client: drawing is not in the Windows and Linux clients yet.
+            # Only the Mac client advertises drawing. The other clients use the v1 prompt.
             create = dict(
                 mode=mode,
                 modes=["dry-run", "background", mode],
                 capabilities=list(capabilities),
-                platform="macos",
+                platform=platform,
             )
             if target:
                 create["target_app"] = target
@@ -360,19 +367,32 @@ def test_guide_answers_in_writing_and_draws(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.usefixtures("mac_brain")
 def test_a_client_without_draw_gets_only_v1_lines(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
+    check_guide_without_draw(monkeypatch, "macos")
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_guide_without_draw_uses_the_client_platform(monkeypatch, platform):
+    check_guide_without_draw(monkeypatch, platform)
+
+
+def check_guide_without_draw(monkeypatch, platform):
+    as_brain_host(monkeypatch, platform)
     planner = FakeProvider(script=['box 4 10 80 16 "Here"\ncircle 40 18 12\nsay "done"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
-        async with client(capabilities=("ax.query",), target=None) as (ws, s):
+        async with client(capabilities=("ax.query",), target=None, platform=platform) as (ws, s):
             await send(ws, "input.text.append", text="where is it")
             lines = await answer_all(ws, 2)
             await until(ws, "task.updated", state="done")
             assert lines == ["circle 40 18 12", 'say "done"']
             prompt = planner.calls[0]["messages"][0].content
-            assert prompt == GUIDE_PROMPT_V1 or prompt.startswith(GUIDE_PROMPT_V1[:200])
+            assert prompt.startswith(system_prompt(guide=True, platform=platform, draw=False))
+            if platform != "macos":
+                assert PLATFORM_NAMES[platform] in prompt
+            assert 'answer "text"' not in prompt and DRAW_VISIBLE_NOTE not in prompt
 
     asyncio.run(run())
 

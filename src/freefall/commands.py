@@ -35,7 +35,8 @@ not start with a verb are ignored (kept in `LineParser.prose`).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from io import StringIO
 from typing import Any, Union
 
 from . import draw
@@ -219,26 +220,24 @@ class Rejected:
 
 Parsed = Union[Command, Rejected]
 
+_VERB = re.compile(r"([A-Za-z_]+)\b(.*)$")
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
-_SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
+_NUM_RE = re.compile(_NUM)
+_SMART_QUOTES = {"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"}
+_SMART = str.maketrans(_SMART_QUOTES)
+_SMART_CHAR = re.compile("[" + "".join(_SMART_QUOTES) + "]")
+_ESCAPED = re.compile(r"\\(.)", re.S)
+_ESCAPES = {"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
 
 
 def _unquote(text: str) -> str:
     s = text.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
         s = s[1:-1]
-        out, i = [], 0
-        while i < len(s):
-            ch = s[i]
-            if ch == "\\" and i + 1 < len(s):
-                nxt = s[i + 1]
-                out.append({"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}.get(nxt, "\\" + nxt))
-                i += 2
-                continue
-            out.append(ch)
-            i += 1
-        return "".join(out)
+        if "\\" in s:
+            # Consume pairs once. Unknown escapes stay literal, as does a trailing backslash.
+            s = _ESCAPED.sub(lambda m: _ESCAPES.get(m[1], m[0]), s)
     return s
 
 
@@ -247,14 +246,15 @@ def _unterminated_quote(text: str) -> bool:
     s = text.strip()
     if not s or s[0] not in "\"'":
         return False
-    i = 1
-    while i < len(s):
-        if s[i] == "\\":
-            i += 2
-            continue
-        if s[i] == s[0]:
+    start = 1
+    while (end := s.find(s[0], start)) != -1:
+        # Only an odd number of backslashes escapes the quote.
+        run = end
+        while s[run - 1] == "\\":
+            run -= 1
+        if (end - run) % 2 == 0:
             return False
-        i += 1
+        start = end + 1
     return True
 
 
@@ -272,7 +272,7 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
         return None
     out = []
     for t in tokens[:n]:
-        if not re.fullmatch(_NUM, t):
+        if not _NUM_RE.fullmatch(t):
             return None
         value = float(t)
         if not -(2**31) <= value <= 2**31 - 1:
@@ -363,10 +363,13 @@ def parse_line(
     with `.get(n) -> dict`, optionally `.table` for its id). Without it,
     element lines are rejected so the model falls back to coordinates.
     """
-    s = _clean(line)
+    # Plain verb lines need no prefix removal, call syntax or smart quote conversion.
+    s = line.strip()
+    if not s[:1].isalpha() or "(" in s or "`" in s or (not s.isascii() and _SMART_CHAR.search(s)):
+        s = _clean(s)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
-    m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
+    m = _VERB.match(s)
     if not m:
         return None
     verb = m.group(1).lower()
@@ -389,7 +392,7 @@ def parse_line(
 
     verb_word = m.group(1)
     if verb == "ink":
-        sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
+        sub = _VERB.match(rest)
         sub_verb = draw.DRAW_ALIASES.get(sub.group(1).lower(), sub.group(1).lower()) if sub else ""
         if sub_verb not in INK_VERBS:
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
@@ -398,7 +401,7 @@ def parse_line(
     if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 
-    if verb == "point" and re.match(_NUM, rest):
+    if verb == "point" and _NUM_RE.match(rest):
         # Guide mode: show a place (the pointer overlay flies there with a label).
         pm = re.match(rf"({_NUM})[\s,]+({_NUM})(.*)$", rest, re.S)
         xy = _nums([pm.group(1), pm.group(2)], 2) if pm else None
@@ -441,7 +444,7 @@ def parse_line(
     if verb in {"move", "double"}:
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad(f"{verb} needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return bad(f"{verb} needs X Y") if tokens and _NUM_RE.match(tokens[0]) else None
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
@@ -449,7 +452,7 @@ def parse_line(
     if verb == "click":
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad("click needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return bad("click needs X Y") if tokens and _NUM_RE.match(tokens[0]) else None
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
@@ -627,12 +630,8 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
 
 
 @dataclass
-class LineParser:
-    """Feed streamed text; get complete, validated commands back immediately.
-
-    `width`/`height` are the frame's pixel size. With `space="norm1000"` the
-    model's numbers are read on a 0-1000 grid and converted to that size.
-    """
+class _ParserState:
+    """Keep the public constructor and string buffer while accepting streamed writes."""
 
     width: int | None = None
     height: int | None = None
@@ -651,20 +650,73 @@ class LineParser:
             # would reach the client as if they were pixels.
             raise ValueError(f"{NORM1000} needs the frame width and height, got {self.width}x{self.height}")
 
+
+class LineParser(_ParserState):
+    """Feed streamed text; get complete, validated commands back immediately.
+
+    `width`/`height` are the frame's pixel size. With `space="norm1000"` the
+    model's numbers are read on a 0-1000 grid and converted to that size.
+    """
+
+    def __copy__(self) -> LineParser:
+        # A copy must not append to the original parser's unfinished line.
+        return replace(self)
+
+    @property
+    def buffer(self) -> str:
+        return self._pending.getvalue() if self._pending is not None else ""
+
+    @buffer.setter
+    def buffer(self, text: str) -> None:
+        self._pending: StringIO | None = None
+        if text:
+            self._pending = StringIO()
+            self._pending.write(text)
+        # A caller can supply already complete lines in the initial buffer.
+        self._has_newline = "\n" in text
+
     def feed(self, chunk: str) -> list[Parsed]:
-        self.buffer += chunk
+        if "\n" not in chunk and not self._has_newline:
+            if self._pending is not None:
+                self._pending.write(chunk)
+            elif chunk:
+                self.buffer = chunk
+            return []
+
+        text = chunk
+        if self._pending is not None:
+            text = self._pending.getvalue() + chunk
+            self._pending = None
+            self._has_newline = False
+        end = text.find("\n")
+        if end == len(text) - 1:
+            return self._line(text[:-1])
+
+        # Scan a batch by offset, without copying the suffix after every line.
         out: list[Parsed] = []
-        while "\n" in self.buffer:
-            line, self.buffer = self.buffer.split("\n", 1)
-            out.extend(self._line(line))
+        start = 0
+        try:
+            while end != -1:
+                line = text[start:end]
+                start = end + 1
+                out.extend(self._line(line))
+                end = text.find("\n", start)
+        finally:
+            # Preserve the unread suffix even if e.g. an element lookup raises.
+            if start < len(text):
+                self.buffer = text[start:]
         return out
 
     def flush(self) -> list[Parsed]:
+        if self._pending is None:
+            return []
         line, self.buffer = self.buffer, ""
         return self._line(line) if line.strip() else []
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
+        if not stripped:
+            return []
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence
             rest = stripped.lstrip("`").strip()
@@ -680,8 +732,7 @@ class LineParser:
         else:
             p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
         if p is None:
-            if stripped:
-                self.prose.append(stripped)
+            self.prose.append(stripped)
             return []
         self.count += 1
         return [p]

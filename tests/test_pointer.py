@@ -279,6 +279,17 @@ def test_frame_guard_refuses_before_anything_is_sent():
     assert ok.status == "done" and fake.obs_sizes
 
 
+@pytest.mark.parametrize("box", ["50,10,10,40", "10,50,40,10", "50,50,10,10"])
+def test_a_reversed_guard_box_is_refused_when_the_guard_is_built(box):
+    with pytest.raises(PointerError, match="x0 <= x1 and y0 <= y1"):
+        guard_for(Config(pointer_guard_box=box))
+
+
+def test_a_guard_box_one_pixel_wide_or_tall_is_accepted():
+    assert guard_for(Config(pointer_guard_box="10,10,10,40")) is not None
+    assert guard_for(Config(pointer_guard_box="10,10,40,10")) is not None
+
+
 def test_guard_failure_mid_run_has_its_own_error_and_drops_queued_lines():
     box = box_around([(APP[0], APP[1], APP[2] - APP[0], APP[3] - APP[1])], 0, 0)
     guard = guard_for(Config(pointer_guard_box=",".join(map(str, box))))

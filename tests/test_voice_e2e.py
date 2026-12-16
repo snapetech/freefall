@@ -71,6 +71,8 @@ def test_noise_tags_are_not_a_request():
         assert clean_transcript(text) == "", text
     assert clean_transcript(" Open the notes. [BLANK_AUDIO]") == "Open the notes."
     assert clean_transcript("افتح الملاحظات") == "افتح الملاحظات"
+    assert clean_transcript("（音楽） ［雑音］ 【拍手】。") == ""
+    assert clean_transcript("（音楽） メモを開く。") == "メモを開く。"
 
 
 @pytest.mark.parametrize(
@@ -103,6 +105,14 @@ def test_noise_tags_are_not_a_request():
         "멈춰",
         "Стоп!",
         "रुको",
+        "Stop! Stop! Stop! Stop!",
+        "stop " * 12,
+        "Stop it! Stop it!",
+        "Stop! Stop it! Stop now!",
+        "Freefall, stop, stop, stop, stop, please.",
+        "never mind, never mind",
+        "Hör auf! Hör auf!",
+        "停止,停止,停止,停止",
     ],
 )
 def test_stop_words(text):
@@ -122,6 +132,11 @@ def test_stop_words(text):
         "[BLANK_AUDIO]",
         "",
         "Open the notes fixture",
+        "stop stop stop stop the music",
+        "stop it stop it and open Mail",
+        "don't stop, don't stop",
+        "it",
+        "please",
     ],
 )
 def test_not_stop_words(text):
@@ -211,7 +226,7 @@ def wire(cfg, body, monkeypatch):
     async def run():
         async with serve(Hub(cfg).websocket, "127.0.0.1", 0, origins=[None], max_size=8 << 20) as server:
             port = server.sockets[0].getsockname()[1]
-            async with connect(f"ws://127.0.0.1:{port}/v1/session", max_size=8 << 20) as ws:
+            async with connect(f"ws://127.0.0.1:{port}/v1/session", max_size=8 << 20, proxy=None) as ws:
                 c = Client(ws)
                 await c.send(
                     "session.create",
@@ -276,12 +291,12 @@ def test_spoken_stop_when_idle_plans_nothing(lang, offline, whisper, monkeypatch
     assert offline == []
 
 
-@pytest.mark.parametrize("how", ["voice-en", "voice-fr", "voice-ar", "esc"])
+@pytest.mark.parametrize("how", ["voice-en", "voice-fr", "voice-ar", "repeated", "esc"])
 def test_stop_mid_task_stops_before_the_next_command(how, offline, whisper, monkeypatch):  # noqa: F811
     """Check 4: the first command waits for its ack; a spoken "stop" (or Esc
     twice) then ends the task and no later command comes down."""
     as_brain_host(monkeypatch, "macos")
-    lang = how.removeprefix("voice-") if how != "esc" else "en"
+    lang = how.removeprefix("voice-") if how.startswith("voice-") else "en"
     whisper.text = RECORDED[f"{lang}_open_type"]
 
     async def body(c, created, planner):
@@ -292,7 +307,9 @@ def test_stop_mid_task_stops_before_the_next_command(how, offline, whisper, monk
         if how == "esc":
             await c.send("computer.input.nack", scope="escape", cmd_ids=[], released=[])
         else:
-            whisper.text = RECORDED[f"{lang}_stop"]
+            # "repeated" reuses the recorded "stop" for the speech check; only
+            # the fake transcript differs.
+            whisper.text = "Stop! Stop! Stop! Stop!" if how == "repeated" else RECORDED[f"{lang}_stop"]
             await c.speak(f"{lang}_stop")
         await c.wait(paused, start=mark)
         c.hold.set()
@@ -376,4 +393,45 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
 
     wire(cfg, body, monkeypatch)
     assert posts == ["https://api.openai.com/v1/audio/transcriptions"]
+    assert offline == []
+
+
+@pytest.mark.parametrize("word", ["停", "停止", "停下", "别动", "取消", "やめて", "止めて", "ストップ", "止まれ"])
+def test_repeated_stop_with_optional_separators(word):
+    for text in (word * 2, word * 3, f"{word}，{word * 2}", f"{word * 2}、{word}"):
+        assert is_stop(text + "！"), text
+    assert not is_stop(word * 4)
+    assert not is_stop(f"{word * 2}、{word * 2}")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["不要停停停", "停止停止播放", "取消取消订阅", "停，止停止", "やめてやめてと書いて", "stopstop", "멈춰멈춰"],
+)
+def test_joined_stops_only_match_whole_chinese_or_japanese_requests(text):
+    assert not is_stop(text)
+
+
+@pytest.mark.parametrize("lang, text", [("zh", "停停停！"), ("zh", "停，停停！"), ("ja", "やめてやめて")])
+def test_joined_stop_interrupts_before_the_next_command(lang, text, offline, whisper, monkeypatch):  # noqa: F811
+    as_brain_host(monkeypatch, "macos")
+    # The WAV supplies speech energy. The fake recognizer supplies the transcript.
+    whisper.text = text
+
+    async def body(c, created, planner):
+        c.hold.clear()
+        await c.send("input.text.append", text="test")
+        await c.wait(lambda e: e["type"] == "computer.commands")
+        mark = len(c.events)
+        await c.speak("en_stop")
+        response = await c.wait(lambda e: paused(e) or e["type"] == "error", start=mark)
+        c.hold.set()
+        await c.wait(finished, start=mark)
+        await c.settle()
+        assert paused(response), (response["data"], c.lines)
+        assert c.lines == [FIRST]
+        assert c.of("task.updated")[-1]["state"] == "stopped"
+        assert len(planner.calls) == 1 and c.of("error") == []
+
+    wire(local(lang), body, monkeypatch)
     assert offline == []

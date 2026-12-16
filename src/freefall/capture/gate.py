@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from PIL import Image, ImageChops, ImageStat
 
@@ -11,6 +13,8 @@ THUMB = (96, 60)
 
 def fit_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
     """Size with the long edge capped at max_edge, aspect kept, never upscaled."""
+    if width <= 0 or height <= 0 or max_edge <= 0:
+        raise ValueError("fit_size dimensions and max_edge must be positive")
     long_edge = max(width, height)
     if long_edge <= max_edge:
         return width, height
@@ -55,13 +59,19 @@ class ChangeGate:
         self.last_kept_t: float | None = None
 
     def check(self, img: Image.Image, t: float) -> tuple[bool, bool, float]:
-        """Return (keep, changed, score)."""
+        """Return (keep, changed, score) and immediately accept a kept frame."""
+        with self.candidate(img, t) as decision:
+            return decision
+
+    @contextmanager
+    def candidate(self, img: Image.Image, t: float) -> Iterator[tuple[bool, bool, float]]:
+        """Advance the reference image only if the caller finishes storing it."""
         th = thumbnail(img)
         score = diff_score(self.last_thumb, th)
         changed = score >= self.threshold
         heartbeat = self.last_kept_t is None or (t - self.last_kept_t) >= self.heartbeat_s
         keep = changed or heartbeat
+        yield keep, changed, score
         if keep:
             self.last_thumb = th
             self.last_kept_t = t
-        return keep, changed, score

@@ -66,3 +66,35 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
             await session.close()
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("disconnect", [False, True], ids=["stop", "disconnect"])
+def test_cancel_at_key_release_drops_early_transcription(monkeypatch, disconnect):
+    async def run():
+        started, finished = asyncio.Event(), asyncio.Event()
+
+        async def transcribe(pcm, rate):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                finished.set()
+
+        monkeypatch.setattr("freefall.server.session.make_stt", lambda *_: SimpleNamespace(transcribe=transcribe))
+        s = Session(Config(stt="fake", stt_early="on"))
+        try:
+            # Speech followed by a pause starts recognition before key release.
+            await s.receive(HEADER.pack(2, 0, 1) + b"\x00\x20" * 7200 + bytes(14400))
+            await started.wait()
+            # Both messages are ready in the same event-loop turn. listen()
+            # has not started waiting for the early result yet.
+            await s.receive(json.dumps({"type": "input.audio.end", "data": {}}))
+            if not disconnect:
+                await s.receive(json.dumps({"type": "computer.input.nack", "data": {"scope": "escape"}}))
+                assert finished.is_set()
+        finally:
+            await s.close()
+        assert finished.is_set()
+        assert s.transcription.cancelled() and s.job is None
+
+    asyncio.run(asyncio.wait_for(run(), 3))

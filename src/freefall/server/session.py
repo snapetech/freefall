@@ -227,7 +227,7 @@ class Session:
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
-        self.mode = "dry-run"
+        self._mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
         self._publish_lock = asyncio.Lock()
@@ -318,7 +318,7 @@ class Session:
         # the user's Memory: kept only while memory is on (memory.set with
         # text), dropped when it is cleared, when the mode changes and after
         # HISTORY_TTL_S. In this session only; never in run logs.
-        self._history = []  # (brain clock, mode, request, result, from_user)
+        self._history = []  # (brain clock, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
@@ -383,6 +383,17 @@ class Session:
         if future and not future.done():
             future.set_result(value)
 
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @mode.setter
+    def mode(self, mode: str) -> None:
+        if mode != self._mode:
+            # The session can switch back before the planner reads history.
+            self._history = []
+            self._mode = mode
+
     def validate_mode(self, mode):
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
@@ -410,8 +421,9 @@ class Session:
             raise ValueError("invalid display")
         self.modes = MODES.intersection(modes) | {"dry-run"}
         self.consent = self.drive_consent(data.get("drive_consent"))
-        self.mode = data.get("mode", "dry-run")
-        self.validate_mode(self.mode)
+        mode = data.get("mode", "dry-run")
+        self.validate_mode(mode)
+        self.mode = mode
         if data.get("displays"):
             self.display = data["displays"][0]["id"]
         self.displays = {d["id"]: d for d in displays if isinstance(d, dict) and type(d.get("id")) is int}
@@ -589,6 +601,10 @@ class Session:
                 return
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
+        except DryRunOnly as exc:
+            # Same refusal a typed request gets (Hub.websocket): the scripted
+            # model only runs in dry-run, so say that instead of "audio failed".
+            await self.emit("error", code="dry_run_only", message=str(exc))
         except MissingSTTKey as exc:
             self.last_error = str(exc)
             await self.emit(
@@ -598,7 +614,7 @@ class Session:
                 "a speech model on this Mac in Settings > Voice. You can still type.",
             )
         except AudioTooLong as exc:
-            # DeepSeek takes 120 s at most: say so instead of failing silently.
+            # DeepSeek takes 120 s at most, Sarvam 30 s: say so instead of failing silently.
             self.last_error = str(exc)
             await self.emit(
                 "error",
@@ -679,6 +695,10 @@ class Session:
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                # Stop can cancel listen() before it starts and takes ownership
+                # of the early run. After take(), cancel() is a no-op.
+                if early is not None:
+                    self.transcription.add_done_callback(lambda _: early.cancel())
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
@@ -755,13 +775,16 @@ class Session:
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
                     raise ValueError("unknown task")
-                if self.current == key or (event["type"] == "task.activate" and self.job and not self.job.done()):
+                was_current = self.current == key
+                if was_current or (event["type"] == "task.activate" and self.job and not self.job.done()):
                     await self.stop()
                 if event["type"] == "task.activate":
                     # Re-activation keeps the task's origin: a model-added task stays "model".
                     await self.start(self.tasks.get(key).title, key=key, user=key in self.user_tasks)
                 else:
-                    self.tasks.done(key)
+                    if not was_current:
+                        # stop() above already finished the running task.
+                        self.tasks.done(key)
                     if event["type"] == "task.dismiss":
                         self.stopped.add(key)
                     else:
@@ -875,7 +898,7 @@ class Session:
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
-                language=cfg.stt_language,
+                language=cfg.planner_language,
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
@@ -921,8 +944,8 @@ class Session:
         now = self.clock.now()
         if not self.memory:
             self._history.clear()
-        self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
-        return [(q, a, user) for _, _, q, a, user in self._history]
+        self._history = [h for h in self._history if now - h[0] <= HISTORY_TTL_S]
+        return [(q, a, user) for _, q, a, user in self._history]
 
     def remember(self, t, outcome):
         """Keep a finished acting task for follow-ups, only while Memory is on."""
@@ -930,7 +953,7 @@ class Session:
             self._history.clear()
             return
         _ = self.history  # expire first
-        self._history.append((self.clock.now(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
+        self._history.append((self.clock.now(), t.title[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
 
     def turn_busy(self):
@@ -983,12 +1006,13 @@ class Session:
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
             raise DryRunOnly()
-        previous = self.mode
+        # The planner needs the requested mode, but setup can still fail.
+        previous = self.mode, self._history
         self.mode = mode or self.mode
         try:
             b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
         except Exception:
-            self.mode = previous
+            self._mode, self._history = previous
             raise
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
@@ -1258,7 +1282,7 @@ class Session:
             raise ValueError("live mode is off while voice stays on this Mac")
         backend = None
         try:
-            backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)
+            backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms, speak=speak)
             grounder = None
             if cfg.grounder:
                 try:

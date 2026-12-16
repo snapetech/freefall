@@ -75,6 +75,8 @@ def config(package_version: str) -> bytes:
 
 
 def view(display: Rect, wanted: Rect) -> bytes:
+    if display.w < 1 or display.h < 1 or wanted.w < 1 or wanted.h < 1:
+        raise ValueError("rect needs a positive size")
     return pack("view", display=display.to_map(), wanted=wanted.to_map())
 
 
@@ -89,14 +91,24 @@ def session(kind: str, session_id: str) -> bytes:
 
 
 def instruction(session_id: str, text: str, frame_id: int) -> bytes:
+    if not SESSION_ID.match(session_id):
+        raise ValueError("bad session id")
+    if frame_id < 0:
+        raise ValueError("negative frame_id")
     if not text.strip():
         raise ValueError("blank instruction")
     return pack("instruction", session_id=session_id, text=text, frame_id=frame_id)
 
 
 def obs(session_id: str, jpeg: bytes, state: tuple[float, ...], frame_id: int, t: float, request: bool) -> bytes:
+    if not SESSION_ID.match(session_id):
+        raise ValueError("bad session id")
     if len(state) != STATE_WIDTH:
         raise ValueError("state needs 5 values")
+    if any(isinstance(v, bool) or not math.isfinite(float(v)) for v in state):
+        raise ValueError("state values must be finite numbers")
+    if isinstance(t, bool) or not math.isfinite(float(t)):
+        raise ValueError("t must be a finite number")
     return pack(
         "obs",
         session_id=session_id,

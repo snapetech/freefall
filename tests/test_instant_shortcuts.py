@@ -152,3 +152,23 @@ def test_a_denied_shortcut_posts_nothing(monkeypatch):
             assert not s.acted
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "text, name",
+    [
+        ("Atrás", "back"),
+        ("Nueva pestaña", "new_tab"),
+        ("buscar en esta página", "find"),
+        ("Recarga la página", "reload"),
+    ],
+)
+def test_decomposed_accent_forms_match_too(text, name):
+    """Dictation and some keyboards emit NFD (a + combining accent); the
+    NFC-only phrase regexes must still match it."""
+    import unicodedata
+
+    decomposed = unicodedata.normalize("NFD", text)
+    assert decomposed != text
+    mac = instant.match(decomposed, platform="macos", app="Safari")
+    assert mac is not None and mac.kind == "press" and mac.keys == MAC[name], text

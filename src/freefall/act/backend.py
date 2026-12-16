@@ -12,9 +12,18 @@ def live_backend():
         from .windows import WindowsBackend
 
         return WindowsBackend()
-    from .quartz import QuartzBackend
+    if sys.platform == "darwin":
+        from .quartz import QuartzBackend
 
-    return QuartzBackend()
+        return QuartzBackend()
+    # Only macOS and Windows have a Python input injector. A Linux client (the
+    # AppImage) injects input itself in Rust, so a local live run has nothing
+    # to post with: say so instead of importing Quartz and dying with
+    # ModuleNotFoundError.
+    raise RuntimeError(
+        f"live input injection is not supported on {sys.platform}: "
+        "run without --live, or use the client that injects input on its own machine"
+    )
 
 
 def make_input_backend(live: bool):

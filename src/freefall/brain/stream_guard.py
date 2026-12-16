@@ -50,8 +50,9 @@ class StreamGuard:
         if self.diverged is not None:
             return ""
         if not isinstance(chunk, Delta):
+            have = len(self._got)
             self._got += chunk
-            return self._emit()
+            return self._emit(have)
         if chunk.attempt < self.attempt:
             self.repeats += 1  # a late chunk from an attempt that was replaced
             return ""
@@ -85,7 +86,7 @@ class StreamGuard:
             return self._stop("the same part of the reply arrived with different text")
         self._got += s[have - o :]
         self._drain()
-        return self._emit()
+        return self._emit(have)
 
     def _drain(self) -> None:
         while self._pending:
@@ -105,18 +106,20 @@ class StreamGuard:
                     return
                 self._got += s[len(self._got) - o :]
 
-    def _emit(self) -> str:
+    def _emit(self, previous: int) -> str:
         """The part of this attempt beyond what already ran, once this
         attempt agrees with everything that ran."""
         if self.diverged is not None:
             return ""
         n = len(self.text)
-        if len(self._got) <= n:
-            if self.text[: len(self._got)] != self._got:
+        # The previous prefix was checked when it arrived. Only a restart
+        # can leave us behind the emitted text, and it resets previous to zero.
+        if previous < n:
+            end = min(len(self._got), n)
+            if self._got[previous:end] != self.text[previous:end]:
                 return self._stop("the model started its reply over with different lines")
-            return ""
-        if self._got[:n] != self.text:
-            return self._stop("the model started its reply over with different lines")
+            if end < n:
+                return ""
         new = self._got[n:]
         self.text = self._got
         return new

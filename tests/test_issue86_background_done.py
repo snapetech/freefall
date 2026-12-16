@@ -3,10 +3,17 @@
 side, open "Name" for the macOS app client, is in test_background_recovery.)"""
 
 import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
 
 from freefall.brain.loop import global_shortcut, same_app
 from freefall.commands import parse_line
+from freefall.config import Config
 from freefall.decide.fake import FakeDecider
+from freefall.providers.fake import FakeProvider
+from freefall.server.session import Session
+from freefall.types import Frame
 
 from brain_host import as_brain_host
 from test_brain import make
@@ -87,8 +94,57 @@ def test_spotlight_still_runs_outside_background_mode():
 def test_same_app_matching():
     assert same_app("Google Chrome", "Google Chrome")
     assert same_app("Chrome", "Google Chrome")
+    assert same_app("Chrome", "Google Chrome", confirmed_app=True)
     assert same_app("Downloads", "Finder")  # a folder opens in Finder
     assert not same_app("Google Chrome", "Safari")
+
+
+@pytest.mark.parametrize(
+    "target, observed, front, expected",
+    [
+        ("Safari", {"open": "app"}, "Finder", "unverified"),
+        ("Path Finder", {"open": "app"}, "Finder", "unverified"),
+        ("Calculator", {"open": "app", "opened_app": "Rechner"}, "Finder", "unverified"),
+        ("Calculator", {"open": "app", "opened_app": "Rechner"}, "Rechner", "done"),
+        ("Calculator", {"opened_app": "Rechner"}, "Rechner", "done"),
+        ("Finder.app", {"open": "app"}, "Finder", "done"),
+        ("com.apple.Finder", {"open": "app"}, "Finder", "done"),
+        ("com.apple.finder.app", {"open": "app"}, "Finder", "unverified"),
+        ("Downloads", {"open": "folder"}, "Finder", "done"),
+        ("Safari", None, "Finder", "done"),
+        ("Safari", {"open": "unknown"}, "Finder", "done"),
+        ("Safari", "app", "Finder", "done"),
+    ],
+)
+def test_drive_verifies_open_against_frontmost_app(monkeypatch, target, observed, front, expected):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        cfg = Config(
+            provider="fake",
+            decider="fake",
+            drive_allowed=True,
+            max_turns=2,
+            app_response_timeout_s=0.05,
+            app_notes=False,
+        )
+        s = Session(cfg, ws=AsyncMock())
+        try:
+            await s.create(dict(mode="drive", modes=["drive"], drive_consent=True, platform="macos"))
+            s.ring.push(Frame(b"test", 80, 60, 0))
+            s.state["frontmost_app"] = front
+            ack = {"ok": True, "observed": observed} if observed is not None else {"ok": True}
+            s.request = AsyncMock(side_effect=[ack, {"ok": True}])
+            # If early verification refuses the open, the next turn tries explicit done.
+            brain = s.brain(model=FakeProvider(script=[f'open "{target}"\n', 'done "opened"\n']))
+            brain.decider.answers.update(risk=0, step_done=0.95)
+            return await brain.run(f"Open {target} and bring it to the front")
+        finally:
+            await s.close()
+
+    result = asyncio.run(run())
+    assert result.status == expected
+    assert result.turns == (1 if expected == "done" else 2)
 
 
 def test_done_after_open_is_refused_while_another_app_is_in_front():
@@ -149,9 +205,6 @@ def test_done_check_is_skipped_when_the_front_app_is_unknown_or_dry_run():
 
 
 def test_session_brain_knows_background_mode_and_the_reported_front_app():
-    from freefall.config import Config
-    from freefall.server.session import Session
-
     s = Session(Config(provider="fake:demo", decider="fake"))
     try:
         s.mode = "background"

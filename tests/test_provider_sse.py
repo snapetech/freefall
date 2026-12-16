@@ -1,9 +1,10 @@
 import asyncio
 
 import httpx
+import pytest
 
 from freefall.providers import _http
-from freefall.providers.base import Message
+from freefall.providers.base import Message, ProviderError
 from freefall.providers.openai_compatible import OpenAICompatibleProvider
 
 
@@ -47,4 +48,31 @@ def test_single_line_events_without_blank_separators(monkeypatch):
 
 def test_bad_line_does_not_hide_next_complete_object(monkeypatch):
     body = 'data: not-json\ndata: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
+    assert collect(monkeypatch, body) == ["ok"]
+
+
+@pytest.mark.parametrize("choices", ['"bad"', '[{"delta":{"content":"partial"}},null]'])
+def test_bad_choices(monkeypatch, choices):
+    with pytest.raises(ProviderError, match="invalid stream choices"):
+        collect(monkeypatch, 'data: {"choices":' + choices + "}")
+
+
+def test_interleaved_alternative(monkeypatch):
+    body = (
+        'data: {"choices":[{"index":1,"delta":{"content":"other"}},{"index":0,"delta":{"content":"a"}}]}\n'
+        'data: {"choices":[{"index":1,"delta":{"content":"ignored"}}]}\n'
+        'data: {"choices":[{"index":0,"delta":{"content":"b"}}]}'
+    )
+    assert collect(monkeypatch, body) == ["a", "b"]
+
+
+@pytest.mark.parametrize("delta", ['"bad"', '{"content":42}', '{"content":["private"]}'])
+def test_bad_delta(monkeypatch, delta):
+    with pytest.raises(ProviderError) as exc:
+        collect(monkeypatch, 'data: {"choices":[{"delta":' + delta + "}]}")
+    assert "private" not in str(exc.value)
+
+
+def test_unusable_accounting_trailer(monkeypatch):
+    body = 'data: {"choices":[{"delta":{"content":"ok"}}]}\ndata: {"usage":"unavailable"}'
     assert collect(monkeypatch, body) == ["ok"]

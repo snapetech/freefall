@@ -131,7 +131,8 @@ def create(model: str, config) -> FakeProvider:
     raw = ""
     if path:
         try:
-            raw = Path(path).read_text(encoding="utf-8")
+            # Ignore an optional leading UTF-8 signature so the parser sees the first verb.
+            raw = Path(path).read_text(encoding="utf-8-sig")
         except OSError as exc:
             raise ValueError(f"FREEFALL_FAKE_SCRIPT_FILE: cannot read {path} ({exc.strerror or exc})") from exc
         except UnicodeDecodeError as exc:

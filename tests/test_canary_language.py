@@ -18,7 +18,7 @@ PCM = bytes(6400)
 def runtime(monkeypatch):
     # A long enough wave for the recognizer, without the optional ONNX dependencies.
     numpy = MagicMock()
-    wave = numpy.frombuffer.return_value.astype.return_value.__truediv__.return_value
+    wave = numpy.multiply.return_value
     wave.__len__.return_value = len(PCM) // 2
     asr = MagicMock()
     asr.load_model.return_value.recognize.return_value = "test"

@@ -1,8 +1,12 @@
-"""Task store (SQLite): active / queued / done tasks, notes and history."""
+"""Task store (SQLite): active / queued / done tasks, notes and history, and
+the brain's task ids that keep counting across restarts."""
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -38,6 +42,46 @@ class Task:
     id: int
     title: str
     status: str
+
+
+class TaskIds:
+    """Numeric task ids that keep counting across brain process restarts.
+
+    The Hub gives one source to every app session, so a reconnect never reuses
+    an id (public #1039). A restart used to start again at 1, and an MCP agent
+    that slept through it could poll its old id and get a newer task's state
+    (public #1159). The file holds only the last id handed out, never task
+    text, and is replaced atomically: a crash leaves the old value or the new
+    one, never half a number. Owner-only like the control socket beside it."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._read()  # a broken file is refused at startup, not on the first task
+
+    def _read(self) -> int:
+        try:
+            text = self.path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return 0
+        if not text.isascii() or not text.isdigit():
+            raise ValueError(f"task id counter is unreadable: {self.path}")
+        return int(text)
+
+    def __call__(self) -> int:
+        with self._lock:
+            nxt = self._read() + 1
+            fd, name = tempfile.mkstemp(dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp")
+            tmp = Path(name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(str(nxt))
+                os.replace(tmp, self.path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            return nxt
 
 
 class TaskStore:

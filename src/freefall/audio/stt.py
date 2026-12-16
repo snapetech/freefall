@@ -8,6 +8,9 @@
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
+  sarvam:<model>          Sarvam /speech-to-text (saaras:v4): Indian languages and mixed speech,
+                          up to 30 s per request. `sarvam_mode` (config) picks the text: "translate"
+                          (default) writes English, "codemix" keeps Indian words in their own script
   parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
                           a speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
@@ -56,6 +59,7 @@ LANGUAGES = {
     "pl": "Polish",
     "tr": "Turkish",
     "uk": "Ukrainian",
+    "gu": "Gujarati",
 }
 _CODE = re.compile(r"^[a-z]{2,3}$")
 
@@ -79,7 +83,7 @@ def language_name(code: str | None) -> str:
     return LANGUAGES.get(base, base)
 
 
-VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
+VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini", "sarvam": "Sarvam"}
 
 
 class MissingSTTKey(RuntimeError):
@@ -157,7 +161,14 @@ class OpenAITranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+        try:
+            result = resp.json()
+        except ValueError:
+            raise RuntimeError("STT returned an invalid transcription response") from None
+        text = result.get("text") if isinstance(result, dict) else None
+        if not isinstance(text, str):
+            raise RuntimeError("STT returned an invalid transcription response")
+        return text.strip()
 
 
 class GeminiTranscription:
@@ -207,13 +218,13 @@ class GeminiTranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        parts = [
-            part.get("text", "")
-            for cand in resp.json().get("candidates", [])
-            for part in cand.get("content", {}).get("parts", [])
-            if part.get("text") and not part.get("thought")
-        ]
-        return "".join(parts).strip()
+        # Candidates are alternative transcripts. Only parts within one answer belong together.
+        for candidate in resp.json().get("candidates") or []:
+            parts = candidate.get("content", {}).get("parts", [])
+            text = "".join(part["text"] for part in parts if part.get("text") and not part.get("thought")).strip()
+            if text:
+                return text
+        return ""
 
 
 class LocalURLError(ValueError):
@@ -361,6 +372,69 @@ class DeepSeekTranscription:
         return (resp.json().get("text") or "").strip()
 
 
+# ISO 639 codes Sarvam takes, as BCP-47 in its API. Odia is "od" there, not "or".
+SARVAM_LANGUAGES = {
+    code: f"{code}-IN"
+    for code in (
+        "hi bn kn ml mr pa ta te en gu as ur ne kok ks sd sa sat mni brx mai doi"  # fmt: skip
+    ).split()
+} | {"or": "od-IN", "od": "od-IN"}
+SARVAM_MODES = ("translate", "codemix", "transcribe", "verbatim", "translit")
+
+
+class SarvamTranscription:
+    """Sarvam's synchronous speech-to-text (docs.sarvam.ai, /speech-to-text).
+
+    A language it does not know is sent as "unknown", which detects it."""
+
+    MAX_SECONDS = 30.0  # Sarvam's cap for this endpoint
+    DEFAULT_MODEL = "saaras:v4"
+
+    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = "", mode: str = "translate"):
+        if mode not in SARVAM_MODES:
+            raise ValueError(f"unknown sarvam_mode {mode!r}: use one of {', '.join(SARVAM_MODES)}")
+        self.model = model or self.DEFAULT_MODEL
+        self.mode = mode
+        self.name = f"sarvam:{self.model}"
+        self._key = api_key
+        self.base_url = base_url
+        self.language = normalize_language(language)
+        self.last_ms = 0.0
+
+    def form(self) -> dict[str, str]:
+        return {
+            "model": self.model,
+            "mode": self.mode,
+            "language_code": SARVAM_LANGUAGES.get(self.language, "unknown"),
+        }
+
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        from .sources import resample
+
+        if self.key_missing:
+            raise MissingSTTKey(self.name)
+        # Checked before upload, like DeepSeek's cap.
+        if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
+            raise AudioTooLong("Sarvam", seconds, self.MAX_SECONDS)
+        wav = pcm_to_wav(resample(pcm, rate, LOCAL_RATE), LOCAL_RATE)
+        t0 = time.perf_counter()
+        resp = await client(self.base_url).post(
+            f"{self.base_url}/speech-to-text",
+            headers={"api-subscription-key": self._key},
+            data=self.form(),
+            files={"file": ("audio.wav", wav, "audio/wav")},
+            timeout=httpx.Timeout(30.0),
+        )
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        if resp.status_code >= 400:
+            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+        return (resp.json().get("transcript") or "").strip()
+
+
 class FakeSTT:
     def __init__(self, text: str = ""):
         self.text = text
@@ -394,6 +468,10 @@ def make_stt(spec: str, config: Config) -> STT:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
+    if vendor == "sarvam":
+        return SarvamTranscription(
+            model, config.api_key("sarvam"), config.base_url("sarvam"), language, config.sarvam_mode
+        )
     if is_local(spec):
         return LocalTranscription(spec, normalize_language(language))
     if vendor == "gemini":

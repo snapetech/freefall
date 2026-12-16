@@ -25,6 +25,26 @@ def test_utf8_config_from_windows_powershell(tmp_path, monkeypatch):
     assert load_config(path).provider == "fake:demo"
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-be"])
+def test_utf16_config_from_windows_powershell_redirect(tmp_path, monkeypatch, encoding):
+    # `'provider = "fake:demo"' > freefall.toml` in Windows PowerShell 5.1.
+    monkeypatch.delenv("FREEFALL_PROVIDER", raising=False)
+    path = tmp_path / "freefall.toml"
+    bom = b"\xfe\xff" if encoding == "utf-16-be" else b""  # utf-16 adds its own BOM
+    path.write_bytes(bom + 'provider = "fake:demo"\r\n'.encode(encoding))
+    assert load_config(path).provider == "fake:demo"
+    from freefall.config import check_config_file
+
+    assert check_config_file(path) == []
+
+
+def test_truncated_utf16_config_is_rejected(tmp_path):
+    path = tmp_path / "freefall.toml"
+    path.write_bytes('provider = "x"'.encode("utf-16") + b"\x00")
+    with pytest.raises(ConfigError, match="freefall.toml"):
+        load_config(path)
+
+
 @pytest.mark.parametrize("body", [b"max_turns = [", b"# invalid UTF-8: \xff"])
 def test_invalid_config_after_utf8_bom_is_rejected(tmp_path, body):
     path = tmp_path / "freefall.toml"
@@ -58,6 +78,17 @@ def test_boolean_for_an_integer_field_is_rejected(tmp_path):
         load_config(write(tmp_path, "max_turns = true\n"))
 
 
+@pytest.mark.parametrize("value", ["nan", "+inf", "-inf", "1e999", "9" * 400])
+def test_float_settings_must_be_finite(tmp_path, value):
+    with pytest.raises(ConfigError, match="max_seconds.*finite"):
+        load_config(write(tmp_path, f"max_seconds = {value}\n"))
+
+
+def test_finite_override_replaces_nonfinite_file_value(tmp_path):
+    path = write(tmp_path, "max_seconds = nan\n")
+    assert load_config(path, {"max_seconds": 30}).max_seconds == 30.0
+
+
 def test_integer_is_accepted_for_a_float_field(tmp_path):
     # TOML users write fps = 4, not 4.0; keep that working, as a float.
     cfg = load_config(write(tmp_path, "fps = 4\n"))
@@ -79,3 +110,39 @@ def test_valid_values_still_load(tmp_path):
         False,
         ["com.apple.Safari"],
     )
+
+
+def test_config_check_reports_unknown_keys_and_bad_values(tmp_path, capsys):
+    from freefall.cli import main
+    from freefall.config import check_config_file
+
+    bad = write(tmp_path, 'provider = "fake:demo"\nmax_turnz = 5\nmax_turns = "six"\n')
+    problems = check_config_file(bad)
+    text = "\n".join(problems)
+    assert "max_turnz" in text and "max_turns" in text
+    assert main(["config", "check", "--config", str(bad)]) == 1
+    assert "max_turnz" in capsys.readouterr().out
+
+    good = write(tmp_path, 'provider = "fake:demo"\nmax_turns = 3\n')
+    assert check_config_file(good) == []
+    assert main(["config", "check", "--config", str(good)]) == 0
+    assert "ok" in capsys.readouterr().out
+
+
+def test_config_check_flags_untrusted_cwd_keys(tmp_path, monkeypatch, capsys):
+    from freefall.cli import main
+    from freefall.config import check_config_file
+
+    monkeypatch.chdir(tmp_path)
+    cwd = write(tmp_path, 'provider = "fake:demo"\n')
+    problems = check_config_file(cwd)
+    assert any("ignored from ./freefall.toml" in line for line in problems)
+    assert main(["config", "check"]) == 1
+    assert "ignored from ./freefall.toml" in capsys.readouterr().out
+
+
+def test_config_check_missing_explicit_file_is_an_error(tmp_path, capsys):
+    from freefall.cli import main
+
+    assert main(["config", "check", "--config", str(tmp_path / "absent.toml")]) == 2
+    assert "no such file" in capsys.readouterr().err

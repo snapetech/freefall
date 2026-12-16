@@ -147,20 +147,13 @@ def test_a_live_tool_call_delivered_again_runs_once():
         async def send_tool_result(self, call_id, name, result):
             replies.append((call_id, result))
 
-    agent = LiveAgent.__new__(LiveAgent)
-    agent.backend = Backend()
-    agent.tasks = set()
-    agent._tool_tasks, agent._cancelled_calls, agent._answered = {}, set(), {}
-    agent.repeated_calls = 0
-    agent.trace = []
-
     class S:
         class clock:
             @staticmethod
             def now():
                 return 0.0
 
-    agent.s = S()
+    agent = LiveAgent(S(), Backend(), None, None)
 
     async def tool(ev):
         ran.append(ev.call_id)

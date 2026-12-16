@@ -94,11 +94,23 @@ def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:
         return pcm
     import array
 
-    a = array.array("h")
-    a.frombytes(pcm[: len(pcm) // 2 * 2])
-    n = len(a)
+    n = len(pcm) // 2
     m = max(1, int(n * dst / src))
-    out = array.array("h", bytes(2 * m))
+    mic_to_16k = src == 24_000 and dst == 16_000 and n >= 2
+    if mic_to_16k and pcm == bytes(len(pcm)):
+        return bytes(2 * m)  # Preserve the pause, including its duration.
+
+    a = array.array("h")
+    a.frombytes(pcm[: n * 2])
+    out = array.array("h", [0]) * m
+    if mic_to_16k:
+        # Each triple yields the first sample and the midpoint of the next two.
+        # A trailing pair contributes only its first sample.
+        out[::2] = a[:-1:3]
+        for i, left, right in zip(range(1, m, 2), a[1::3], a[2::3]):
+            out[i] = int((left + right) / 2)  # truncate signed halves toward zero
+        return out.tobytes()
+
     ratio = src / dst
     for i in range(m):
         x = i * ratio

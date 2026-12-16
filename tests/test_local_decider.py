@@ -46,6 +46,22 @@ def test_only_whole_words_count():
     assert risk_level("compost") == 0.0
 
 
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "\u0600",  # ARABIC NUMBER SIGN
+        "\U00013430",  # EGYPTIAN HIEROGLYPH VERTICAL JOINER
+        "\U000110bd",  # KAITHI NUMBER SIGN
+        "\ufff9",  # INTERLINEAR ANNOTATION ANCHOR
+        "\U000e0001",  # LANGUAGE TAG
+        "\U000e0041",  # TAG LATIN CAPITAL LETTER A
+    ],
+)
+def test_every_format_character_is_dropped(hidden):
+    # _INVISIBLE lists some by hand; every Cf mark can split a risk word.
+    assert risk_level("Se" + hidden + "nd") == 4.0
+
+
 def test_risky_beats_mild():
     assert risk_level("save and send") == 4.0
 

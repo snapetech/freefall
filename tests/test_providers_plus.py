@@ -215,7 +215,7 @@ def test_tool_call_lines_follow_the_declared_argument_order():
 def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monkeypatch, tmp_path, capsys):
     """Done check: `freefall run --provider vercel:<model>` plans in dry run
     through the fake gateway (tool call turn, then a text turn)."""
-    from test_voice_local import _fake_capture
+    from test_voice_local import _cli_config, _fake_capture
 
     turns = iter(
         [
@@ -226,8 +226,7 @@ def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monke
     server.routes[("POST", "/v1/chat/completions")] = lambda body: sse(*next(turns))
     vercel_cfg(monkeypatch, server)
     monkeypatch.setattr("freefall.act.backend.live_backend", lambda: pytest.fail("unexpected live input"))
-    conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
+    conf = _cli_config(tmp_path)
     _fake_capture(monkeypatch)
     code = main(
         [
@@ -372,7 +371,7 @@ def test_models_command_lists_only_qualifying_models(offline, server, monkeypatc
     """Done check: `freefall models --provider openrouter --vision --tools`."""
     catalog_cfg(monkeypatch, server, tmp_path)
     conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\n')
+    conf.write_text(f"data_dir = {json.dumps(tmp_path.as_posix(), ensure_ascii=False)}\n", encoding="utf-8")
     assert main(["models", "--config", str(conf), "--provider", "openrouter", "--vision", "--tools"]) == 0
     out = capsys.readouterr().out
     assert "openrouter:google/gemini-3.1-flash-lite" in out

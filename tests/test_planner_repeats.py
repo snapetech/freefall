@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from freefall.commands import MAX_STROKE_POINTS
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
@@ -72,6 +73,31 @@ def test_different_text_after_two_attempts_is_still_a_new_action():
     brain, _, backend, _ = _live(['type "one"\n', 'type "one"\n', 'type "two"\n'], max_turns=3)
     asyncio.run(brain.run("fill the box"))
     assert [e.text for e in backend.posted if e.kind == "unicode"] == ["one", "one", "two"]
+
+
+@pytest.mark.parametrize(
+    "starts, status, strokes",
+    [([100, 120, 140], "max_turns", 3), ([100, 100, 120, 120, 120], "stuck", 4)],
+)
+def test_mouse_strokes_repeat_only_at_the_same_start_point(starts, status, strokes):
+    # Thin strokes can leave the screen change counter unchanged. All end at the same point.
+    scripts = [f"move {x} 100\nhold mouse left\nmove 150 105\nmove 160 100\nrelease mouse\n" for x in starts]
+    brain, _, backend, _ = _live(scripts, max_turns=len(starts))
+    result = asyncio.run(brain.run("draw curves on the canvas"))
+    kinds = [e.kind for e in backend.posted]
+    assert result.status == status and result.turns == len(starts)
+    assert kinds.count("mouse_down") == kinds.count("mouse_up") == strokes
+    assert kinds.count("mouse_drag") == 2 * strokes
+
+
+def test_move_past_the_stroke_limit_does_not_change_the_next_press_point():
+    # The path returns to its start. Only the skipped move would leave it elsewhere.
+    path = "move 110 105\nmove 100 100\n" * (MAX_STROKE_POINTS // 2)
+    stroke = "hold mouse left\n" + path + "move 200 100\nrelease mouse\n"
+    brain, _, backend, _ = _live(["move 100 100\n" + stroke, stroke, stroke], max_turns=3)
+    result = asyncio.run(brain.run("draw a closed path"))
+    assert result.status == "stuck" and _clicks(backend) == 2
+    assert sum(e.kind == "mouse_drag" for e in backend.posted) == 2 * MAX_STROKE_POINTS
 
 
 @pytest.mark.parametrize("rest", ["", 'click 30 10\ndone "selected"\n'])

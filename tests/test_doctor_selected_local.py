@@ -69,6 +69,7 @@ BROKEN = {
     "http 503": httpx.Response(503, text="Service Unavailable"),
     "no models": httpx.Response(200, json={"object": "list", "data": []}),
     "null models": httpx.Response(200, json={"object": "list", "data": None}),
+    "invalid model rows": httpx.Response(200, json={"object": "list", "data": [None, {}, {"id": 42}, {"id": "   "}]}),
     "not json": httpx.Response(200, text="<html>not a model server</html>"),
 }
 

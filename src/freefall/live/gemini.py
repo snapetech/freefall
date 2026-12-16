@@ -60,6 +60,7 @@ class GeminiLiveBackend:
         api_key: str | None,
         base_url: str = DEFAULT_BASE_URL,
         silence_ms: int | None = 300,
+        speak: bool = False,
         proactive_video: bool = False,
         thinking_level: str | None = None,
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
@@ -70,6 +71,7 @@ class GeminiLiveBackend:
         self.name = f"gemini-live:{self.model}"
         self._key = api_key
         self.base_url = base_url
+        self.speak = speak
         self.config = LiveSessionConfig(
             input_audio_transcription=True,
             silence_duration_ms=silence_ms,

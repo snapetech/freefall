@@ -115,6 +115,22 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
+def test_openrouter_retries_with_low_reasoning_when_model_requires_it(mock, monkeypatch):
+    def respond(r):
+        if json.loads(r.content)["reasoning"] == {"enabled": False}:
+            return httpx.Response(
+                400, json={"error": {"message": "Reasoning is mandatory for this endpoint and cannot be disabled."}}
+            )
+        return sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}])
+
+    seen = mock(respond)
+    p = get_provider("openrouter:google/gemini-4-neon", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))
+    assert "".join(collect(p)) == "wait 1\n"
+    assert "".join(collect(p)) == "wait 1\n"
+    reasoning = [json.loads(r.content)["reasoning"] for r in seen]
+    assert reasoning == [{"enabled": False}, {"effort": "low", "exclude": True}, {"effort": "low", "exclude": True}]
+
+
 def test_deepseek_stream(mock, monkeypatch):
     seen = mock(
         lambda r: sse(
@@ -438,3 +454,81 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+def test_gemini_blocked_prompt(mock, monkeypatch):
+    seen = mock(lambda _: sse([{"promptFeedback": {"blockReason": "OTHER", "blockReasonMessage": "private"}}]))
+    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    with pytest.raises(ProviderError, match="blocked the prompt") as exc:
+        collect(p)
+    assert "private" not in str(exc.value)
+    assert len(seen) == 1 and p.timing.done_at is None
+
+
+@pytest.mark.parametrize("candidates", [None, [None], [{"content": None}], [{"content": {"parts": {}}}]])
+def test_gemini_bad_candidate_envelope(mock, monkeypatch, candidates):
+    mock(lambda _: sse([{"candidates": candidates}]))
+    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    with pytest.raises(ProviderError, match="candidate"):
+        collect(p)
+
+
+@pytest.mark.parametrize("part", [None, {"text": ["private"]}, {"text": 42}])
+def test_gemini_non_text_part(mock, monkeypatch, part):
+    mock(lambda _: sse([{"candidates": [{"content": {"parts": [part]}}]}]))
+    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    with pytest.raises(ProviderError, match="part"):
+        collect(p)
+    assert p.timing.first_token_at is None
+
+
+def test_gemini_sparse_accounting(mock, monkeypatch):
+    events = [
+        {"usageMetadata": {"promptTokenCount": 7}},
+        {"usageMetadata": {"candidatesTokenCount": 3}},
+        {"usageMetadata": {"promptTokenCount": -1, "candidatesTokenCount": True}},
+        {"usageMetadata": "unknown"},
+    ]
+    mock(lambda _: sse(events))
+    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    assert collect(p) == []
+    assert (p.timing.input_tokens, p.timing.output_tokens) == (7, 3)
+
+
+def test_gemini_does_not_echo_structured_error_status(mock, monkeypatch):
+    mock(lambda _: sse([{"error": {"status": {"account": "private"}, "message": "busy"}}]))
+    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    with pytest.raises(ProviderError, match="busy") as exc:
+        collect(p)
+    assert "private" not in str(exc.value)
+
+
+def test_openai_compatible_omits_temperature_for_claude_models():
+    from freefall.providers.openai_compatible import build_payload
+
+    for model in ("claude-haiku-5-5", "anthropic/claude-haiku-5.5", "Claude-Opus-5-5"):
+        assert "temperature" not in build_payload(model, MSGS, (FRAME,), 256)
+    assert build_payload("qwen/qwen3.5-9b", MSGS, (FRAME,), 256)["temperature"] == 0.2
+
+
+@pytest.mark.parametrize(
+    "vendor,env,endpoint",
+    [
+        ("qwen", "DASHSCOPE_API_KEY", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        ("doubao", "ARK_API_KEY", "https://ark.cn-beijing.volces.com/api/v3"),
+    ],
+)
+def test_hosted_vision_stream(mock, monkeypatch, vendor, env, endpoint):
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "完成"}}]}]))
+    cfg = cfg_with(monkeypatch, OPENAI_COMPATIBLE_API_KEY="unrelated")
+    monkeypatch.delenv(env, raising=False)
+    with pytest.raises(ProviderError, match=vendor):
+        get_provider(f"{vendor}:vision", cfg)
+    monkeypatch.setenv(env, "example")
+    assert collect(get_provider(f"{vendor}:vision", cfg)) == ["完成"]
+    assert len(seen) == 1
+    assert seen[0].url == endpoint + "/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer example"
+    body = json.loads(seen[0].content)
+    assert body["model"] == "vision" and body["stream"]
+    assert body["messages"][-1]["content"][0]["type"] == "image_url"

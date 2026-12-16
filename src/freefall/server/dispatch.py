@@ -198,6 +198,8 @@ VENDOR_NAMES = {
     "anthropic": "Anthropic",
     "gemini": "Gemini",
     "deepseek": "DeepSeek",
+    "dashscope": "Qwen",
+    "doubao": "Doubao",
     "vercel": "Vercel AI Gateway",
     "typesafe": "Typesafe",
 }
@@ -315,6 +317,7 @@ class WireSink(Executor):
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
+            result.open_is_app = observed.get("open") == "app"
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
@@ -551,6 +554,12 @@ class SessionBrain(Brain):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
         with self.acting():
+            # Keep the current frame's element table and held state visible to
+            # _plan() so pixel actions (Live, MCP, instant) still trigger
+            # SafetyGate.floor(), focus tracking, and Guide point snapping.
+            self.table = table
+            self._client_stale = False
+            self._planned_held = set(self.gate.held)
             try:
                 for i, cmd in enumerate(commands, 1):
                     t = self.clock.now()

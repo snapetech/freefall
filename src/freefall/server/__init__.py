@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..tasks import TaskIds
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -70,8 +71,31 @@ def _valid_nonce(nonce) -> bool:
     return isinstance(nonce, str) and 32 <= len(nonce) <= 128 and nonce.isascii() and nonce.isalnum()
 
 
+async def _while_connected(reader, call):
+    """Await `call`, and cancel it when the caller closes its connection."""
+
+    async def gone():
+        try:
+            while await reader.read(1024):
+                pass  # one request per connection: anything more is ignored
+        except OSError:
+            pass  # a reset connection is gone too
+
+    work, left = asyncio.create_task(call), asyncio.create_task(gone())
+    try:
+        await asyncio.wait({work, left}, return_when=asyncio.FIRST_COMPLETED)
+        if work.done():
+            return work.result()
+        raise ValueError("cancelled: the caller disconnected")
+    finally:
+        left.cancel()
+        work.cancel()
+        # Until the call has let go of any key or button it holds.
+        await asyncio.gather(work, left, return_exceptions=True)
+
+
 class Hub:
-    def __init__(self, cfg, owner_token=None):
+    def __init__(self, cfg, owner_token=None, task_ids=None):
         self.cfg = cfg
         self.sessions = set()
         # A session that proves this token in session.create is the app that
@@ -83,7 +107,9 @@ class Hub:
         # Task ids for every session of this brain: a reconnect starts a new
         # session but never reuses an id, so an MCP client polling an id from
         # before it gets "unknown task", not a newer task (public #1039).
-        self.task_ids = functools.partial(next, itertools.count(1))
+        # serve() passes a TaskIds that also keeps counting across a restart
+        # (public #1159); without one, ids count from 1 in this process.
+        self.task_ids = task_ids if task_ids is not None else functools.partial(next, itertools.count(1))
         self._nonces = set()  # owner nonces already used: a proof is good once
 
     @property
@@ -177,7 +203,12 @@ class Hub:
             elif len(self.sessions) > 1:
                 raise ValueError("connect only one app for MCP control")
             else:
-                result = {"value": await next(iter(self.sessions)).call(**req)}
+                call = next(iter(self.sessions)).call(**req)
+                # An MCP host cancels a call by closing this connection. Lines
+                # still to come must not reach the app then. Only `act` sends
+                # input for as long as it runs: run_task returns at once, and
+                # a stop must finish whoever waits for it.
+                result = {"value": await (_while_connected(reader, call) if req["op"] == "act" else call)}
         except ValueError as exc:
             result = {"error": str(exc)}
         except Exception:
@@ -185,6 +216,8 @@ class Hub:
         try:
             writer.write(json.dumps(result).encode() + b"\n")
             await writer.drain()
+        except ConnectionError:
+            pass  # the caller has gone
         finally:
             writer.close()
 
@@ -249,13 +282,20 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg):
-    hub = Hub(cfg, owner_token=take_owner_token())
+async def serve(host, port, cfg, on_listening=None):
     path = socket_path(port)
+    # Only the last id is kept, next to the control socket: task ids keep
+    # counting after a brain restart, so an old MCP poll never finds a newer
+    # task with the same number (public #1159).
+    hub = Hub(cfg, owner_token=take_owner_token(), task_ids=TaskIds(path.with_name(f"task-ids-{port}")))
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
+            # Only now is the port really ours: saying so earlier printed
+            # "listening" before a port already in use failed the bind (#1048).
+            if on_listening is not None:
+                on_listening()
             await asyncio.Future()

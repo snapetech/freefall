@@ -1,4 +1,4 @@
-"""MCP status polling across an app reconnect (public #1039).
+"""MCP status polling across an app reconnect or a brain restart (public #1039, #1159).
 
 `freefall_run_task` returns a task id and the caller polls
 `freefall_task_status` with it. Task ids used to start again at 1 in every app
@@ -7,21 +7,29 @@ of the new session, even one with the same title. Ids are now unique for the
 life of the brain (one counter in the Hub shared by every session), and an id
 from an earlier session is an unknown task, never another one.
 
-Offline, after the reporter's check: one Hub, real WebSocket sessions one
+A restart used to start the counter again at 1, so an agent that slept through
+the whole restart could poll its old id and get a newer task's `done`. The
+brain now keeps its counter in a small owner-only file (only the last id, no
+task text) and keeps counting after a restart.
+
+Offline, after the reporters' checks: one Hub, real WebSocket sessions one
 after the other, the MCP control path (Hub.control, what the MCP bridge
 calls), tasks seeded directly. No capture, input or model.
 """
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
+
+import pytest
 
 from test_server import send, until
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
 from freefall.config import Config
 from freefall.server import Hub
-from freefall.tasks import TaskStore
+from freefall.tasks import TaskIds, TaskStore
 
 
 class _Writer:
@@ -64,8 +72,12 @@ async def app_session(hub, tmp, name):
     assert s not in hub.sessions
 
 
-def hub():
-    return Hub(Config(provider="fake", decider="fake", stt="fake:search"), owner_token=APP_OWNER_TOKEN)
+def hub(task_ids=None):
+    return Hub(
+        Config(provider="fake", decider="fake", stt="fake:search"),
+        owner_token=APP_OWNER_TOKEN,
+        task_ids=task_ids,
+    )
 
 
 def test_an_id_from_before_a_reconnect_never_answers_for_a_newer_task():
@@ -107,6 +119,60 @@ def test_ids_keep_counting_across_many_reconnects():
         assert seen == sorted(seen) and len(set(seen)) == len(seen) == 12
 
     asyncio.run(run())
+
+
+def test_ids_keep_counting_across_a_brain_restart(tmp_path):
+    async def run():
+        counter = tmp_path / "task-ids-8765"
+        first = hub(TaskIds(counter))
+        with socket_dir() as tmp:
+            async with app_session(first, tmp, "a") as (_, a):
+                old = a.tasks.add("Open the report", activate=True)
+                a.stopped.add(old.id)
+                assert (await control(first, op="task_status", id=old.id))["value"]["state"] == "stopped"
+        # The brain process exits (its sessions and in-memory tasks go away)
+        # and starts again on the same data folder.
+        second = hub(TaskIds(counter))
+        with socket_dir() as tmp:
+            async with app_session(second, tmp, "b") as (_, b):
+                new = b.tasks.add("Open the report", activate=True)
+                assert new.id > old.id
+                b.tasks.done(new.id)
+                assert await control(second, op="task_status", id=old.id) == {
+                    "error": "unknown task: not started in this app session"
+                }
+                status = await control(second, op="task_status", id=new.id)
+                assert status["value"]["state"] == "done" and status["value"]["task_id"] == new.id
+
+    asyncio.run(run())
+
+
+def test_ids_keep_counting_across_many_restarts(tmp_path):
+    counter = tmp_path / "task-ids-8765"
+    seen = []
+    for _ in range(4):  # a new brain process each time
+        ids = TaskIds(counter)
+        seen += [ids(), ids()]
+    assert seen == list(range(1, 9))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_the_counter_file_is_owner_only_and_holds_only_the_last_id(tmp_path):
+    folder = tmp_path / "data"
+    path = folder / "task-ids-8765"
+    ids = TaskIds(path)
+    assert ids() == 1
+    assert ids() == 2
+    assert path.read_text(encoding="utf-8") == "2", "a number, never task text"
+    assert folder.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_broken_counter_file_is_refused_instead_of_reusing_ids(tmp_path):
+    path = tmp_path / "task-ids-8765"
+    path.write_text("one", encoding="utf-8")
+    with pytest.raises(ValueError, match="task id counter is unreadable"):
+        TaskIds(path)
 
 
 def test_two_connected_apps_are_still_refused():

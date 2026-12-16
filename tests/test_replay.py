@@ -3,6 +3,7 @@ import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, TextIOWrapper
+from pathlib import Path
 
 import pytest
 
@@ -44,6 +45,46 @@ def test_replay_selects_latest_app_session_by_modification_time(tmp_path, capsys
         os.utime(path, ns=(mtime_ns, mtime_ns))
     assert main(["replay", str(tmp_path)]) == 0
     assert "new run" in capsys.readouterr().out
+
+
+def test_replay_handles_a_log_removed_during_selection(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "deleted.jsonl"
+    path.touch()
+    original_stat = Path.stat
+
+    def stat_then_remove(self, **kwargs):
+        info = original_stat(self, **kwargs)
+        if self == path:
+            path.unlink()
+        return info
+
+    monkeypatch.setattr(Path, "stat", stat_then_remove)
+    assert main(["replay", str(tmp_path)]) == 1
+    assert "cannot replay" in capsys.readouterr().err
+
+
+def test_replay_skips_a_log_missing_at_stat_time(tmp_path, capsys, monkeypatch):
+    remaining = tmp_path / "remaining.jsonl"
+    remaining.write_text('{"type":"session","provider":"fake:offline"}\n', encoding="utf-8")
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter([self / "gone.jsonl", remaining]))
+
+    assert main(["replay", str(tmp_path)]) == 0
+    assert "provider=fake:offline" in capsys.readouterr().out
+
+
+def test_replay_reports_unreadable_log_metadata(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "unreadable.jsonl"
+    path.touch()
+    original_stat = Path.stat
+
+    def deny_stat(self, **kwargs):
+        if self == path:
+            raise PermissionError(13, "Permission denied")
+        return original_stat(self, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_stat)
+    assert main(["replay", str(tmp_path)]) == 1
+    assert "Permission denied" in capsys.readouterr().err
 
 
 def test_replay_ignores_directories_with_jsonl_suffix(tmp_path, capsys):

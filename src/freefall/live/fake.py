@@ -31,12 +31,21 @@ class FakeLiveBackend:
     audio_rate = 24_000
     prefers_crops = False
 
-    def __init__(self, model: str = "fixture", *, script=None, silence_ms: int = 300, think_s: float = 0.0):
+    def __init__(
+        self,
+        model: str = "fixture",
+        *,
+        script=None,
+        silence_ms: int = 300,
+        think_s: float = 0.0,
+        speak: bool = False,
+    ):
         self.model = model or "fixture"
         self.name = f"fake:{self.model}"
         self.script = list(script if script is not None else FIXTURE_SCRIPT)
         self.silence_s = silence_ms / 1000
         self.think_s = think_s
+        self.speak = speak
         self.q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self.frames_sent = 0
         self.reconnects = 0

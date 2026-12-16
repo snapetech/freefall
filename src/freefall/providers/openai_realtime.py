@@ -35,7 +35,9 @@ class OpenAIRealtime:
     async def stream(self, messages, *, images=(), tools=(), max_tokens=800, audio=None):
         """Supply a finite async iterable of PCM chunks via audio to stream an utterance."""
         self.timing = StreamTiming()
-        key = self.api_key or os.environ["OPENAI_API_KEY"]
+        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         url = self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
         async with connect(
             url,
@@ -112,7 +114,10 @@ class OpenAIRealtime:
                     raise ProviderError(f"Realtime error: {event['error'].get('code')}")
                 elif event["type"] == "response.done":
                     self.timing.mark_done()
-                    status = event["response"]["status"]
+                    response = event.get("response")
+                    status = response.get("status") if isinstance(response, dict) else None
+                    if not isinstance(status, str) or not status:
+                        raise ProviderError("Realtime response missing status")
                     if status != "completed":
                         raise ProviderError(f"Realtime response: {status}")
                     return

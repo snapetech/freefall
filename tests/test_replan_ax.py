@@ -3,7 +3,11 @@ turn, the brain reads the accessibility table the client sends for that
 frame and asks a model about a stale plan only when the table changed."""
 
 import asyncio
+from unittest.mock import patch
 
+import pytest
+
+from freefall.decide.base import Answer
 from freefall.decide.fake import FakeDecider
 from freefall.elements import ElementStore
 from freefall.types import Frame
@@ -23,6 +27,7 @@ def _table(seq, table="e1", elements=EL):
 
 def _brain(decider=None):
     brain, provider, backend, d = make(['done "x"\n'], decider=decider)
+    brain.ring.push(_frame(1, brain.clock.now(), rect=[0, 0, W, H]), seq=1)
     brain.elements = ElementStore()
     brain.elements.receive(_table(1))
     brain.table = brain.elements.latest
@@ -103,7 +108,8 @@ def _watch(brain, tables, rects=(BANNER, BANNER, BANNER)):
         brain._last_dispatch_t = None
         request_t = brain.clock.now()
         watch = asyncio.create_task(brain._replan_watch(request_t))
-        for seq, table, rect in zip(range(2, 2 + len(tables)), tables, rects):
+        for table, rect in zip(tables, rects):
+            seq = table["frame_seq"]
             await asyncio.sleep(0.12)
             brain.ring.push(_frame(seq, brain.clock.now(), rect=rect), seq=seq)
             brain.elements.receive(table)
@@ -111,7 +117,6 @@ def _watch(brain, tables, rects=(BANNER, BANNER, BANNER)):
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
 
-    brain.ring.push(_frame(1, brain.clock.now(), rect=[0, 0, W, H]), seq=1)
     asyncio.run(go())
 
 
@@ -132,7 +137,28 @@ def test_a_busy_banner_is_asked_about_once_then_sends_no_frame():
     assert len(_asked(decider)) == 1 and brain.replans_skipped == 2
 
 
+@pytest.mark.parametrize("first", [TimeoutError(), [Answer("needs_replan", "predicate")]], ids=["timeout", "missing"])
+def test_a_banner_retries_until_the_decider_rules_out_a_replan(first):
+    brain, decider = _brain()
+    benign = Answer("needs_replan", "predicate", probability=0)
+    with patch.object(decider, "decide", side_effect=[first, [benign]]) as decide:
+        _watch(brain, _same(2, 3, 4))
+    assert decide.await_count == 2 and brain.replans_skipped == 1
+
+
 DIALOG = [440, 300, 400, 200]  # the middle of the window, away from the banner
+
+
+def test_a_change_that_forced_a_replan_does_not_hide_a_canvas_dialog():
+    """Two corners change, bounding the whole frame. A pixel-only dialog
+    appears inside that box while the next turn is planning."""
+    brain, decider = _brain(FakeDecider({"needs_replan": 0.98}))
+    _watch(brain, _same(2), rects=([0, 0, W, H],))
+    assert len(_asked(decider)) == 1 and brain.interrupted.is_set()
+
+    brain.interrupted.clear()
+    _watch(brain, _same(3), rects=(DIALOG,))
+    assert len(_asked(decider)) == 2 and brain.replans_skipped == 0
 
 
 def test_a_dialog_drawn_only_in_pixels_is_asked_about():
