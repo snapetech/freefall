@@ -168,9 +168,11 @@ impl Portal {
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
-            return Err("Private mode needs a window, and a whole screen was picked".into());
-        }
+        stream.check_source(private)?;
+        eprintln!(
+            "Wayland capture: source {:?}, position {:?}, size {:?}",
+            stream.source_type, stream.position, stream.size
+        );
         let fd: OwnedFd = self
             .conn
             .call_method(

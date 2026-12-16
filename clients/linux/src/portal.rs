@@ -16,6 +16,7 @@ pub const OBJECT: &str = "/org/freedesktop/portal/desktop";
 /// ScreenCast source types.
 pub const SOURCE_MONITOR: u32 = 1;
 pub const SOURCE_WINDOW: u32 = 2;
+pub const SOURCE_VIRTUAL: u32 = 4;
 /// RemoteDesktop device types.
 pub const DEVICE_KEYBOARD: u32 = 1;
 pub const DEVICE_POINTER: u32 = 2;
@@ -53,6 +54,18 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn check_source(&self, private: bool) -> Result<(), String> {
+        match (private, self.source_type) {
+            (_, Some(SOURCE_VIRTUAL)) => Err(
+                "The portal created a new virtual display. Select an existing monitor to share your open windows."
+                    .into(),
+            ),
+            (true, Some(SOURCE_WINDOW)) | (false, Some(SOURCE_MONITOR)) | (false, None) => Ok(()),
+            (true, _) => Err("Private mode needs a verified window stream".into()),
+            _ => Err("Full screen capture needs a monitor stream".into()),
+        }
+    }
+
     /// `[x, y, w, h]` in logical points, from the stream properties (or the
     /// frame size when the compositor gives none).
     pub fn bounds(&self, frame: Option<[u32; 2]>) -> Option<[f64; 4]> {
@@ -100,6 +113,19 @@ mod tests {
             size: Some([2560, 1440]),
             source_type: Some(SOURCE_MONITOR),
         };
+        assert!(monitor.check_source(false).is_ok());
+        assert!(monitor.check_source(true).is_err());
+        let virtual_display = Stream {
+            source_type: Some(SOURCE_VIRTUAL),
+            ..Default::default()
+        };
+        assert!(
+            virtual_display
+                .check_source(false)
+                .unwrap_err()
+                .contains("existing monitor")
+        );
+        assert!(Stream::default().check_source(true).is_err());
         assert_eq!(monitor.bounds(None), Some([1920.0, 0.0, 2560.0, 1440.0]));
         let t = TargetBinding { pid: 5, start_time: 6 };
         assert!(
