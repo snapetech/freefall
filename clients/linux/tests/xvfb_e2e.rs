@@ -153,16 +153,20 @@ fn xvfb_end_to_end() {
     assert_eq!(ax.act(target, &el("Press me"), &AxAction::Press), Ok("ax-press"));
     wait_for("the press", || status("FREEFALL_FIXTURE_STATUS")["pressed"] == 1);
     assert_eq!(ax.act(target, &el("Name"), &AxAction::Focus), Ok("ax-focus"));
-    assert_eq!(
-        ax.act(target, &el("Name"), &AxAction::Insert("Ada".into())),
-        Ok("ax-insert")
-    );
-    wait_for("the text", || {
-        status("FREEFALL_FIXTURE_STATUS")["name"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Ada")
-    });
+    // GTK can acknowledge InsertText after inserting only a UTF-8 prefix.
+    // Read back the entire field, including a further insert after the emoji.
+    let mut name = String::new();
+    for text in ["Ada", " 李明🙂", " é!"] {
+        assert_eq!(
+            ax.act(target, &el("Name"), &AxAction::Insert(text.into())),
+            Ok("ax-insert")
+        );
+        name.push_str(text);
+        wait_for(&format!("Name to contain exactly {name:?}"), || {
+            status("FREEFALL_FIXTURE_STATUS")["name"] == name.as_str()
+        });
+    }
+    assert_eq!(status("FREEFALL_OTHER_STATUS")["name"], "");
     assert_eq!(
         status("FREEFALL_OTHER_STATUS")["pressed"],
         0,
@@ -221,6 +225,7 @@ fn xvfb_end_to_end() {
             text: Some("show me a dry run".into()),
             mode: Mode::DryRun,
             private: Some("freefall-fixture".into()),
+            display: None,
             fake: false,
             seconds: 20,
         };

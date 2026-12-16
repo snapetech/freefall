@@ -52,13 +52,17 @@ Write-Host "1/4 client (release)"
 # No build-machine paths in the binary: panic locations name the checkout
 # and the cargo registry (which holds the user name); map both to neutral names.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-$PreviousRustFlags = $env:RUSTFLAGS
+$PreviousEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
-  $env:RUSTFLAGS = "--remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
+  # Cargo splits RUSTFLAGS on spaces. Use its unit separator to keep each path intact.
+  $env:CARGO_ENCODED_RUSTFLAGS = @(
+    "--remap-path-prefix=$Root=freefall"
+    "--remap-path-prefix=$CargoHome=cargo"
+  ) -join [char]0x1f
   cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
-  $env:RUSTFLAGS = $PreviousRustFlags
+  $env:CARGO_ENCODED_RUSTFLAGS = $PreviousEncodedRustFlags
 }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 

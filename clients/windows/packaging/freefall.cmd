@@ -42,7 +42,23 @@ rem Delayed expansion keeps & | < > ^ in the task as text; quotes are dropped
 rem so the task stays one argument.
 setlocal EnableDelayedExpansion
 set "TASK=!TASK:"=!"
-"!CLIENT!" --text "!TASK!"
+if not defined TASK (
+  endlocal
+  goto ask
+)
+set "CHECK=!TASK: =!"
+if not defined CHECK (
+  endlocal
+  goto ask
+)
+set "BS="
+:trail_bs
+if "!TASK:~-1!"=="\" (
+  set "TASK=!TASK:~0,-1!"
+  set "BS=!BS!\\"
+  goto trail_bs
+)
+"!CLIENT!" --text "!TASK!!BS!"
 endlocal
 echo.
 goto ask

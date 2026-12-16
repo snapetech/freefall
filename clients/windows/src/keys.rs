@@ -56,14 +56,17 @@ const NAMED: &[(&str, u16)] = &[
     ("cmd", 0x5B),
     ("win", 0x5B),
     ("rightcmd", 0x5C),
+    ("rightwin", 0x5C),
     ("shift", 0xA0),
     ("rightshift", 0xA1),
     ("control", 0xA2),
     ("ctrl", 0xA2),
     ("rightcontrol", 0xA3),
+    ("rightctrl", 0xA3),
     ("option", 0xA4),
     ("alt", 0xA4),
     ("rightoption", 0xA5),
+    ("rightalt", 0xA5),
     ("mute", 0xAD),
     ("volumedown", 0xAE),
     ("volumeup", 0xAF),
@@ -82,8 +85,11 @@ const EXTENDED: &[&str] = &[
     "cmd",
     "win",
     "rightcmd",
+    "rightwin",
     "rightcontrol",
+    "rightctrl",
     "rightoption",
+    "rightalt",
     "mute",
     "volumedown",
     "volumeup",
@@ -614,6 +620,10 @@ mod tests {
     fn named_letters_function_and_layout_keys() {
         assert_eq!(virtual_key("return").unwrap(), Vk::Code(0x0D));
         assert_eq!(virtual_key("cmd").unwrap(), Vk::Code(0x5B));
+        assert_eq!(virtual_key("rightwin").unwrap(), Vk::Code(0x5C));
+        assert_eq!(virtual_key("rightctrl").unwrap(), Vk::Code(0xA3));
+        assert_eq!(virtual_key("rightalt").unwrap(), Vk::Code(0xA5));
+        assert!(is_extended("rightwin") && is_extended("rightctrl") && is_extended("rightalt"));
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));
@@ -637,6 +647,60 @@ mod tests {
         assert!(absolute(1920.0, 0, 1920).is_err());
         assert!(absolute(-1.0, 0, 1920).is_err());
         assert!(absolute(0.0, 0, 70000).is_err());
+    }
+
+    #[test]
+    fn scroll_commands_encode_signed_wheel_deltas() {
+        use crate::background::{Msg, WM_MOUSEWHEEL, messages};
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 128.0, 96.0],
+            frame: [128, 96],
+        };
+        let planned = |line: &str| plan(&parse(line).unwrap(), &map).unwrap();
+        let encode = |line: &str| records(&planned(line), [0, 0, 128, 96]);
+        let down = encode("scroll 64 48 0 360").unwrap();
+        assert_eq!(
+            down[1..],
+            [Record::Mouse {
+                dx: 0,
+                dy: 0,
+                data: -1080,
+                flags: MOUSEEVENTF_WHEEL
+            }]
+        );
+        assert_eq!(
+            messages(&planned("scroll 64 48 0 360")).unwrap(),
+            [Msg::Wheel {
+                msg: WM_MOUSEWHEEL,
+                x: 64.5,
+                y: 48.5,
+                delta: -1080
+            }]
+        );
+        let diagonal = encode("scroll 64 48 80 -120").unwrap();
+        assert_eq!(
+            diagonal[1..],
+            [
+                Record::Mouse {
+                    dx: 0,
+                    dy: 0,
+                    data: 360,
+                    flags: MOUSEEVENTF_WHEEL
+                },
+                Record::Mouse {
+                    dx: 0,
+                    dy: 0,
+                    data: 240,
+                    flags: MOUSEEVENTF_HWHEEL
+                },
+            ]
+        );
+        // 273 lines fit in a signed wheel delta, 274 do not.
+        assert!(encode("scroll 64 48 0 10939").is_ok());
+        assert!(encode("scroll 64 48 0 10940").is_err());
     }
 
     #[test]

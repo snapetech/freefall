@@ -124,8 +124,8 @@ pub struct UiaElement {
     pub children: Vec<UiaElement>,
 }
 
-fn non_empty(s: &str) -> Option<String> {
-    (!s.trim().is_empty()).then(|| s.to_string())
+fn non_empty(s: &str) -> Option<&str> {
+    (!s.trim().is_empty()).then_some(s)
 }
 
 /// `start_time` answers the start time of a pid (GetProcessTimes), so each
@@ -134,10 +134,10 @@ fn non_empty(s: &str) -> Option<String> {
 pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode {
     AxNode {
         role: role(e.control_type).to_string(),
-        title: non_empty(&e.name),
-        label: non_empty(&e.help_text),
+        title: non_empty(&e.name).map(str::to_owned),
+        label: non_empty(&e.help_text).map(str::to_owned),
         placeholder: None,
-        id: non_empty(&e.automation_id),
+        id: non_empty(&e.automation_id).map(str::to_owned),
         value: if e.is_password { None } else { e.value.clone() },
         enabled: e.is_enabled,
         secure: e.is_password,
@@ -183,24 +183,19 @@ pub fn locate<'a>(
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
     ) -> Option<&'a UiaElement> {
-        if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
+        if e.is_password || e.process_id != target.pid || start_time(e.process_id) != Some(target.start_time) {
             return None;
         }
-        let n = to_ax(
-            &UiaElement {
-                children: Vec::new(),
-                ..e.clone()
-            },
-            start_time,
-        );
-        let close = |a: i64, b: i64| (a - b).abs() <= 1;
-        if n.role == el.role
-            && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
-                == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
-            && close(n.rect[0], el.x)
-            && close(n.rect[1], el.y)
-            && close(n.rect[2], el.w)
-            && close(n.rect[3], el.h)
+        // Borrow the same fields as to_ax. Cloning a candidate also copies its entire subtree.
+        let close = |a: i64, b: i64| a.abs_diff(b) <= 1;
+        if role(e.control_type) == el.role
+            && non_empty(&e.name) == el.title.as_deref()
+            && non_empty(&e.help_text) == el.label.as_deref()
+            && non_empty(&e.automation_id) == el.id.as_deref()
+            && close(e.rect[0], el.x)
+            && close(e.rect[1], el.y)
+            && close(e.rect[2], el.w)
+            && close(e.rect[3], el.h)
         {
             return Some(e);
         }
@@ -397,6 +392,29 @@ mod tests {
     }
 
     #[test]
+    fn password_field_keeps_its_identity_but_drops_its_value_and_children() {
+        let (mut window, target) = fixture();
+        let child = window.children[1].clone();
+        let password = &mut window.children[0];
+        // A provider may expose both a value and a plain edit under the password field.
+        password.value = Some("synthetic".into());
+        password.children.push(child);
+
+        let tree = to_ax(&window, &|pid| (pid == target.pid).then_some(target.start_time));
+        let raw = &tree.children[0];
+        assert_eq!(raw.owner, Some(target));
+        assert_eq!(raw.role, "field");
+        assert!(raw.secure);
+        assert!(raw.value.is_none());
+        assert!(raw.children.is_empty());
+
+        let (table, _) = element_table(&[tree], target, [400, 300]);
+        let mut fields = table.iter().filter(|e| e.role == "field");
+        assert_eq!(fields.next().and_then(|e| e.title.as_deref()), Some("Name"));
+        assert!(fields.next().is_none());
+    }
+
+    #[test]
     fn locate_finds_the_table_element_and_never_a_password_field() {
         let (window, me) = fixture();
         let start = |pid: u32| (pid == 10).then_some(99);
@@ -417,6 +435,58 @@ mod tests {
             locate(std::slice::from_ref(&window), button, &start, reused).is_none(),
             "pid reused"
         );
+    }
+
+    #[test]
+    fn locate_checks_each_candidate_once_and_matches_table_names() {
+        let (mut window, me) = fixture();
+        let mut field = window.children.remove(1);
+        field.name = " Search ".into();
+        field.help_text = " \t\u{2003}".into();
+        field.automation_id = "query".into();
+        // Identical candidates under a password field and another process must be skipped.
+        let mut secure = window.children.remove(0);
+        secure.children.push(field.clone());
+        let other = UiaElement {
+            process_id: me.pid + 1,
+            children: vec![field.clone()],
+            ..Default::default()
+        };
+        window.children = vec![secure, other, field];
+        let start = |_: u32| Some(me.start_time);
+        let (mut table, _) = element_table(&[to_ax(&window, &start)], me, [400, 300]);
+        assert_eq!(table.len(), 1);
+        let mut key = table.pop().unwrap();
+        assert_eq!(key.title.as_deref(), Some(" Search "));
+        assert_eq!(key.label, None);
+        let roots = &[window];
+        let calls = std::cell::Cell::new(0);
+        let probe = |pid| {
+            assert_eq!(pid, me.pid);
+            calls.set(calls.get() + 1);
+            start(pid)
+        };
+        let found = locate(roots, &key, &probe, me).unwrap();
+        assert!(std::ptr::eq(found, &roots[0].children[2]));
+        assert_eq!(calls.get(), 2, "the window and the matching field");
+        key.id = None;
+        assert!(locate(roots, &key, &start, me).is_none());
+    }
+
+    #[test]
+    fn locate_keeps_the_one_pixel_tolerance_without_signed_overflow() {
+        let (mut window, me) = fixture();
+        let start = |_: u32| Some(me.start_time);
+        let (table, _) = element_table(&[to_ax(&window, &start)], me, [400, 300]);
+        let mut button = table.into_iter().find(|e| e.role == "button").unwrap();
+        window.children[2].rect[0] = i64::MIN;
+        let roots = &[window];
+        button.x = i64::MIN + 1;
+        assert!(locate(roots, &button, &start, me).is_some());
+        for x in [i64::MIN + 2, 0, i64::MAX] {
+            button.x = x;
+            assert!(locate(roots, &button, &start, me).is_none());
+        }
     }
 
     #[test]

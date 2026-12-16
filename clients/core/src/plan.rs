@@ -41,6 +41,7 @@ pub enum PlannedEvent {
     MouseUp {
         button: Button,
     },
+    /// Wheel lines, positive up and left.
     Scroll {
         dx: i64,
         dy: i64,
@@ -177,6 +178,14 @@ impl Held {
     }
 }
 
+/// The Python planner uses 40 screenshot pixels per wheel line. Page
+/// movement has the opposite sign and even a small scroll moves one line.
+fn scroll_lines(pixels: i64) -> i64 {
+    // Match Python's round() at half lines so both planners scroll the same distance.
+    let lines = (pixels as f64 / 40.0).round_ties_even() as i64;
+    if lines == 0 { -pixels.signum() } else { -lines }
+}
+
 /// Events for a pixel line. Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
@@ -192,7 +201,13 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
             at(*x2, *y2)?,
             MouseUp { button: Button::Left },
         ],
-        Line::Scroll { x, y, dx, dy } => vec![at(*x, *y)?, Scroll { dx: *dx, dy: *dy }],
+        Line::Scroll { x, y, dx, dy } => vec![
+            at(*x, *y)?,
+            Scroll {
+                dx: scroll_lines(*dx),
+                dy: scroll_lines(*dy),
+            },
+        ],
         Line::Type { text } => vec![Unicode { text: text.clone() }],
         Line::Press { keys } => keys
             .iter()
@@ -256,6 +271,31 @@ mod tests {
         assert_eq!(h.release_events(), [PlannedEvent::MouseUp { button: Button::Left }]);
         h.apply(&PlannedEvent::MouseUp { button: Button::Left });
         assert!(h.let_go_events().is_empty());
+    }
+
+    #[test]
+    fn scroll_uses_signed_lines_independent_of_frame_scale() {
+        for (dx, dy, lines_x, lines_y) in [
+            (0, 360, 0, -9), // "scroll down"
+            (120, -5, -3, 1),
+            (-1, 0, 1, 0),
+            (59, -60, -1, 2),
+            (100, -100, -2, 2), // half lines round to even, as in the Python planner
+        ] {
+            let line = Line::Scroll { x: 0, y: 0, dx, dy };
+            assert_eq!(
+                plan(&line, &MAP).unwrap(),
+                [
+                    PlannedEvent::MouseMove { x: 100.25, y: 50.25 },
+                    PlannedEvent::Scroll {
+                        dx: lines_x,
+                        dy: lines_y
+                    },
+                ]
+            );
+        }
+        assert!(scroll_lines(i64::MIN) > 0);
+        assert!(scroll_lines(i64::MAX) < 0);
     }
 
     #[test]

@@ -36,6 +36,16 @@ impl Jpeg {
 
     pub fn encode(&self, img: &Bgra) -> Result<Vec<u8>, String> {
         let (stride, rows) = to_bgr24(img);
+        self.encode_rows(img.width, img.height, stride, &rows)
+    }
+
+    pub(super) fn encode_owned(&self, img: Bgra) -> Result<Vec<u8>, String> {
+        let (width, height) = (img.width, img.height);
+        let (stride, rows) = img.into_bgr24();
+        self.encode_rows(width, height, stride, &rows)
+    }
+
+    fn encode_rows(&self, width: u32, height: u32, stride: u32, rows: &[u8]) -> Result<Vec<u8>, String> {
         // SAFETY: every pointer below is valid for its call; COM objects are
         // released when they drop.
         unsafe {
@@ -69,13 +79,13 @@ impl Jpeg {
                 props.Write(1, &bag, &value).map_err(err("quality"))?;
             }
             frame.Initialize(props.as_ref()).map_err(err("frame init"))?;
-            frame.SetSize(img.width, img.height).map_err(err("size"))?;
+            frame.SetSize(width, height).map_err(err("size"))?;
             let mut format: GUID = GUID_WICPixelFormat24bppBGR;
             frame.SetPixelFormat(&mut format).map_err(err("format"))?;
             if format != GUID_WICPixelFormat24bppBGR {
                 return Err("jpeg: encoder refused 24-bit BGR".into());
             }
-            frame.WritePixels(img.height, stride, &rows).map_err(err("pixels"))?;
+            frame.WritePixels(height, stride, rows).map_err(err("pixels"))?;
             frame.Commit().map_err(err("frame commit"))?;
             encoder.Commit().map_err(err("commit"))?;
 

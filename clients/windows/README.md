@@ -4,16 +4,91 @@ The Windows client: the shared Rust core (`../core`) plus real Windows
 backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
+## Installing the v0.2.0 release
+
+The `Freefall-windows-x64.msi` on the
+[v0.2.0 release page](https://github.com/walidboulanouar/freefall/releases/tag/v0.2.0)
+has no setup dialogs or Start menu shortcut. A progress window that closes
+can mean the install succeeded: check for `C:\Program Files\Freefall` and
+Freefall in Settings > Apps > Installed apps. Opening the MSI again can
+reconfigure an existing installation and close just as quickly. See
+[#920](https://github.com/walidboulanouar/freefall/issues/920) and
+[#925](https://github.com/walidboulanouar/freefall/issues/925).
+
+The setup pages, Start menu launcher and packaging changes described under
+[Packaging](#packaging) below are newer than that release. Building `main`
+includes them; downloading the v0.2.0 MSI again does not.
+
+To check the installed release without a model key, start its bundled brain
+in PowerShell:
+
+```powershell
+& "C:\Program Files\Freefall\freefall-brain.cmd" --provider fake:demo --decider local
+```
+
+Leave that terminal open. In a second PowerShell terminal, run:
+
+```powershell
+& "C:\Program Files\Freefall\bin\freefall-windows.exe" --mode dry-run --text "Run the offline demo"
+```
+
+This captures the primary display and sends it only to the local brain. The
+scripted model makes no cloud request, and dry-run posts no clicks or keys.
+Press Esc twice to stop. Stop the brain with Ctrl+C in its terminal when
+finished. To use your configured model later, start the brain without the
+`--provider fake:demo --decider local` overrides; that model receives the
+task and captured screen. The full launcher path matters: v0.2.0 puts only
+`bin` on PATH, while `freefall-brain.cmd` lives one directory above it.
+
+If port 8765 is already in use, choose an unused port with `--port 8799` on
+the brain and `--brain ws://127.0.0.1:8799/v1/session` on the client. Another
+program listening on the default port can produce a misleading HTTP 404;
+see [#1048](https://github.com/walidboulanouar/freefall/issues/1048).
+
+If installation did fail, collect a verbose log from the folder containing
+the MSI (this runs the installer again):
+
+```powershell
+msiexec.exe /i ".\Freefall-windows-x64.msi" /L*V "$env:TEMP\freefall-install.log" /norestart
+```
+
+Installation success and brain startup are separate checks. Smart App
+Control can block unsigned parts of the v0.2.0 runtime even after the MSI
+installs successfully; see
+[#810](https://github.com/walidboulanouar/freefall/issues/810). Keep Windows
+security protections enabled and include the exact startup error when
+reporting a failure. The newer packaging still has unsigned components,
+as explained below.
+
+### ChatGPT plans on Windows
+
+Codex CLI supports signing in with a ChatGPT plan, but Freefall's `chatgpt:`
+provider currently refuses Windows because its executable ownership check
+is POSIX-only. An existing Codex login or an explicit `FREEFALL_CODEX_BIN`
+does not bypass that check. See
+[#282](https://github.com/walidboulanouar/freefall/issues/282) and the proposed
+Windows trust checks in [#633](https://github.com/walidboulanouar/freefall/pull/633).
+Until Windows support is merged and released, use another supported
+provider or the offline demo. Building the current `main` does not by
+itself enable this provider on Windows.
+
+## Running the client
+
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide] [--private APP | --display N] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
+Use `--display 2` to share only the second monitor (1 is primary, others are ordered
+by left edge, then top edge). An unknown display fails before connecting.
+Private mode selects the target's monitor automatically and rejects this flag.
+
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). The client
-prints what it shares before the first frame, and Windows draws its yellow
+running instance of that app (pid plus process creation time). The taskbar and desktop are excluded from Explorer captures. Background
+mode needs `--private APP`: it only acts on the bound app, and a full-screen
+session binds none. The client prints what it shares before the first frame, and Windows draws its yellow
 capture border around it while the run lasts. Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
@@ -53,8 +128,11 @@ batch never runs and held keys are let go.
 
 Esc twice may not reach Freefall while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
-non-elevated process's hooks. Click a normal window first, or close the
-terminal running `freefall-windows`. The client says so before the first frame.
+non-elevated process's hooks. The same holds for a UAC prompt or the lock
+screen (the secure desktop). So while one has focus, the client counts it
+as the user taking over and the agent stops acting until a normal window
+has focus again. To stop for good, close the terminal running
+`freefall-windows`. The client says so before the first frame.
 
 Drive mode needs a consent UI the headless binary does not have, so
 `freefall-windows` refuses `--mode drive` today (TODO in
@@ -91,6 +169,12 @@ UI Automation, and checks that the fixture saw the press, the secret never
 appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
+
+The fixture test starts the brain with `FREEFALL_PYTHON` or, if unset,
+`python` on PATH. The selected interpreter must have Freefall installed.
+With desktop testing enabled, a startup failure fails the test. It also
+checks that UI Automation found the password field before verifying that
+the field is absent from the actionable controls.
 
 ## What has never run on real Windows
 

@@ -57,7 +57,7 @@ fi
 printf 'Xvfb ready on display :%s\n' "$DISPLAY_NUM"
 export DISPLAY=":$DISPLAY_NUM"
 
-# The accessibility bus (at-spi2-core). The registry daemon starts on demand.
+# The accessibility bus (at-spi2-core).
 LAUNCHER=""
 for c in /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher /usr/lib/at-spi-bus-launcher; do
   [ -x "$c" ] && LAUNCHER="$c" && break
@@ -66,7 +66,35 @@ if [ -z "$LAUNCHER" ]; then
   echo "at-spi-bus-launcher not found: install at-spi2-core" >&2
   exit 2
 fi
-"$LAUNCHER" --launch-immediately >"$SCRATCH/atspi.log" 2>&1 &
+REGISTRY=""
+for c in /usr/libexec/at-spi2-registryd /usr/lib/at-spi2-core/at-spi2-registryd /usr/lib/at-spi2-registryd; do
+  [ -x "$c" ] && REGISTRY="$c" && break
+done
+if [ -z "$REGISTRY" ]; then
+  echo "at-spi2-registryd not found: install at-spi2-core" >&2
+  exit 2
+fi
+
+# Fedora's session bus can route the registry service through systemd, which
+# is unavailable inside dbus-run-session. Start the accessibility bus and
+# registry directly, then give GTK the address of that private bus.
+"$LAUNCHER" --launch-immediately --a11y=1 >"$SCRATCH/atspi.log" 2>&1 &
+PIDS+=($!)
+AT_SPI_BUS_ADDRESS=""
+for _ in $(seq 100); do
+  AT_SPI_BUS_ADDRESS=$(dbus-send --session --print-reply --dest=org.a11y.Bus \
+    /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null \
+    | sed -n 's/.*string "\(.*\)"/\1/p')
+  [ -n "$AT_SPI_BUS_ADDRESS" ] && break
+  sleep 0.05
+done
+if [ -z "$AT_SPI_BUS_ADDRESS" ]; then
+  echo "at-spi bus did not provide an address" >&2
+  exit 1
+fi
+export AT_SPI_BUS_ADDRESS
+AT_SPI_BUS_ADDRESS="$AT_SPI_BUS_ADDRESS" "$REGISTRY" --dbus-name org.a11y.atspi.Registry \
+  >"$SCRATCH/atspi-registry.log" 2>&1 &
 PIDS+=($!)
 export NO_AT_BRIDGE=0 GTK_A11Y=atspi
 sleep 0.5

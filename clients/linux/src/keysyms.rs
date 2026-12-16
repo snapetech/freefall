@@ -34,15 +34,18 @@ const NAMED: &[(&str, u32)] = &[
     ("control", 0xffe3),
     ("ctrl", 0xffe3),
     ("rightcontrol", 0xffe4),
+    ("rightctrl", 0xffe4),
     ("option", 0xffe9),
     ("alt", 0xffe9),
     ("rightoption", 0xffea),
+    ("rightalt", 0xffea),
     // cmd is the Super key, as on Windows. With `platform: "linux"` the brain
     // plans ctrl shortcuts instead.
     ("cmd", 0xffeb),
     ("win", 0xffeb),
     ("super", 0xffeb),
     ("rightcmd", 0xffec),
+    ("rightwin", 0xffec),
     ("mute", 0x1008ff12),
     ("volumedown", 0x1008ff11),
     ("volumeup", 0x1008ff13),
@@ -92,14 +95,14 @@ pub fn x_button(b: Button) -> u8 {
     }
 }
 
-/// Scroll clicks as X buttons: one press and release per unit.
+/// Wheel lines to X buttons. Positive lines move up (4) or left (6).
 pub fn scroll_buttons(dx: i64, dy: i64) -> Vec<(u8, u32)> {
     let mut out = Vec::new();
     if dy != 0 {
-        out.push((if dy < 0 { 4 } else { 5 }, dy.unsigned_abs().min(100) as u32));
+        out.push((if dy > 0 { 4 } else { 5 }, dy.unsigned_abs().min(100) as u32));
     }
     if dx != 0 {
-        out.push((if dx < 0 { 6 } else { 7 }, dx.unsigned_abs().min(100) as u32));
+        out.push((if dx > 0 { 6 } else { 7 }, dx.unsigned_abs().min(100) as u32));
     }
     out
 }
@@ -131,10 +134,13 @@ mod tests {
         assert_eq!(char_keysym('é'), Some(0xe9));
         assert_eq!(char_keysym('€'), Some(0x0100_20ac));
         assert_eq!(char_keysym('\u{7}'), None);
-        assert_eq!(scroll_buttons(0, -3), vec![(4, 3)]);
-        assert_eq!(scroll_buttons(2, 1), vec![(5, 1), (7, 2)]);
+        assert_eq!(scroll_buttons(0, 3), vec![(4, 3)]);
+        assert_eq!(scroll_buttons(-2, -1), vec![(5, 1), (7, 2)]);
         assert_eq!(x_button(Button::Right), 3);
         assert_eq!(evdev_button(Button::Left), 0x110);
         assert!(MODIFIERS.contains(&keysym("ctrl").unwrap()));
+        assert_eq!(keysym("rightctrl"), Ok(0xffe4));
+        assert_eq!(keysym("rightalt"), Ok(0xffea));
+        assert_eq!(keysym("rightwin"), Ok(0xffec));
     }
 }

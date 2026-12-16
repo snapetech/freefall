@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--mode dry-run|background|drive] [--private NAME | --display N] [--seconds N]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -25,16 +25,41 @@ pub struct Args {
     pub text: Option<String>,
     pub mode: Mode,
     pub private: Option<String>,
+    pub display: Option<u32>,
     pub fake: bool,
     pub seconds: u64,
 }
 
-pub fn parse_args(args: &[String]) -> Result<Args, String> {
+/// Why [`parse_args`] did not return arguments to run with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParseError {
+    /// `--help` or `-h`: not a mistake, the caller prints the usage and stops.
+    Help,
+    /// A flag this client does not know; the message is followed by the usage.
+    Unknown(String),
+    /// A known flag with a missing or unusable value, or a refused combination.
+    Invalid(String),
+}
+
+impl From<String> for ParseError {
+    fn from(message: String) -> Self {
+        ParseError::Invalid(message)
+    }
+}
+
+impl From<&str> for ParseError {
+    fn from(message: &str) -> Self {
+        ParseError::Invalid(message.into())
+    }
+}
+
+pub fn parse_args(args: &[String]) -> Result<Args, ParseError> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
         mode: Mode::DryRun,
         private: None,
+        display: None,
         fake: false,
         seconds: 30,
     };
@@ -47,10 +72,21 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--display" => {
+                let id = value()?
+                    .parse::<u32>()
+                    .map_err(|_| "display must be a positive number")?;
+                if id == 0 || a.display.replace(id).is_some() {
+                    return Err("specify one positive display number".into());
+                }
+            }
             "--fake" => a.fake = true,
-            "--help" | "-h" => return Err(USAGE.into()),
-            other => return Err(format!("unknown argument {other}\n{USAGE}")),
+            "--help" | "-h" => return Err(ParseError::Help),
+            other => return Err(ParseError::Unknown(other.into())),
         }
+    }
+    if a.display.is_some() && a.private.is_some() {
+        return Err("--private chooses its own display".into());
     }
     // TODO(drive): drive stays refused until (1) a consent flow exists and
     // (2) the drive fixes from the #55 review have run on a real Windows
@@ -63,14 +99,26 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
+    // Background acts only on a bound app, and only --private binds one: a full
+    // screen session would answer every acting line with no_target_app (#1155).
+    if a.mode == Mode::Background && a.private.is_none() {
+        return Err("background mode acts on one app: add --private APP, for example --private notepad".into());
+    }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+const OPTIONS: &str = "[--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME | --display N] [--seconds N]";
+
+/// The usage line for a client: `client_name` is the name the client reports
+/// to the brain (`freefall-windows/0.1`), the program name is the part before
+/// the version.
+pub fn usage(client_name: &str) -> String {
+    let program = client_name.split('/').next().unwrap_or(client_name);
+    format!("usage: {program} {OPTIONS}")
+}
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -92,14 +140,38 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
     }
 }
 
+/// Parse the command line the way the binaries do. `Err` holds the exit code
+/// the caller returns, and what the user needs to read is already written:
+/// `--help` prints the usage to `out` and exits 0; a mistake goes to `err`
+/// (with the usage after an unknown flag) and exits 2.
+pub fn parse_cli(
+    client_name: &str,
+    args: &[String],
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<Args, i32> {
+    match parse_args(args) {
+        Ok(a) => Ok(a),
+        Err(ParseError::Help) => {
+            let _ = writeln!(out, "{}", usage(client_name));
+            Err(0)
+        }
+        Err(ParseError::Unknown(flag)) => {
+            let _ = writeln!(err, "unknown argument {flag}\n{}", usage(client_name));
+            Err(2)
+        }
+        Err(ParseError::Invalid(message)) => {
+            let _ = writeln!(err, "{message}");
+            Err(2)
+        }
+    }
+}
+
 pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match parse_args(&args) {
+    let a = match parse_cli(client_name, &args, &mut std::io::stdout(), &mut std::io::stderr()) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
+        Err(code) => return code,
     };
     let backends = if a.fake {
         fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0
@@ -184,6 +256,12 @@ pub fn run_with_output(
             binding: hooks.target,
             name: name.clone(),
         };
+    }
+    if let Some(display) = a.display {
+        if a.private.is_some() || !backends.capture.displays().iter().any(|d| d.id == display) {
+            return Err(format!("display {display} unavailable for full screen capture"));
+        }
+        cfg.scope = CaptureScope::FullScreen { display };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
@@ -351,6 +429,54 @@ mod tests {
     }
 
     #[test]
+    fn help_prints_usage_to_stdout_and_exits_zero() {
+        for flag in ["--help", "-h"] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let r = parse_cli("freefall-windows/0.1", &s(&[flag]), &mut out, &mut err);
+            assert_eq!(r, Err(0), "{flag} is not an error");
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("usage: freefall-windows [--fake]"), "{out}");
+            assert!(err.is_empty(), "{flag} wrote to stderr");
+        }
+    }
+
+    #[test]
+    fn a_bad_flag_still_fails_with_usage_on_stderr() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = parse_cli("freefall-windows/0.1", &s(&["--bogus"]), &mut out, &mut err);
+        assert_eq!(r, Err(2));
+        assert!(out.is_empty());
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.starts_with("unknown argument --bogus\nusage: freefall-windows "),
+            "{err}"
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(parse_cli("x", &s(&["--text", "  "]), &mut out, &mut err), Err(2));
+        assert!(out.is_empty() && !err.is_empty());
+    }
+
+    #[test]
+    fn a_help_word_after_a_value_flag_is_the_value_not_help() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let a = parse_cli("x", &s(&["--text", "-h"]), &mut out, &mut err).unwrap();
+        assert_eq!(a.text.as_deref(), Some("-h"));
+        assert!(out.is_empty() && err.is_empty());
+    }
+
+    #[test]
+    fn display_must_be_unique_and_full_screen() {
+        assert_eq!(parse_args(&s(&["--display", "2"])).unwrap().display, Some(2));
+        for args in [
+            &["--display", "0"][..],
+            &["--display", "2", "--private", "app"],
+            &["--display", "1", "--display", "2"],
+        ] {
+            assert!(parse_args(&s(args)).is_err());
+        }
+    }
+
+    #[test]
     fn dry_run_is_the_default_and_drive_is_refused() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
@@ -359,6 +485,10 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(
+            matches!(parse_args(&s(&["--mode", "background"])), Err(ParseError::Invalid(reason)) if reason.contains("--private")),
+            "full screen binds no app, so background could never act"
+        );
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(

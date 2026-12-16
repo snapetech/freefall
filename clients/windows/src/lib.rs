@@ -33,19 +33,24 @@ pub mod win;
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
-pub const CLIENT_NAME: &str = "freefall-windows/0.1";
+pub const CLIENT_NAME: &str = concat!(
+    "freefall-windows/",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+        None => format!("your full screen (display {})", a.display.unwrap_or(1)),
     };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
-         Esc twice may not reach Freefall while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         Esc twice may not reach Freefall while a window running as administrator has focus, \
+         so the agent stops acting until you click a normal window; close this terminal to stop for good.",
         a.brain
     )
 }
@@ -54,12 +59,9 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let a = match runner::parse_cli(CLIENT_NAME, &args, &mut std::io::stdout(), &mut std::io::stderr()) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
+        Err(code) => return code,
     };
     let print = |line: String| println!("{line}");
     let result = if a.fake {
@@ -101,6 +103,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn client_name_reports_the_package_release() {
+        let release = CLIENT_NAME.strip_prefix("freefall-windows/").unwrap();
+        assert!(release.split('.').eq(env!("CARGO_PKG_VERSION").split('.').take(2)));
+    }
+
+    #[test]
     fn the_disclosure_names_what_is_shared() {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
         assert!(disclosure(&full).contains("full screen"));
@@ -109,6 +117,8 @@ mod tests {
             disclosure(&full).contains("running as administrator has focus"),
             "the hooks' known gap is said"
         );
+        let second = runner::parse_args(&["--display".into(), "2".into()]).unwrap();
+        assert!(disclosure(&second).contains("display 2"));
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
     }

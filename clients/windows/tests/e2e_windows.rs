@@ -6,13 +6,13 @@
 //! Also: a full-screen frame, and the hooks seeing Esc twice.
 //!
 //! These inject input and capture the screen, so they only run when
-//! FREEFALL_WINDOWS_E2E=1 (CI sets it) and FREEFALL_PYTHON points at a Python
-//! with the brain installed. Elsewhere they return at once.
+//! FREEFALL_WINDOWS_E2E=1 (CI sets it). The fixture test uses FREEFALL_PYTHON
+//! or the python on PATH. That interpreter must have the brain installed.
 #![cfg(windows)]
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
@@ -64,15 +64,13 @@ fn lines(child: &mut Child) -> Receiver<String> {
 }
 
 /// The real brain with the scripted fake model, reading its replies from `script`.
-fn brain(script: &PathBuf) -> Option<(Proc, String)> {
-    let Ok(python) = std::env::var("FREEFALL_PYTHON") else {
-        eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
-        return None;
-    };
+fn brain(script: &Path) -> (Proc, String) {
+    // setup-python puts the interpreter on PATH across CI steps. A shell export lasts one step.
+    let python = std::env::var_os("FREEFALL_PYTHON").unwrap_or_else(|| "python".into());
     let root = repo();
     let data = root.join(".scratch").join("fake-brain-windows");
     std::fs::create_dir_all(&data).unwrap();
-    let mut child = Command::new(python)
+    let child = Command::new(python)
         .arg(root.join("clients").join("scripts").join("fake_brain.py"))
         .args(["--provider", "fake:scripted", "--data-dir"])
         .arg(&data)
@@ -86,17 +84,18 @@ fn brain(script: &PathBuf) -> Option<(Proc, String)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("start the fake brain");
-    let rx = lines(&mut child);
+        .expect("start the fake brain with FREEFALL_PYTHON or python on PATH");
+    let mut brain = Proc(child);
+    let rx = lines(&mut brain.0);
     let line = rx
         .recv_timeout(Duration::from_secs(30))
-        .expect("fake brain printed no port");
+        .expect("fake brain printed no port; set FREEFALL_PYTHON to a Python with the brain installed");
     let port = line
         .trim()
         .strip_prefix("PORT ")
         .unwrap_or_else(|| panic!("fake brain said {line:?}"))
         .to_string();
-    Some((Proc(child), format!("ws://127.0.0.1:{port}/v1/session")))
+    (brain, format!("ws://127.0.0.1:{port}/v1/session"))
 }
 
 struct Fixture {
@@ -170,11 +169,26 @@ impl Capture for RecordingCapture {
     }
 }
 
+fn secure_fields(nodes: &[AxNode], target: TargetBinding) -> usize {
+    let mut count = 0;
+    for n in nodes {
+        if n.owner == Some(target) && n.role == "field" && n.secure {
+            assert!(n.value.is_none(), "password field retained a value");
+            assert!(n.children.is_empty(), "password field retained children");
+            count += 1;
+        }
+        count += secure_fields(&n.children, target);
+    }
+    count
+}
+
 fn values(nodes: &[AxNode], out: &mut Vec<String>) {
     for n in nodes {
         out.extend(n.value.clone());
         out.extend(n.title.clone());
         out.extend(n.label.clone());
+        out.extend(n.placeholder.clone());
+        out.extend(n.id.clone());
         values(&n.children, out);
     }
 }
@@ -187,7 +201,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     let script = repo().join(".scratch").join("windows-e2e-script.txt");
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();
     std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
-    let Some((_brain, url)) = brain(&script) else { return };
+    let (_brain, url) = brain(&script);
     win::init().unwrap();
     let fx = fixture();
 
@@ -234,19 +248,25 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     let (owner, w, h) = *frames.borrow().last().unwrap();
     assert_eq!(owner, Some(target), "Private-mode frames come from the target only");
     let tree = trees.borrow().last().unwrap().clone();
+    // A missing password control would also leave just one field in the table.
+    assert_eq!(
+        secure_fields(&tree, target),
+        1,
+        "expected the fixture's password field before filtering"
+    );
     let (table, _) = privacy::element_table(&tree, target, [w, h]);
     let field = table
         .iter()
         .find(|e| e.role == "field")
-        .unwrap_or_else(|| panic!("no field in {table:?}"));
+        .expect("no editable field in the fixture table");
     let button = table
         .iter()
         .find(|e| e.title.as_deref() == Some("Press me"))
-        .unwrap_or_else(|| panic!("no button in {table:?}"));
+        .expect("no button in the fixture table");
     assert_eq!(
         table.iter().filter(|e| e.role == "field").count(),
         1,
-        "the password field is never listed: {table:?}"
+        "the password field is never listed"
     );
     std::fs::write(
         &script,
@@ -299,7 +319,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     }
     assert!(
         !seen.iter().any(|v| v.contains(SECRET)),
-        "the password field was read: {seen:?}"
+        "the fixture password appeared in the accessibility tree"
     );
     assert!(reads.borrow().iter().all(|r| *r == target));
     assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));

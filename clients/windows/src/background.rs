@@ -17,6 +17,7 @@ use crate::keys::{self, Vk};
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
@@ -49,24 +50,35 @@ fn button_msgs(b: Button) -> (u32, u32, usize) {
     }
 }
 
-const MODIFIER_NAMES: [&str; 12] = [
+const MODIFIER_NAMES: [&str; 15] = [
     "cmd",
     "win",
     "rightcmd",
+    "rightwin",
     "shift",
     "rightshift",
     "control",
     "ctrl",
     "rightcontrol",
+    "rightctrl",
     "option",
     "alt",
     "rightoption",
+    "rightalt",
     "fn",
 ];
 
 /// The messages for planned events. Mouse events need a point first (every
 /// planned click starts with a move); modifier keys are refused.
 pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
+    if let [PlannedEvent::MouseMove { x, y }] = events {
+        return Ok(vec![Msg::Mouse {
+            msg: WM_MOUSEMOVE,
+            x: *x,
+            y: *y,
+            wparam: 0,
+        }]);
+    }
     let mut out = Vec::new();
     let mut at: Option<(f64, f64)> = None;
     let mut buttons = 0usize;
@@ -167,6 +179,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_standalone_move_posts_one_mouse_move() {
+        let ev = [PlannedEvent::MouseMove { x: -84.75, y: 70.25 }];
+        assert_eq!(
+            messages(&ev).unwrap(),
+            [Msg::Mouse {
+                msg: WM_MOUSEMOVE,
+                x: -84.75,
+                y: 70.25,
+                wparam: 0,
+            }]
+        );
+    }
+
+    #[test]
     fn a_click_is_down_and_up_at_the_planned_point() {
         let ev = [
             PlannedEvent::MouseMove { x: 120.5, y: 40.5 },
@@ -215,6 +241,12 @@ mod tests {
             }
         );
         assert_eq!(m[5], Msg::Char { unit: ';' as u16 });
+        for alias in ["rightwin", "rightctrl", "rightalt"] {
+            assert!(
+                messages(&[PlannedEvent::KeyDown { key: alias.into() }]).is_err(),
+                "{alias}"
+            );
+        }
     }
 
     #[test]

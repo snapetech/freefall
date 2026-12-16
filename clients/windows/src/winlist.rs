@@ -62,6 +62,13 @@ pub const FRAME_HOST_CLASS: &str = "ApplicationFrameWindow";
 pub const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
 /// The process that draws every Store app frame.
 pub const FRAME_HOST_IMAGE: &str = "ApplicationFrameHost.exe";
+/// The desktop shell's own surfaces: taskbars, and the desktop with its
+/// icons and wallpaper. explorer.exe draws them, often in the same process
+/// as File Explorer windows, and the taskbar is always on top. They are never
+/// an app's window, so `--private explorer` binds a File Explorer window and
+/// no Private frame or element table shows the desktop or the taskbar's list
+/// of other running apps.
+pub const SHELL_CLASSES: [&str; 4] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"];
 
 /// The image path names the Store frame host (any folder, any case).
 pub fn is_frame_host_image(image_path: &str) -> bool {
@@ -108,10 +115,11 @@ impl RawWindow {
 
 /// Visible windows (not cloaked, not minimized) with their owning app
 /// instance; windows whose process start time cannot be read are left out
-/// (they can never match a binding). Order kept: topmost first.
+/// (they can never match a binding), and so are the shell's surfaces
+/// ([`SHELL_CLASSES`]). Order kept: topmost first.
 pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>) -> Vec<(isize, WindowInfo)> {
     raws.iter()
-        .filter(|w| w.visible)
+        .filter(|w| w.visible && !SHELL_CLASSES.contains(&w.class.as_str()))
         .filter_map(|w| {
             let (pid, _) = owner(w);
             let start_time = start_time(pid)?;
@@ -144,20 +152,24 @@ pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
     candidates.iter().copied().find(|h| *h != 0).unwrap_or(fallback)
 }
 
+/// Return the 0.2.0 stem and the case-insensitive stem. A mixed-case
+/// suffix could be part of the name a user already matched in 0.2.0.
+fn exe_stems(path: &str) -> (&str, &str) {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    match file.rsplit_once('.') {
+        Some((stem, "exe" | "EXE")) => (stem, stem),
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => (file, stem),
+        _ => (file, file),
+    }
+}
+
 /// `--private NAME`: the executable's file stem, case-insensitive
 /// (`notepad`, `Notepad.exe` and a full path all match notepad.exe).
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
-    let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
-    let stem = file
-        .strip_suffix(".exe")
-        .or_else(|| file.strip_suffix(".EXE"))
-        .unwrap_or(file);
-    let want = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    let want = want
-        .strip_suffix(".exe")
-        .or_else(|| want.strip_suffix(".EXE"))
-        .unwrap_or(want);
-    !want.is_empty() && stem.eq_ignore_ascii_case(want)
+    let (old_stem, stem) = exe_stems(image_path);
+    let (old_want, want) = exe_stems(name);
+    (!old_want.is_empty() && old_stem.eq_ignore_ascii_case(old_want))
+        || (!want.is_empty() && stem.eq_ignore_ascii_case(want))
 }
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
@@ -335,6 +347,23 @@ mod tests {
     }
 
     #[test]
+    fn private_matches_a_mixed_case_exe_suffix_on_either_side() {
+        assert!(exe_matches("notepad.exe", "C:/Windows/Notepad.Exe"));
+        assert!(exe_matches(r"C:\Apps\笔记.Pro.eXe", "笔记.pro"));
+        assert!(!exe_matches("editor.exe.bak", "editor"));
+        assert!(!exe_matches("editor.exe.exe", "editor"));
+    }
+
+    #[test]
+    fn private_keeps_names_that_matched_before_mixed_case_suffixes_were_stripped() {
+        assert!(exe_matches("a.EXe", "a.EXe.exe"));
+        assert!(exe_matches("a.EXe.exe", "a.EXe"));
+        assert!(exe_matches(".ExE", ".ExE"));
+        assert!(!exe_matches(".exe", ".EXE"));
+        assert!(!exe_matches(".ExE", ""));
+    }
+
+    #[test]
     fn finds_the_target_by_executable_name() {
         assert!(exe_matches(r"C:\Windows\System32\notepad.exe", "Notepad"));
         assert!(exe_matches(r"C:\x\freefall-fixture.exe", "freefall-fixture.exe"));
@@ -356,7 +385,51 @@ mod tests {
             })
         };
         assert_eq!(find_target(&list, "notepad", &image).unwrap(), a);
+        assert_eq!(find_target(&list, "Notepad.ExE", &image).unwrap(), a);
         assert!(find_target(&list, "word", &image).is_err());
+    }
+
+    #[test]
+    fn the_taskbar_and_desktop_never_belong_to_an_app() {
+        // Seen on Windows 11: the shell (pid 10) draws the always-on-top
+        // taskbar and the desktop; File Explorer (pid 20) is below the taskbar.
+        let shell = |class: &str, bounds| RawWindow {
+            class: class.into(),
+            ..raw(1, 10, bounds)
+        };
+        let explorer = RawWindow {
+            class: "CabinetWClass".into(),
+            ..raw(2, 20, [673, 0, 1798, 634])
+        };
+        let mut raws = vec![
+            shell("Shell_TrayWnd", [0, 0, 48, 1080]),
+            explorer,
+            shell("Shell_SecondaryTrayWnd", [1920, 1040, 3840, 1080]),
+            shell("WorkerW", [0, 0, 1920, 1080]),
+            shell("Progman", [0, 0, 1920, 1080]),
+        ];
+        for (i, w) in raws.iter_mut().enumerate() {
+            w.hwnd = i as isize + 1;
+        }
+        let list = window_infos(&raws, &|pid| Some(pid as u64));
+        assert_eq!(list.iter().map(|(h, _)| *h).collect::<Vec<_>>(), [2], "{list:?}");
+        let image = |_| Some(r"C:\Windows\explorer.exe".to_string());
+        let target = find_target(&list, "explorer", &image).unwrap();
+        assert_eq!(target.pid, 20, "the File Explorer window, not the taskbar");
+        // Even when File Explorer runs in the shell's own process, only its
+        // own window is captured and read.
+        let same = window_infos(
+            &raws
+                .iter()
+                .map(|w| RawWindow { pid: 10, ..w.clone() })
+                .collect::<Vec<_>>(),
+            &|pid| Some(pid as u64),
+        );
+        let shell_binding = TargetBinding {
+            pid: 10,
+            start_time: 10,
+        };
+        assert_eq!(paint_order(&same, shell_binding), [(2, [673.0, 0.0, 1125.0, 634.0])]);
     }
 }
 

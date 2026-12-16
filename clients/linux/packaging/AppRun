@@ -5,6 +5,7 @@
 #                                      none is running, then the client
 #   Freefall.AppImage brain [flags]    run only the brain (loopback)
 #   Freefall.AppImage client [flags]   run only the client
+#   Freefall.AppImage --help           show client usage without starting the brain
 #
 # Client flags: freefall-linux --help. Dry-run is the default mode; full
 # screen is the default capture, --private NAME binds one app instead.
@@ -25,6 +26,7 @@ listening() {
 case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; exec "$CLIENT" "$@" ;;
+  -h|--help) exec "$CLIENT" "$@" ;;
 esac
 
 if listening; then

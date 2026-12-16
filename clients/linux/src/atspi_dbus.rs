@@ -172,10 +172,18 @@ impl Source for DbusSource {
         if actions.is_empty() {
             return Err("bad_command: the element has no action".into());
         }
+        // GetActions names are localized (GTK under pt_BR says "clicar"), so
+        // match on GetName, the untranslated one, and fall back to the list.
         let names: HashMap<String, i32> = actions
             .iter()
             .enumerate()
-            .map(|(i, a)| (a.0.to_lowercase(), i as i32))
+            .map(|(i, a)| {
+                let i = i as i32;
+                let name: String = self
+                    .call(&o.bus, &o.path, ACTION, "GetName", &(i,))
+                    .unwrap_or_else(|_| a.0.clone());
+                (name.to_lowercase(), i)
+            })
             .collect();
         // Only a known press-like action: the first action of an unknown
         // element could do anything (delete, expand, open a menu).
@@ -207,8 +215,9 @@ impl Source for DbusSource {
         } else {
             self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
         };
-        let length = text.chars().count() as i32;
-        let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
+        // AT-SPI InsertText takes a character offset but a UTF-8 byte length.
+        let byte_len = i32::try_from(text.len()).map_err(|_| "bad_command: text too long")?;
+        let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, byte_len))?;
         if ok {
             Ok(())
         } else {

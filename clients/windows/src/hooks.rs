@@ -68,6 +68,24 @@ pub fn counts_as_user_input(e: &UserEvent) -> bool {
         )
 }
 
+/// Windows does not pass input meant for a window of a higher integrity
+/// level (an app running as administrator) to these hooks, so Esc twice
+/// cannot be seen while one has focus. While it does, report the click that
+/// focused it, which the hooks missed: the user takes over and the agent
+/// stops acting until a window it can hear has focus again. `theirs` is None
+/// when the focused process's level cannot be read or no window has focus
+/// (the secure desktop), which counts as higher (fail-safe).
+pub fn blind_focus(ours: u32, theirs: Option<u32>, t: f64) -> Option<UserEvent> {
+    if theirs.is_some_and(|level| level <= ours) {
+        return None;
+    }
+    Some(UserEvent {
+        kind: UserEventKind::MouseDown,
+        tag: 0,
+        t,
+    })
+}
+
 /// KBDLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo.
 pub fn keyboard(wparam: u32, vk: u32, extra: usize, t: f64) -> Option<UserEvent> {
     let kind = match wparam {
@@ -128,6 +146,32 @@ mod tests {
         let mut a = InputArbiter::new();
         let d: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
         assert_eq!(d.last(), Some(&Decision::KillAll), "losing the hooks stops the session");
+    }
+
+    #[test]
+    fn an_elevated_window_with_focus_takes_over_because_esc_cannot_be_seen() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        assert!(
+            blind_focus(MEDIUM, Some(MEDIUM), 0.0).is_none(),
+            "a normal window is heard"
+        );
+        assert!(
+            blind_focus(HIGH, Some(HIGH), 0.0).is_none(),
+            "an elevated client hears elevated windows"
+        );
+        assert!(
+            blind_focus(MEDIUM, Some(0x1000), 0.0).is_none(),
+            "low integrity is heard"
+        );
+        let mut a = InputArbiter::new();
+        let e = blind_focus(MEDIUM, Some(HIGH), 1.0).unwrap();
+        assert_eq!(a.observe(e, true), Decision::Interrupt, "the agent stops acting");
+        assert_eq!(a.observe(e, false), Decision::Ignore, "nothing to stop when idle");
+        assert!(
+            blind_focus(MEDIUM, None, 0.0).is_some(),
+            "an unreadable level counts as higher"
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "clients/windows/packaging"
 WXS_TEXT = (PKG / "Freefall.wxs").read_text(encoding="utf-8")
@@ -199,9 +200,11 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     notice = START.index("It does not click or type yet.")
     assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
     assert 'start "Freefall brain" /min "%HERE%freefall-brain.cmd"' in body
-    # A typed task stays text: delayed expansion, quotes dropped, one argument.
+    # A typed task stays text: delayed expansion, quotes dropped, one argument,
+    # and trailing backslashes doubled so CommandLineToArgvW preserves them.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
-    assert '"!CLIENT!" --text "!TASK!"' in body
+    assert "if not defined CHECK (" in body
+    assert '"!CLIENT!" --text "!TASK!!BS!"' in body
     assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
 
 

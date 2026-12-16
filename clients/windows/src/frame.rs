@@ -33,8 +33,14 @@ impl Bgra {
 
     /// Rows of a mapped staging texture (`row_pitch` bytes apart, padded).
     pub fn from_rows(width: u32, height: u32, row_pitch: usize, src: &[u8]) -> Result<Bgra, String> {
-        let row = width as usize * 4;
-        if row_pitch < row || src.len() < row_pitch * (height as usize).saturating_sub(1) + row {
+        let row = (width as usize)
+            .checked_mul(4)
+            .ok_or("capture: invalid texture readback layout")?;
+        let required_len = row_pitch
+            .checked_mul((height as usize).saturating_sub(1))
+            .and_then(|offset| offset.checked_add(row))
+            .ok_or("capture: invalid texture readback layout")?;
+        if row_pitch < row || src.len() < required_len {
             return Err("capture: short texture readback".into());
         }
         let mut data = Vec::with_capacity(row * height as usize);
@@ -42,6 +48,23 @@ impl Bgra {
             data.extend_from_slice(&src[y * row_pitch..y * row_pitch + row]);
         }
         Ok(Bgra { width, height, data })
+    }
+
+    /// Return the same stride and rows as [`to_bgr24`], reusing the final frame's allocation.
+    pub fn into_bgr24(mut self) -> (u32, Vec<u8>) {
+        let width = self.width as usize;
+        let stride = (width * 3).div_ceil(4) * 4;
+        for y in 0..self.height as usize {
+            // Even with padding, the new stride never exceeds width * 4.
+            // Moving forward can't overwrite an unread pixel.
+            for x in 0..width {
+                let s = (y * width + x) * 4;
+                self.data.copy_within(s..s + 3, y * stride + x * 3);
+            }
+            self.data[y * stride + width * 3..(y + 1) * stride].fill(0);
+        }
+        self.data.truncate(stride * self.height as usize);
+        (stride as u32, self.data)
     }
 
     fn px(&self, x: u32, y: u32) -> &[u8] {
@@ -129,6 +152,25 @@ pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
     out
 }
 
+// At 3840x2160 the default width gives exact 2x2 boxes. Add all four
+// samples before dividing so the box filter rounds only once.
+fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
+    let mut data = vec![0u8; width as usize * height as usize * 4];
+    let stride = src.width as usize * 4;
+    for (y, row) in data.chunks_exact_mut(width as usize * 4).enumerate() {
+        let start = 2 * y * stride;
+        let (top, bottom) = src.data[start..start + 2 * stride].split_at(stride);
+        let boxes = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+        for ((a, b), pixel) in boxes.zip(row.chunks_exact_mut(4)) {
+            for c in 0..4 {
+                let sum = a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16;
+                pixel[c] = (sum / 4) as u8;
+            }
+        }
+    }
+    Bgra { width, height, data }
+}
+
 /// Scale down to at most `max_width` wide (box filter), keeping the aspect.
 pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     if src.width <= max_width {
@@ -136,6 +178,9 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     }
     let w = max_width;
     let h = ((src.height as u64 * w as u64) / src.width as u64).max(1) as u32;
+    if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
+        return half_size(&src, w, h);
+    }
     let mut data = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
         let y0 = y as u64 * src.height as u64 / h as u64;
@@ -210,6 +255,30 @@ mod tests {
         assert_eq!(b.data, (1..=16).collect::<Vec<u8>>());
         assert!(Bgra::from_rows(2, 2, 4, &rows).is_err());
         assert!(Bgra::from_rows(2, 3, 16, &rows).is_err());
+    }
+
+    #[test]
+    fn readback_rejects_overflowing_required_size() {
+        assert!(Bgra::from_rows(1, 2, usize::MAX, &[0, 0, 0]).is_err());
+        assert!(Bgra::from_rows(1, 3, usize::MAX, &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn readback_preserves_zero_and_ordinary_dimensions() {
+        let empty = Bgra::from_rows(0, 0, 0, &[]).unwrap();
+        assert_eq!((empty.width, empty.height, empty.data), (0, 0, Vec::new()));
+
+        let zero_width = Bgra::from_rows(0, 2, 0, &[]).unwrap();
+        assert_eq!(
+            (zero_width.width, zero_width.height, zero_width.data),
+            (0, 2, Vec::new())
+        );
+
+        let ordinary = Bgra::from_rows(1, 1, 4, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            (ordinary.width, ordinary.height, ordinary.data),
+            (1, 1, vec![1, 2, 3, 4])
+        );
     }
 
     #[test]
@@ -400,10 +469,62 @@ mod tests {
     }
 
     #[test]
+    fn half_size_averages_all_four_channels_once_per_box() {
+        let mut src = Bgra::black(4, 4);
+        for (i, pixel) in src.data.chunks_exact_mut(4).enumerate() {
+            let v = i as u8;
+            pixel.copy_from_slice(&[v, 255 - v, 255, v * 13]);
+        }
+        // First blue box sums to 1 + 11. Averaging each row first would give 2.
+        src.data[5 * 4] = 7;
+        let small = downscale(src, 2);
+        assert_eq!((small.width, small.height), (2, 2));
+        assert_eq!(
+            small.data,
+            [3, 252, 255, 32, 4, 250, 255, 58, 10, 244, 255, 136, 12, 242, 255, 162]
+        );
+    }
+
+    #[test]
+    fn almost_half_size_includes_the_last_row_and_column() {
+        for (w, h, expected) in [(3, 4, 63), (4, 5, 42), (5, 5, 28)] {
+            let mut src = Bgra::black(w, h);
+            let last = src.data.len() - 4;
+            src.data[last] = 255;
+            let small = downscale(src, 2);
+            assert_eq!((small.width, small.height), (2, 2));
+            assert_eq!(small.data[12], expected);
+        }
+    }
+
+    #[test]
     fn bgr24_rows_are_padded_to_four_bytes() {
-        let (stride, buf) = to_bgr24(&solid(3, 2, [1, 2, 3]));
+        let img = Bgra {
+            width: 3,
+            height: 2,
+            data: (1..=24).collect(),
+        };
+        let (stride, buf) = to_bgr24(&img);
         assert_eq!(stride, 12);
-        assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
-        assert_eq!(buf.len(), 24);
+        assert_eq!(&buf[..12], &[1, 2, 3, 5, 6, 7, 9, 10, 11, 0, 0, 0]);
+        assert_eq!(&buf[12..], &[13, 14, 15, 17, 18, 19, 21, 22, 23, 0, 0, 0]);
+        assert_eq!(img.into_bgr24(), (stride, buf));
+    }
+
+    #[test]
+    fn owned_bgr24_reuses_the_frame_and_matches_every_padding_width() {
+        for width in 0..=17 {
+            for height in [0, 1, 2, 9] {
+                let mut img = Bgra::black(width, height);
+                for (i, byte) in img.data.iter_mut().enumerate() {
+                    *byte = (i * 37 + 11) as u8;
+                }
+                let expected = to_bgr24(&img);
+                let storage = (img.data.as_ptr(), img.data.capacity());
+                let (stride, rows) = img.into_bgr24();
+                assert_eq!((rows.as_ptr(), rows.capacity()), storage);
+                assert_eq!((stride, rows), expected, "{width}x{height}");
+            }
+        }
     }
 }

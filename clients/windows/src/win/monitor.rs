@@ -9,12 +9,20 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::safety::UserEvent;
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenIntegrityLevel,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
 use crate::hooks::{self, Pumped};
@@ -75,6 +83,57 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// The integrity level (the mandatory label's RID) of a process token, None
+/// when it cannot be read.
+fn token_integrity(process: HANDLE) -> Option<u32> {
+    // SAFETY: the token handle is closed below; the buffer is u64-aligned and
+    // sized by the first call, and the SID it holds outlives the reads.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let read = GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), len, &mut len);
+        let _ = CloseHandle(token);
+        read.ok()?;
+        let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        Some(*GetSidSubAuthority(sid, u32::from(count).checked_sub(1)?))
+    }
+}
+
+/// A click the hooks could not see, while the focused window belongs to a
+/// process of a higher integrity level than this one ([`hooks::blind_focus`]).
+/// No focused window at all (a UAC prompt or the lock screen on the secure
+/// desktop) is just as blind, so it counts the same.
+fn blind_focus() -> Option<UserEvent> {
+    let mut pid = 0u32;
+    // SAFETY: plain queries; the process handle is closed below.
+    unsafe {
+        let window = GetForegroundWindow();
+        if !window.is_invalid() {
+            GetWindowThreadProcessId(window, Some(&mut pid));
+        }
+        if pid == GetCurrentProcessId() {
+            return None;
+        }
+        let ours = token_integrity(GetCurrentProcess())?;
+        let theirs = if pid == 0 {
+            None
+        } else {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .ok()
+                .and_then(|process| {
+                    let level = token_integrity(process);
+                    let _ = CloseHandle(process);
+                    level
+                })
+        };
+        hooks::blind_focus(ours, theirs, now())
+    }
 }
 
 pub struct Monitor {
@@ -141,8 +200,10 @@ impl Monitor {
 
     /// Everything the user did since the last call. If the hook thread died,
     /// Esc twice can no longer be seen: report it as pressed (fail-safe).
+    /// While an elevated window has focus, report the click the hooks missed.
     pub fn drain(&self) -> Vec<UserEvent> {
         let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
+        events.extend(blind_focus());
         if LOST.swap(false, Ordering::SeqCst) {
             events.extend(hooks::hooks_lost(now()));
         }

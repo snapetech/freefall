@@ -152,6 +152,30 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
 }
 
 #[test]
+fn a_click_planned_on_an_older_frame_still_maps_while_the_model_thinks() {
+    // Frames come about once a second, and a thinking model can take longer
+    // than 16 s: the click it plans must still find its frame, as on macOS.
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    for _ in 0..20 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+    }
+    let click = |frame_seq| json!([{"cmd_id": "c", "line": "click 10 20", "frame_seq": frame_seq, "mode": "dry-run"}]);
+    let r = command(&mut brain, &mut c, click(1));
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+    for _ in 0..50 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+    }
+    // 70 frames later the first one is gone, so the click is refused, not guessed.
+    let r = command(&mut brain, &mut c, click(1));
+    assert_eq!(r[0]["error"], "no_frame_mapping");
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());
@@ -898,4 +922,53 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
+}
+
+#[test]
+fn a_batch_ahead_of_stop_cannot_resume_an_expired_wait() {
+    for label in ["Paused", "Listening"] {
+        let (mut c, mut brain, h) = drive_session();
+        brain.say(
+            "computer.commands",
+            json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 1"), cmd("c3", "press a")]}),
+        );
+        c.pump(T).unwrap();
+        brain.expect("computer.command.results");
+        // Both messages are waiting when the client gets back to reading.
+        brain.say("computer.commands", json!({"cmds": [cmd("c4", "press b")]}));
+        brain.say("computer.label.updated", json!({"label": label}));
+        std::thread::sleep(Duration::from_millis(2));
+        c.pump(T).unwrap();
+        c.pump(T).unwrap();
+        c.pump(Duration::ZERO).unwrap();
+        let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+        assert_eq!(posted, ["key_down shift", "key_up shift"], "{label}");
+        assert!(brain.idle(), "the cancelled commands have no results");
+    }
+}
+
+#[test]
+fn takeover_while_waiting_includes_the_incoming_batch() {
+    let (mut c, mut brain, h) = drive_session();
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 500"), cmd("c3", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    brain.expect("computer.command.results");
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    brain.say("computer.commands", json!({"cmds": [cmd("c4", "press b")]}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "user-input", "cmd_ids": ["c2", "c3", "c4"], "released": ["shift"]})
+    );
+    let results = brain.expect("computer.command.results");
+    let refused = results["results"].as_array().unwrap();
+    assert_eq!(refused.len(), 3);
+    for (r, id) in refused.iter().zip(["c2", "c3", "c4"]) {
+        assert_eq!(r["cmd_id"], id);
+        assert_eq!(r["ok"], json!(false));
+    }
+    assert!(h.held.borrow().is_empty());
 }
