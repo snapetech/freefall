@@ -177,6 +177,18 @@ def command(args: dict) -> str:
         parts.append(f"--seed {args['seed']}")
     if args.get("endpoint", "vad") != "vad":
         parts.append(f"--endpoint {args['endpoint']}")
+    for key, flag, default, is_float in (
+        ("stt_ms", "--stt-ms", 300, False),
+        ("ttft_ms", "--ttft-ms", 1200, False),
+        ("decide_ms", "--decide-ms", 400, False),
+        ("jitter", "--jitter", 0.15, True),
+        ("exec_ms", "--exec-ms", 20, False),
+        ("render_ms", "--render-ms", 150, False),
+        ("ax_ms", "--ax-ms", 100, False),
+    ):
+        val = args.get(key, default)
+        if val != default:
+            parts.append(f"{flag} {val:g}" if is_float else f"{flag} {val:.0f}")
     return " ".join(parts)
 
 

@@ -1,0 +1,14 @@
+[
+  {"id":"C01","family":"search","size":[872,576],"task":"Click the Search button.","controls":[["field","Search",40,120,652,168],["button","Search",668,120,800,168]],"target":1},
+  {"id":"C02","family":"search","size":[872,576],"task":"Click the Search button.","controls":[["button","Search",48,120,180,168],["field","Search",196,120,808,168]],"target":0},
+  {"id":"C03","family":"save","size":[1280,800],"task":"Click Save.","controls":[["button","Save As",940,590,1056,634],["button","Save",940,648,1056,692]],"target":1},
+  {"id":"C04","family":"number","size":[1280,800],"task":"选择编号 123 的条目。","controls":[["row","1234",120,224,1020,266],["row","123",120,272,1020,314],["row","0123",120,320,1020,362]],"target":1},
+  {"id":"C05","family":"icon","size":[1440,900],"task":"Click the blue plus icon.","controls":[["icon","-",1388,6,1408,26],["icon","+",1416,6,1436,26]],"target":1},
+  {"id":"C06","family":"edge","size":[640,360],"task":"点右下角的 Next。","controls":[["button","Back",464,316,544,360],["button","Next",560,316,640,360]],"target":1},
+  {"id":"C07","family":"result","size":[1920,1080],"task":"Click the second result.","controls":[["row","Result A",220,312,1612,376],["row","Result B",220,388,1612,452],["row","Result C",220,464,1612,528]],"target":1},
+  {"id":"C08","family":"panels","size":[1024,768],"task":"点左侧面板里的设置。","controls":[["button","Settings",720,572,844,612],["button","Settings",72,572,196,612]],"target":1},
+  {"id":"C09","family":"absent","size":[872,576],"task":"Click Delete.","controls":[["button","Search",280,196,412,244],["button","Cancel",428,196,560,244]],"target":"TARGET_ABSENT"},
+  {"id":"C10","family":"short-list","size":[1024,768],"task":"点击第三条搜索结果。","controls":[["row","Result A",144,188,844,244],["row","Result B",144,252,844,308]],"target":"TARGET_ABSENT"},
+  {"id":"C11","family":"two-saves","size":[1280,800],"task":"Click Save.","controls":[["button","Save",212,404,344,452],["button","Save",852,404,984,452]],"target":"NEEDS_CLARIFICATION"},
+  {"id":"C12","family":"ambiguous","size":[1440,900],"task":"点一下这个。","controls":[["button","Open",324,360,460,408],["button","Open",948,360,1084,408]],"target":"NEEDS_CLARIFICATION"}
+]

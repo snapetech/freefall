@@ -64,3 +64,13 @@ def test_a_run_file_change_shows_on_the_page(report, tmp_path):
     (tmp_path / "speed-baseline.json").write_text(json.dumps(data), encoding="utf-8")
     page = report.render(tmp_path)
     assert "1999-01-01" in page and "| search | " in page and "1234 / 1234" in page
+
+
+def test_command_preserves_custom_timing_options(report):
+    cmd = report.command({"scenario": "answer", "runs": 1, "ttft_ms": 50, "jitter": 0, "stt_ms": 120})
+    assert cmd == (
+        ".venv/bin/python scripts/bench_speed.py --scenario answer --runs 1 --stt-ms 120 --ttft-ms 50 --jitter 0"
+    )
+    assert report.command({"scenario": "all", "runs": 30, "ttft_ms": 1200, "jitter": 0.15}) == (
+        ".venv/bin/python scripts/bench_speed.py"
+    )

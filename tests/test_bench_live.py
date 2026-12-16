@@ -170,6 +170,32 @@ def run(mode="planner", i=1, client="headless", ok=True, **ms):
     return r
 
 
+@pytest.mark.parametrize("stage", ["fixture_up", "client_up"])
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+def test_failed_start_restores_session_models(tmp_path, monkeypatch, stage, error):
+    from freefall.server import session
+
+    bench = make_bench(tmp_path)
+    bench.cfg.provider = "fake:demo"
+    bench.planner_scripts = ['done "fixture"\n']
+    monkeypatch.setattr(bench, "fixture_up", AsyncMock())
+    monkeypatch.setattr(bench, "client_up", AsyncMock())
+    getattr(bench, stage).side_effect = error("setup stopped")
+
+    provider, decider = session.get_provider, session.get_decider
+    try:
+        with pytest.raises(error, match="setup stopped"):
+            asyncio.run(
+                bench.run_one("planner", 1, b"", 24000, (0, 0), live_provider="", planner="fake:fixture", timeout_s=1)
+            )
+        assert session.get_provider is provider
+        assert session.get_decider is decider
+        assert bench.cfg.provider == "fake:demo"
+    finally:
+        # A regression must not leave a fake provider installed for the rest of the suite.
+        session.get_provider, session.get_decider = provider, decider
+
+
 def test_p95_is_nearest_rank_and_skips_missing_values():
     assert bench_live.p95([]) is None
     assert bench_live.p95([None, 7]) == 7
@@ -283,6 +309,37 @@ def test_bench_runs_each_client_and_writes_the_summary(monkeypatch, tmp_path):
         ("overlay", 2, 0),
     ]
     assert len(data["runs"]) == 4 and {r["client"] for r in data["runs"]} == {"headless", "overlay"}
+
+
+def test_bench_runs_live_on_the_model_its_flag_names(monkeypatch, tmp_path):
+    """--live-provider is the user's choice: the brain lets the bench session
+    start it, as it lets the app start the user's Live model (egress.check)."""
+    from freefall.cli import build_parser
+    from freefall.safety import egress
+
+    monkeypatch.setattr(bench_live, "__file__", str(tmp_path / "src/freefall/bench_live.py"))
+    (tmp_path / "app/build/FixtureApp.app").mkdir(parents=True)
+    (tmp_path / "app/build/freefall-client").touch()
+    monkeypatch.setattr(bench_live, "read_wav", lambda _path: (b"\x00\x00" * 480, 24000))
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **k: None)
+    allowed = []
+
+    class FakeBench(bench_live.Bench):
+        async def start_brain(self):
+            self.server = type("S", (), {"close": lambda self: None})()
+
+        async def run_one(self, mode, i, *_a, live_provider, client="headless", **_k):
+            allowed.append(egress.check("live provider", live_provider, self.cfg))
+            return run(mode, i, client, end_to_first_ms=100)
+
+    monkeypatch.setattr(bench_live, "Bench", FakeBench)
+    spec = "openai-realtime:gpt-realtime"
+    args = build_parser().parse_args(
+        ["bench", "live", "--wav", "x.wav", "--out-dir", str(tmp_path), "--runs", "1", "--modes", "live"]
+        + ["--live-provider", spec, "--planner", "fake:other", "--pause", "0"]
+    )
+    assert asyncio.run(bench_live.bench_live(args, Config())) == 0
+    assert allowed == [spec]
 
 
 def test_bench_refuses_an_unknown_client_before_any_run(monkeypatch, tmp_path):

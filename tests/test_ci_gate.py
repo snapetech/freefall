@@ -105,6 +105,27 @@ def test_leak_patterns(gate):
     assert not gate.EMAIL.search("cargo-deny" + "@" + "0.22.1")  # a version, not an address
 
 
+def test_iter_emails_matches_finditer_and_stays_linear(gate):
+    samples = [
+        "",
+        "no at sign here",
+        "@leading and trailing@",
+        "a" + "@" + "example.com " + "b" + "@" + "mail.test",
+        "a" + "@" + "b.co" + "!" + "c" + "@" + "d.org",
+        "a" + "@" + "b.co" + "@" + "d.org",
+        "x" * 200 + "@" + "not-a-domain " + "y" + "@" + "example.org",
+        "üser" + "@" + "mail.test",
+    ]
+    for s in samples:
+        expected = [(m.span(), m.group(0)) for m in gate.EMAIL.finditer(s)]
+        actual = [(m.span(), m.group(0)) for m in gate._iter_emails(s)]
+        assert actual == expected, s
+
+    # Long word run with @ and invalid domain must not backtrack quadratically.
+    long_line = "a" * 50_000 + "@invalid"
+    assert list(gate._iter_emails(long_line)) == []
+
+
 def test_conflict_markers_are_found(gate, tmp_path):
     ours, base, mid, theirs = "<" * 7, "|" * 7, "=" * 7, ">" * 7
     text = f"intro\n{ours} HEAD\nmine\n{base} base\nold\n{mid}\nyours\n{theirs} origin/main\nend\n"

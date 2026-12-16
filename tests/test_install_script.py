@@ -44,6 +44,7 @@ def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.C
         "FREEFALL_RELEASE_URL": release.as_uri(),
         "FREEFALL_INSTALL_DIR": str(dest),
         "FREEFALL_NO_OPEN": "1",
+        "FREEFALL_ARCH": "arm64",  # Tiny synthetic macOS bundle, independent of the host CPU.
         **extra,
     }
     return subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
@@ -181,6 +182,20 @@ def test_bad_or_missing_hash_installs_nothing(tmp_path, mac_release, sums):
     assert not mounted(tmp_path) and not leftovers(tmp_path)
 
 
+def test_macos_install_preserves_another_staging_directory(tmp_path, mac_release):
+    write_sums(mac_release, {DMG: sha256(mac_release / DMG)})
+    dest = tmp_path / "Apps"
+    other_staging = dest / ".Freefall.app.installing"
+    other_staging.mkdir(parents=True)
+    marker = other_staging / "unrelated"
+    marker.write_text("keep", encoding="utf-8")
+
+    result = run(tmp_path, mac_release, dest)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert sorted(p.name for p in dest.iterdir()) == [".Freefall.app.installing", "Freefall.app"]
+
+
 def test_bad_hash_keeps_the_existing_install(tmp_path, mac_release):
     write_sums(mac_release, {DMG: "0" * 64})
     dest = tmp_path / "Apps"
@@ -219,9 +234,41 @@ def test_linux_bad_hash_installs_nothing(tmp_path, linux_release):
     assert not (dest / "freefall").exists() and not leftovers(tmp_path)
 
 
+@pytest.mark.parametrize("symlink", [False, True])
+def test_linux_refuses_an_install_target_that_is_a_directory(tmp_path, linux_release, symlink):
+    write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
+    dest = tmp_path / "bin"
+    dest.mkdir()
+    existing = dest / "freefall"
+    if symlink:
+        path = tmp_path / "existing"
+        path.mkdir()
+        existing.symlink_to(path, target_is_directory=True)
+    else:
+        existing.mkdir()
+    marker = existing / "keep"
+    marker.write_text("existing file", encoding="utf-8")
+
+    r = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
+    assert r.returncode != 0
+    assert "is a directory" in r.stderr
+    assert marker.read_text(encoding="utf-8") == "existing file"
+    assert list(existing.iterdir()) == [marker]
+    assert not leftovers(tmp_path)
+
+
 def test_linux_other_arch_is_refused(tmp_path, linux_release):
     r = run(tmp_path, linux_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH="aarch64")
     assert r.returncode != 0 and "x86_64" in r.stderr
+
+
+def test_macos_intel_is_refused_before_downloading(tmp_path):
+    release = tmp_path / "no-assets"
+    release.mkdir()
+    dest = tmp_path / "Apps"
+    r = run(tmp_path, release, dest, FREEFALL_OS="Darwin", FREEFALL_ARCH="x86_64")
+    assert r.returncode != 0 and "Apple silicon" in r.stderr
+    assert not dest.exists() and not leftovers(tmp_path)
 
 
 def test_windows_prints_the_msi_link(tmp_path, linux_release):

@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,30 +101,34 @@ def fetch(cache: Path) -> Path:
     dest = cache / RUNTIME["asset"]
     if not dest.exists():
         log(f"downloading {RUNTIME['asset']}")
-        tmp = dest.with_suffix(".part")
-        # macOS curl uses the system trust store (a python.org or pyenv Python
-        # may have no CA bundle); https only, redirects to GitHub's CDN allowed.
-        subprocess.run(
-            [
-                "curl",
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--retry",
-                "2",
-                "-o",
-                str(tmp),
-                RUNTIME_URL,
-            ],
-            check=True,
-        )
-        tmp.rename(dest)
-    got = sha256(dest)
-    if got != RUNTIME["sha256"]:
-        dest.unlink()
-        raise SystemExit(f"error: {RUNTIME['asset']} has SHA-256 {got}, expected {RUNTIME['sha256']}; deleted it")
+        with tempfile.TemporaryDirectory(prefix="runtime-", dir=cache) as scratch:
+            tmp = Path(scratch) / dest.name
+            # Use macOS curl's system trust store and allow HTTPS redirects.
+            subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--retry",
+                    "2",
+                    "-o",
+                    str(tmp),
+                    RUNTIME_URL,
+                ],
+                check=True,
+            )
+            got = sha256(tmp)
+            if got != RUNTIME["sha256"]:
+                raise SystemExit(f"error: {RUNTIME['asset']} has SHA-256 {got}, expected {RUNTIME['sha256']}")
+            tmp.replace(dest)
+    else:
+        got = sha256(dest)
+        if got != RUNTIME["sha256"]:
+            dest.unlink()
+            raise SystemExit(f"error: {RUNTIME['asset']} has SHA-256 {got}, expected {RUNTIME['sha256']}; deleted it")
     log(f"runtime CPython {RUNTIME['python']} ({RUNTIME['release']}) sha256 ok")
     return dest
 

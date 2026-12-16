@@ -64,6 +64,31 @@ def args(tmp_path, **kw):
     return SimpleNamespace(**base)
 
 
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--runs", "0"),
+        ("--runs", "-1"),
+        ("--timeout", "0"),
+        ("--busy-ms", "0"),
+        ("--ttft-ms", "nan"),
+        ("--exec-ms", "-1"),
+        ("--jitter", "inf"),
+        ("--endpoint", "release:"),
+        ("--endpoint", "release:later"),
+        ("--endpoint", "release:1e999"),
+    ],
+)
+def test_invalid_settings_exit_before_writing_a_report(bench, tmp_path, monkeypatch, capsys, flag, value):
+    scratch = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--scratch", str(scratch), flag, value])
+    with pytest.raises(SystemExit) as exc:
+        bench.main()
+    assert exc.value.code == 2
+    assert flag in capsys.readouterr().err
+    assert not scratch.exists()
+
+
 def test_every_scenario_has_its_fixture_and_speech_ends_inside_it(bench):
     for name in bench.SCENARIOS:
         pcm = bench.load_pcm(name)
@@ -73,6 +98,65 @@ def test_every_scenario_has_its_fixture_and_speech_ends_inside_it(bench):
 
 def test_silence_has_no_speech_end(bench):
     assert bench.last_voiced_s(b"\0\0" * bench.RATE) == 0.0
+
+
+def test_each_trial_counts_its_own_finished_log(bench, tmp_path, monkeypatch):
+    from freefall.server import Session, dispatch, session
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set(dispatch.SCRIPTED_VENDORS))
+    monkeypatch.setattr(session, "make_stt", session.make_stt)
+    monkeypatch.setattr(bench, "load_pcm", lambda name: b"\0\x20" * 2880)
+    close = Session.close
+    closed = []
+
+    async def finish(self):
+        # Scroll needs no planner. Give each session distinct final counts
+        # and put an unrelated log in the same directory.
+        trial = len(closed)
+        log = self.telemetry
+        log.path.with_name(f"other-{self.id}.jsonl").write_text(
+            '{"type":"turn_done"}\n' * 3 + '{"type":"replan_skipped"}\n' * 4, encoding="utf-8"
+        )
+        await asyncio.sleep(0.3)  # finish after the old 200 ms grace period
+        for _ in range(1 + trial):
+            log.event("turn_done")
+        for _ in range(2 - trial):
+            log.event("replan_skipped")
+        await close(self)
+        closed.append(self.id)
+
+    monkeypatch.setattr(Session, "close", finish)
+    a = args(tmp_path, runs=2, scenario="scroll", endpoint="release:40")
+    runs = asyncio.run(bench.main_async(a))["scroll"]
+    assert [(r["run"], r["ok"], r["planner_turns"], r["replans_skipped"]) for r in runs] == [
+        (1, True, 1, 2),
+        (2, True, 2, 1),
+    ]
+    assert len(closed) == len(set(closed)) == 2
+    assert all("session" not in r and "_session_id" not in r for r in runs)
+
+
+def test_session_counts_reads_only_the_handshake_log(bench, tmp_path):
+    from freefall.telemetry import RunRecordError
+
+    assert bench.session_counts(tmp_path, None) == {"planner_turns": 0, "replans_skipped": 0}
+    with pytest.raises(ValueError, match="session id"):
+        bench.session_counts(tmp_path, "../other")
+
+    session = "s_" + "a" * 32
+    (tmp_path / "unrelated.jsonl").write_text('{"type":"turn_done"}\n{"type":"replan_skipped"}\n', encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        bench.session_counts(tmp_path, session)
+
+    (tmp_path / f"{session}.jsonl").write_text(
+        '{"type":"turn_done"}\n{"type":"replan_skipped"}\n{"type":"turn_done"}\n', encoding="utf-8"
+    )
+    assert bench.session_counts(tmp_path, session) == {"planner_turns": 2, "replans_skipped": 1}
+
+    (tmp_path / f"{session}.jsonl").write_bytes(b'{"type":"turn_done"}\n{')
+    with pytest.raises(RunRecordError, match="line 2"):
+        bench.session_counts(tmp_path, session)
 
 
 def test_replay_covers_every_fixture_a_fan_and_a_cough(bench, tmp_path):
@@ -134,7 +218,9 @@ def test_trace_runs_offline_through_the_real_wire(bench, tmp_path, monkeypatch, 
 
     monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set(dispatch.SCRIPTED_VENDORS))
     monkeypatch.setattr(session, "make_stt", session.make_stt)
-    a = args(tmp_path, scenario="all")
+    # On Windows Python 3.12, a ready callback can wake a 10 ms timer on the
+    # same 15.625 ms clock tick. Allow two ticks even after the 10% jitter.
+    a = args(tmp_path, scenario="all", stt_ms=40)
     results = {}
     for name in ("search", "answer", "scroll", "click"):
         a.scenario = name
@@ -184,3 +270,22 @@ def test_a_busy_screen_counts_frames_and_skips_uploads_the_table_answers(bench, 
     assert r["planner_frames"] >= 1 and r["model_frames"] == r["planner_frames"] + r["decider_frames"]
     assert r["replans_skipped"] >= 1, r
     assert FakeProvider.stream is stream and FakeDecider.decide is decide
+
+
+def test_offline_trace_never_asks_for_a_system_proxy(bench, tmp_path, monkeypatch):
+    # A loopback WebSocket must stay local even when the user has a system
+    # proxy and no bypass rule. Proxy discovery itself is the negative control:
+    # before proxy=None this raises before the local handshake can complete.
+    from websockets.asyncio import client
+    from freefall.server import dispatch, session
+
+    def unexpected_proxy(uri):
+        pytest.fail("offline benchmark tried to use a system proxy")
+
+    monkeypatch.setattr(client, "get_proxy", unexpected_proxy)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set(dispatch.SCRIPTED_VENDORS))
+    monkeypatch.setattr(session, "make_stt", session.make_stt)
+    a = args(tmp_path, scenario="scroll")
+    (run,) = asyncio.run(bench.main_async(a))["scroll"]
+    assert run["ok"] and run["planner_turns"] == 0

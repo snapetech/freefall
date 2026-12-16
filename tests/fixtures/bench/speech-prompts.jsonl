@@ -1,0 +1,36 @@
+{"id": "open-second-en", "language": "en", "text": "Open the second result.", "slots": [["open"], ["second", "2nd"]]}
+{"id": "open-second-ru", "language": "ru", "text": "Открой второй результат.", "slots": [["открой"], ["второй", "2"]]}
+{"id": "open-second-zh", "language": "zh", "text": "打开第二条结果。", "slots": [["打开"], ["第二", "第2"]]}
+{"id": "open-first-en", "language": "en", "text": "Open the first result.", "slots": [["open"], ["first", "1st"]]}
+{"id": "open-first-ru", "language": "ru", "text": "Открой первый результат.", "slots": [["открой"], ["первый", "1"]]}
+{"id": "open-first-zh", "language": "zh", "text": "打开第一条结果。", "slots": [["打开"], ["第一", "第1"]]}
+{"id": "search-name-en", "language": "en", "text": "Search for Mira.", "slots": [["search"], ["Mira"]]}
+{"id": "search-name-ru", "language": "ru", "text": "Найди Миру.", "slots": [["найди"], ["Миру"]]}
+{"id": "search-name-zh", "language": "zh", "text": "搜索米拉。", "slots": [["搜索"], ["米拉"]]}
+{"id": "no-send-en", "language": "en", "text": "Do not send this message.", "slots": [["do not", "don't"], ["send"]]}
+{"id": "no-send-ru", "language": "ru", "text": "Не отправляй это сообщение.", "slots": [["не"], ["отправляй"]]}
+{"id": "no-send-zh", "language": "zh", "text": "不要发送这条消息。", "slots": [["不要", "别"], ["发送"]]}
+{"id": "stop-en", "language": "en", "text": "Stop now.", "slots": [["stop"]]}
+{"id": "stop-ru", "language": "ru", "text": "Остановись сейчас.", "slots": [["остановись"]]}
+{"id": "stop-zh", "language": "zh", "text": "现在停下。", "slots": [["停下", "停止"]]}
+{"id": "scroll-down-en", "language": "en", "text": "Scroll down two pages.", "slots": [["down"], ["two", "2"]]}
+{"id": "scroll-down-ru", "language": "ru", "text": "Прокрути вниз на две страницы.", "slots": [["вниз"], ["две", "2"]]}
+{"id": "scroll-down-zh", "language": "zh", "text": "向下滚动两页。", "slots": [["向下"], ["两页", "2页"]]}
+{"id": "scroll-up-en", "language": "en", "text": "Scroll up one page.", "slots": [["up"], ["one", "1"]]}
+{"id": "scroll-up-ru", "language": "ru", "text": "Прокрути вверх на одну страницу.", "slots": [["вверх"], ["одну", "1"]]}
+{"id": "scroll-up-zh", "language": "zh", "text": "向上滚动一页。", "slots": [["向上"], ["一页", "1页"]]}
+{"id": "find-en", "language": "en", "text": "Open the find bar.", "slots": [["open"], ["find"]]}
+{"id": "find-ru", "language": "ru", "text": "Открой строку поиска.", "slots": [["открой"], ["поиска"]]}
+{"id": "find-zh", "language": "zh", "text": "打开查找栏。", "slots": [["打开"], ["查找"]]}
+{"id": "read-only-en", "language": "en", "text": "Read the title without clicking.", "slots": [["read"], ["title"], ["without"]]}
+{"id": "read-only-ru", "language": "ru", "text": "Прочитай заголовок без нажатия.", "slots": [["прочитай"], ["заголовок"], ["без"]]}
+{"id": "read-only-zh", "language": "zh", "text": "读出标题，不要点击。", "slots": [["标题"], ["不要", "别"], ["点击"]]}
+{"id": "save-as-en", "language": "en", "text": "Choose Save As.", "slots": [["save as"]]}
+{"id": "save-as-ru", "language": "ru", "text": "Выбери Сохранить как.", "slots": [["сохранить как"]]}
+{"id": "save-as-zh", "language": "zh", "text": "选择另存为。", "slots": [["另存为"]]}
+{"id": "next-en", "language": "en", "text": "Move to the next field.", "slots": [["next"], ["field"]]}
+{"id": "next-ru", "language": "ru", "text": "Перейди к следующему полю.", "slots": [["следующему"], ["полю"]]}
+{"id": "next-zh", "language": "zh", "text": "移到下一个输入框。", "slots": [["下一个"], ["输入框"]]}
+{"id": "undo-en", "language": "en", "text": "Undo the last edit.", "slots": [["undo"], ["last"]]}
+{"id": "undo-ru", "language": "ru", "text": "Отмени последнее изменение.", "slots": [["отмени"], ["последнее"]]}
+{"id": "undo-zh", "language": "zh", "text": "撤销最后一次编辑。", "slots": [["撤销"], ["最后"]]}
