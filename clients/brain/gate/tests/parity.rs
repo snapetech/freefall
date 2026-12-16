@@ -906,3 +906,33 @@ fn python_classes_and_patterns_are_the_fixture_ones() {
     // Python's \s has U+001C..U+001F, which Rust's \s lacks.
     assert!(pyclass::SPACE.contains('\u{1c}'));
 }
+
+#[test]
+fn a_backslash_newline_deny_is_joined_like_python() {
+    // Python's text_rules denies on the text joined the shell's way
+    // (`join_continuations`), so `r\<newline>m -rf /` is `rm -rf /`. Rust's
+    // normalize_for_deny keeps a space, so rule_check needs the second pass.
+    let mac = Rules::new(Platform::Macos);
+    for text in ["r\\\nm -rf /", "su\\\ndo ls", "rm -rf /"] {
+        let cmd = Command {
+            verb: "type".to_string(),
+            text: Some(text.to_string()),
+            keys: None,
+            key: None,
+            modifier: None,
+        };
+        let v = mac.rule_check(&cmd, &[]).expect("denied");
+        assert_eq!(v.action, Action::Deny, "{text:?}");
+        assert_eq!(v.reason, "dangerous shell text", "{text:?}");
+    }
+    // A harmless command with a continuation still asks (multiline text).
+    let cmd = Command {
+        verb: "type".to_string(),
+        text: Some("echo hi\\\nthere".to_string()),
+        keys: None,
+        key: None,
+        modifier: None,
+    };
+    let v = mac.rule_check(&cmd, &[]).expect("confirm");
+    assert_eq!(v.action, Action::Confirm);
+}

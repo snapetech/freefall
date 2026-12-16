@@ -40,8 +40,13 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 }
 
 /// The window is the bound instance's (same pid, same start time).
+/// Resolves Store app frames (`ApplicationFrameWindow` and their frame-host
+/// children) through `probe::window_owner_pid` so Private mode recognizes a
+/// foreground or clicked Store app without matching other Store apps.
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
-    !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+    !h.0.is_null()
+        && probe::window_owner_pid(h) == target.pid
+        && probe::start_time(target.pid) == Some(target.start_time)
 }
 
 /// The target's control that takes keys: the thread's focus window; when
@@ -194,7 +199,14 @@ fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         ];
-        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let front = GetForegroundWindow();
+        // A Store app's input thread is its CoreWindow's, not the frame host's.
+        let input_win = if front.0.is_null() {
+            front
+        } else {
+            probe::hwnd(probe::owner_of(front).1)
+        };
+        let thread = GetWindowThreadProcessId(input_win, None);
         (screen, GetKeyboardLayout(thread))
     }
 }

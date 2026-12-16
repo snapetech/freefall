@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
@@ -588,6 +588,7 @@ impl Capture for X11Capture {
 /// the focused window. Refuses while the user holds a modifier.
 pub struct XTestInput {
     x: X11,
+    held: Held,
 }
 
 impl XTestInput {
@@ -596,14 +597,25 @@ impl XTestInput {
             .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
             .map_err(e)?
             .ok_or("the X server lacks XTest")?;
-        Ok(XTestInput { x })
+        Ok(XTestInput {
+            x,
+            held: Held::default(),
+        })
     }
 
     fn user_holds_modifier(&self) -> Result<bool, String> {
         let keys = self.x.conn.query_keymap().map_err(e)?.reply().map_err(e)?.keys;
+        let mut agent_codes = HashSet::new();
+        for key in self.held.keys() {
+            if let Ok(sym) = keysyms::keysym(key) {
+                for (code, _) in self.x.keycodes_for(sym)? {
+                    agent_codes.insert(code);
+                }
+            }
+        }
         for sym in keysyms::MODIFIERS {
             for (code, _) in self.x.keycodes_for(sym)? {
-                if keys[(code / 8) as usize] & (1 << (code % 8)) != 0 {
+                if keys[(code / 8) as usize] & (1 << (code % 8)) != 0 && !agent_codes.contains(&code) {
                     return Ok(true);
                 }
             }
@@ -677,6 +689,18 @@ impl Input for XTestInput {
         "xtest"
     }
 
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release_held(false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_held(true)
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],
@@ -689,11 +713,68 @@ impl Input for XTestInput {
         if self.user_holds_modifier()? {
             return Err("bad_command: the user holds a modifier key".into());
         }
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => {
-                    self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
+        let ops = input::tracked_ops(events)?;
+        for (op, tracked) in ops {
+            let result = match op {
+                Op::Motion { x, y } => self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16),
+                Op::Button { button, press } => {
+                    let kind = if press {
+                        xproto::BUTTON_PRESS_EVENT
+                    } else {
+                        xproto::BUTTON_RELEASE_EVENT
+                    };
+                    self.fake(kind, keysyms::x_button(button), 0, 0)
                 }
+                Op::Scroll { x_button, count } => {
+                    let mut result = Ok(());
+                    for _ in 0..count {
+                        result = self
+                            .fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)
+                            .and_then(|_| self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0));
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    result
+                }
+                Op::Key { keysym, press } => self.key(keysym, press),
+                Op::Sleep { ms } => {
+                    if let Err(err) = self.x.conn.flush().map_err(e) {
+                        let _ = self.release_held(false);
+                        return Err(err);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    Ok(())
+                }
+            };
+            if let Err(err) = result {
+                let _ = self.release_held(false);
+                return Err(err);
+            }
+            if let Some(event) = tracked {
+                self.held.apply(&event);
+            }
+        }
+        if let Err(err) = self.x.conn.sync().map_err(e) {
+            let _ = self.release_held(false);
+            return Err(err);
+        }
+        Ok("hid-events")
+    }
+}
+
+impl XTestInput {
+    fn release_held(&mut self, back: bool) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+        let events = if back {
+            self.held.let_go_events()
+        } else {
+            self.held.release_events()
+        };
+        let ops = input::ops(&events)?;
+        for (event, op) in events.into_iter().zip(ops) {
+            match op {
+                Op::Motion { x, y } => self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?,
                 Op::Button { button, press } => {
                     let kind = if press {
                         xproto::BUTTON_PRESS_EVENT
@@ -702,21 +783,14 @@ impl Input for XTestInput {
                     };
                     self.fake(kind, keysyms::x_button(button), 0, 0)?;
                 }
-                Op::Scroll { x_button, count } => {
-                    for _ in 0..count {
-                        self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
-                        self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
-                    }
-                }
                 Op::Key { keysym, press } => self.key(keysym, press)?,
-                Op::Sleep { ms } => {
-                    self.x.conn.flush().map_err(e)?;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                }
+                Op::Scroll { .. } | Op::Sleep { .. } => unreachable!(),
             }
+            self.held.apply(&event);
         }
         self.x.conn.sync().map_err(e)?;
-        Ok("hid-events")
+        self.held.clear();
+        Ok(names)
     }
 }
 

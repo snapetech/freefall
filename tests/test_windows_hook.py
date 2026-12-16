@@ -6,6 +6,8 @@ No user input is synthesized; the hook is installed and immediately removed.
 from __future__ import annotations
 
 import sys
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,6 +56,58 @@ def test_esc_keycode_is_windows_vk_escape():
     assert not ks.stopped
     mon.handle("key_down", ESC_KEYCODE, tagged=False, now=0.5)
     assert ks.stopped
+
+
+@pytest.mark.parametrize("requested", [False, True], ids=["unexpected-quit", "normal-stop"])
+def test_hook_message_loop_exit(monkeypatch, requested):
+    from freefall.act import interrupt_win as win
+    from freefall.act.interrupt import UserInputMonitor
+    from freefall.safety.killswitch import KillSwitch
+
+    quit_message = threading.Event()
+    removed = []
+
+    def get_message(*_):
+        if not quit_message.wait(5):
+            raise TimeoutError("missing fake WM_QUIT")
+        return 0
+
+    def post_message(thread_id, message, *_):
+        assert (thread_id, message) == (42, win.WM_QUIT)
+        quit_message.set()
+        return True
+
+    user32 = SimpleNamespace(
+        PeekMessageW=lambda *_: 0,
+        SetWindowsHookExW=lambda kind, *_: kind,
+        UnhookWindowsHookEx=removed.append,
+        GetMessageW=get_message,
+        PostThreadMessageW=post_message,
+    )
+    kernel32 = SimpleNamespace(GetModuleHandleW=lambda _: 1, GetCurrentThreadId=lambda: 42)
+    monkeypatch.setattr(win, "_api", lambda: (user32, kernel32))
+
+    ks = KillSwitch()
+    mon = UserInputMonitor(ks).start()
+    try:
+        assert mon.error is None
+        if requested:
+            mon.stop()
+        else:
+            quit_message.set()
+        mon._thread.join(timeout=2)
+        assert not mon._thread.is_alive()
+        assert sorted(removed) == [win.WH_KEYBOARD_LL, win.WH_MOUSE_LL]
+        if requested:
+            assert mon.error is None
+            assert not ks.stopped
+        else:
+            assert ks.stopped
+            assert ks.reason == mon.error
+            assert "stopped unexpectedly" in mon.error
+    finally:
+        quit_message.set()
+        mon.stop()
 
 
 def test_hooks_install_and_stop_cleanly():

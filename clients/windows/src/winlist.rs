@@ -99,6 +99,17 @@ pub fn owner(w: &RawWindow) -> (u32, isize) {
     (w.pid, w.hwnd)
 }
 
+/// The owning app process of a window (top-level or child) whose own process
+/// is `pid` and whose top-level ancestor is `root`. A Store app's
+/// `ApplicationFrameWindow` and its frame-host children (such as
+/// `ApplicationFrameTitleBarWindow`) share `root.pid`
+/// (`ApplicationFrameHost.exe`) and are attributed to the hosted
+/// `CoreWindow`'s process through [`owner`]. Any other window (including a
+/// child from another process) keeps its own `pid`.
+pub fn window_owner_pid(pid: u32, root: &RawWindow) -> u32 {
+    if pid == root.pid { owner(root).0 } else { pid }
+}
+
 impl RawWindow {
     pub fn on_screen(&self) -> bool {
         self.visible
@@ -271,6 +282,46 @@ mod tests {
         let mut other = raw(2, 7, [0, 0, 1, 1]);
         other.hosted = vec![(CORE_WINDOW_CLASS.into(), 42, 12)];
         assert_eq!(owner(&other), (7, 2));
+    }
+
+    #[test]
+    fn window_owner_pid_attributes_store_frames_and_host_children_only() {
+        let mut frame = raw(1, 500, [0, 0, 300, 400]);
+        frame.class = FRAME_HOST_CLASS.into();
+        frame.frame_host = true;
+        frame.hosted = vec![
+            ("ApplicationFrameTitleBarWindow".into(), 500, 11),
+            (CORE_WINDOW_CLASS.into(), 42, 12),
+        ];
+        // 1. Store app ApplicationFrameWindow itself -> 42.
+        assert_eq!(window_owner_pid(500, &frame), 42);
+        // 2. Store app frame-host child (ApplicationFrameTitleBarWindow) -> 42.
+        assert_eq!(window_owner_pid(500, &frame), 42);
+        // 3. Store app CoreWindow or child -> 42.
+        assert_eq!(window_owner_pid(42, &frame), 42);
+        // 4. Unrelated third-party process child inside Store frame -> 999.
+        assert_eq!(window_owner_pid(999, &frame), 999);
+
+        // 5. Another Store app's frame -> 43 (never 42).
+        let mut other_frame = frame.clone();
+        other_frame.hwnd = 2;
+        other_frame.hosted = vec![(CORE_WINDOW_CLASS.into(), 43, 13)];
+        assert_eq!(window_owner_pid(500, &other_frame), 43);
+
+        // 6. Suspended Store app frame (no CoreWindow child) -> 500.
+        let mut suspended = frame.clone();
+        suspended.hosted.truncate(1);
+        assert_eq!(window_owner_pid(500, &suspended), 500);
+
+        // 7. Imposter ApplicationFrameWindow (frame_host: false) -> 500.
+        let mut imposter = frame;
+        imposter.frame_host = false;
+        assert_eq!(window_owner_pid(500, &imposter), 500);
+
+        // 8. Ordinary window and out-of-process child.
+        let ordinary = raw(10, 10, [0, 0, 200, 200]);
+        assert_eq!(window_owner_pid(10, &ordinary), 10);
+        assert_eq!(window_owner_pid(11, &ordinary), 11);
     }
 
     #[test]

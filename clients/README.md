@@ -11,7 +11,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
-make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (never published)
+make appimage-linux     # Linux x86_64 only: build a local AppImage with the bundled brain
 make build-clients      # release binaries
 ```
 
@@ -41,6 +41,21 @@ headless binaries refuse it).
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
 ```
+
+**Building for Wayland?** `make build-clients` builds the Linux client
+without PipeWire. The `--fake` example above skips real capture, so it can
+pass even when the client reports "this build has no PipeWire support".
+For Wayland capture, install the PipeWire development headers and clang
+(`libpipewire-0.3-dev` and `clang` on Ubuntu), then run from the repo root:
+
+```sh
+cargo build --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
+```
+
+`make appimage-linux` enables PipeWire by default and writes
+`.scratch/appimage/Freefall-x86_64.AppImage` locally. The prebuilt Linux
+preview on [Releases](https://github.com/walidboulanouar/freefall/releases)
+is named `Freefall-linux-x86_64.AppImage`.
 
 | Part | X11 | Wayland |
 |---|---|---|

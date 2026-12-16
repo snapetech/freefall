@@ -400,14 +400,6 @@
       },
       "p": "macos",
       "pr": "#298"
-    },
-    {
-      "c": {
-        "text": "su\\\ndo ls",
-        "verb": "type"
-      },
-      "p": "macos",
-      "pr": "#322"
     }
   ],
   "texts": []

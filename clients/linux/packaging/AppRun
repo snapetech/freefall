@@ -15,6 +15,38 @@ PY="$HERE/python/bin/python3"
 CLIENT="$HERE/usr/bin/freefall-linux"
 export PYTHONNOUSERSITE=1
 
+# The Linux client is terminal only. With no arguments, say so instead of
+# starting the brain and capturing the screen just to exit (#833).
+usage() {
+  name="$(basename "${APPIMAGE:-Freefall.AppImage}")"
+  cat <<HELP
+Freefall for Linux is a preview. It runs in a terminal and has no window yet.
+
+Try it (dry run: it plans and clicks nothing):
+  ./$name --text "open the file menu"
+
+The brain uses your model's API key from the environment, for example:
+  export OPENROUTER_API_KEY=...
+
+Share one app instead of the full screen:
+  ./$name --private NAME --text "..."
+
+Options: --mode dry-run|background|guide, --seconds N, --brain URL
+HELP
+}
+
+if [ "$#" -eq 0 ]; then
+  usage
+  # Started from a menu or file manager: the terminal closes with the script.
+  if [ -t 0 ] && [ -t 1 ]; then
+    printf '
+Press Enter to close. ' && read -r _ || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "Freefall has no window yet" "Open a terminal to see how to run it." || true
+  fi
+  exit 0
+fi
+
 brain() {
   exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' serve --host 127.0.0.1 "$@"
 }

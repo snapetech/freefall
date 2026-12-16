@@ -40,39 +40,58 @@ pub enum Op {
 }
 
 pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
+    Ok(tracked_ops(events)?.into_iter().map(|(op, _)| op).collect())
+}
+
+/// Operations paired with the event that changes held-input state. Scrolls
+/// and the synthetic key presses used for Unicode are intentionally untracked:
+/// they are complete press/release pairs from the backend's point of view.
+pub fn tracked_ops(events: &[PlannedEvent]) -> Result<Vec<(Op, Option<PlannedEvent>)>, String> {
     let mut out = Vec::new();
     for e in events {
         match e {
-            PlannedEvent::MouseMove { x, y } => out.push(Op::Motion { x: *x, y: *y }),
-            PlannedEvent::MouseDown { button } => out.push(Op::Button {
-                button: *button,
-                press: true,
-            }),
-            PlannedEvent::MouseUp { button } => out.push(Op::Button {
-                button: *button,
-                press: false,
-            }),
+            PlannedEvent::MouseMove { x, y } => out.push((Op::Motion { x: *x, y: *y }, Some(e.clone()))),
+            PlannedEvent::MouseDown { button } => out.push((
+                Op::Button {
+                    button: *button,
+                    press: true,
+                },
+                Some(e.clone()),
+            )),
+            PlannedEvent::MouseUp { button } => out.push((
+                Op::Button {
+                    button: *button,
+                    press: false,
+                },
+                Some(e.clone()),
+            )),
             PlannedEvent::Scroll { dx, dy } => {
                 for (b, n) in keysyms::scroll_buttons(*dx, *dy) {
-                    out.push(Op::Scroll { x_button: b, count: n });
+                    out.push((Op::Scroll { x_button: b, count: n }, None));
                 }
             }
-            PlannedEvent::KeyDown { key } => out.push(Op::Key {
-                keysym: keysyms::keysym(key)?,
-                press: true,
-            }),
-            PlannedEvent::KeyUp { key } => out.push(Op::Key {
-                keysym: keysyms::keysym(key)?,
-                press: false,
-            }),
+            PlannedEvent::KeyDown { key } => out.push((
+                Op::Key {
+                    keysym: keysyms::keysym(key)?,
+                    press: true,
+                },
+                Some(e.clone()),
+            )),
+            PlannedEvent::KeyUp { key } => out.push((
+                Op::Key {
+                    keysym: keysyms::keysym(key)?,
+                    press: false,
+                },
+                Some(e.clone()),
+            )),
             PlannedEvent::Unicode { text } => {
                 for c in text.chars() {
                     let keysym = keysyms::char_keysym(c).ok_or("bad_command: control character in text")?;
-                    out.push(Op::Key { keysym, press: true });
-                    out.push(Op::Key { keysym, press: false });
+                    out.push((Op::Key { keysym, press: true }, None));
+                    out.push((Op::Key { keysym, press: false }, None));
                 }
             }
-            PlannedEvent::Sleep { ms } => out.push(Op::Sleep { ms: *ms }),
+            PlannedEvent::Sleep { ms } => out.push((Op::Sleep { ms: *ms }, None)),
         }
     }
     Ok(out)
@@ -188,5 +207,24 @@ mod tests {
         let r = i.post(&[PlannedEvent::MouseMove { x: 1.0, y: 1.0 }], Mode::Background, None);
         assert_eq!(r, Err(BACKGROUND_REFUSAL.into()));
         assert!(i.post(&[], Mode::Guide, None).is_err());
+    }
+
+    #[test]
+    fn tracked_ops_preserve_held_events_but_not_ephemeral_input() {
+        let ev = vec![
+            PlannedEvent::MouseMove { x: 4.0, y: 5.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::Unicode { text: "a".into() },
+            PlannedEvent::KeyUp { key: "shift".into() },
+        ];
+        let tracked = tracked_ops(&ev).unwrap();
+        assert_eq!(tracked.len(), 6);
+        assert_eq!(tracked[0].1, Some(ev[0].clone()));
+        assert_eq!(tracked[1].1, Some(ev[1].clone()));
+        assert_eq!(tracked[2].1, Some(ev[2].clone()));
+        assert!(tracked[3].1.is_none());
+        assert!(tracked[4].1.is_none());
+        assert_eq!(tracked[5].1, Some(ev[4].clone()));
     }
 }
