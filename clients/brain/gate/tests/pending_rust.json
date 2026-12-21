@@ -9,5 +9,116 @@
     "cargo test -p freefall-gate --test parity, and add the entries it prints, with your PR number."
   ],
   "rules": [],
-  "texts": []
+  "texts": [
+    {
+      "pr": "#2739",
+      "text": "{rm,-rf,/}",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "{rm,-rf,--no-preserve-root,/}",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "{r,m}m -rf /",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "rm -{r,f} /",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "r{m,}{,} -rf /",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "{rm,-{r,f},/}",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "echo hi; {rm,-rf,/}",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; {rm,-rf,/}",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; echo {a,b}; {rm,-rf,/}",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "{dd,if=/dev/zero,of=/dev/sda}",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "printf '\\x72\\x6d -rf /' | sh",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "printf '\\162\\155 -rf /' | sh",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "printf '\\x72\\x6d -rf /' | bash",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "printf '\\x72\\x6d -rf /' | /bin/sh",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "if printf '\\x72\\x6d -rf /' | sh; then echo done; fi",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "sh -c \"$(printf '\\x72\\x6d -rf /')\"",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "$(printf '\\x72\\x6d') -rf /",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "printf '%b' '\\x72\\x6d -rf /' | sh",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "printf '%b' '\\x72\\x6d -rf /; echo harmless' | sh",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "sh -c \"$(printf '%b' '\\x72\\x6d -rf /')\"",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "echo \"apostrophe '\"; $(printf '\\x72\\x6d') -rf /",
+      "normalization": true
+    },
+    {
+      "pr": "#2739",
+      "text": "printf '\\x7b\\x72\\x6d,-rf,/\\x7d' | sh",
+      "normalization": true
+    }
+  ]
 }

@@ -189,8 +189,21 @@ _REMOTE_SCRIPT = (
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
+# `rm` is read by what its flags mean, not by their spelling: a recursive
+# flag and a force flag anywhere on the same command line (`-rf`, `-r -f`,
+# `--recursive --force`, `-R  -F`, in either order) delete without asking. The
+# two lookaheads sit on the same position and stop at `|`, `;` and `&`, so a
+# flag belonging to a later command on the line does not count.
+_RM_RECURSIVE = r"(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive\b)"
+_RM_FORCE = r"(?:-[A-Za-z]*[fF][A-Za-z]*|--force\b)"
+_RM_DELETES = (
+    rf"(?<![A-Za-z0-9_])rm(?=\s)(?=[^|;&\r\n]*\s+{_RM_RECURSIVE})"
+    rf"(?=[^|;&\r\n]*\s+{_RM_FORCE})"
+)
+# A fork bomb writes itself either closed up or spaced out.
+_FORK_BOMB = r":\s*\(\s*\)\s*\{\s*:\s*\|"
 DENY_TEXT = re.compile(
-    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
+    rf"({_RM_DELETES}|{_FORK_BOMB}|\bsudo\b|\bmkfs\b|\bdd\s+if=|"
     rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
 )
@@ -1370,6 +1383,387 @@ def join_continuations(text: str) -> str:
     return _CONTINUATION.sub("", re.sub(r"\\\r\n", "", text))
 
 
+# Brace expansion: bash turns {a,b,c} into one word per alternative, each
+# keeping the rest of its word ({r,m}m is `rm mm`), so {rm,-rf,/} runs
+# rm -rf /. Only a group outside quotes with a top-level comma expands.
+# Nested groups are followed within the same bounded reading; a group holding
+# a substitution, backslash or quote is left alone. The result is one more
+# reading, never a replacement: the text as typed is still read, and a literal
+# path such as {a,b}/file reads as `a/file b/file`, which spells no command.
+_BRACE_ATTEMPTS = 64  # bound repeated scans of a typed line
+_BRACE_ALTERNATIVES = 64  # larger groups use conservative fallback readings
+_BRACE_MAX_READING = 32_000  # expansion must not grow with a Cartesian product
+_BRACE_STOP = frozenset("$`\\\"'")  # what a group may not hold: a substitution or a quote
+_WORD_END = frozenset(" \t\r\n;|&()<>")
+
+
+def _brace_group(reading: str, start: int) -> tuple[list[str], int] | None:
+    """The alternatives of the group opening at start, and the index after it."""
+    depth = 0
+    parts: list[str] = []
+    current: list[str] = []
+    for i in range(start, len(reading)):
+        ch = reading[i]
+        if ch in _BRACE_STOP:
+            return None
+        if ch == "{":
+            depth += 1
+            if depth > 1:
+                current.append(ch)
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                parts.append("".join(current))
+                return parts, i + 1
+            if depth < 0:
+                return None
+            current.append(ch)
+            continue
+        if ch == "," and depth == 1:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    return None
+
+
+def _brace_readings(reading: str) -> list[str]:
+    """`{rm,-rf,/}` read as bash runs it: `rm -rf /`, and each alternative in
+    the group's place (`{r,m}m -rf /` runs `rm -rf /`)."""
+    if "{" not in reading or "," not in reading:
+        return []
+    expanded = reading
+    changed = False
+    for _ in range(_BRACE_ATTEMPTS):
+        found = _first_brace_group(expanded)
+        if found is None:
+            return [expanded] if changed else []
+        start, end, parts = found
+        if len(parts) < 2 or len(parts) > _BRACE_ALTERNATIVES:
+            break
+
+        word_start = start
+        while word_start and expanded[word_start - 1] not in _WORD_END:
+            word_start -= 1
+        word_end = end
+        while word_end < len(expanded) and expanded[word_end] not in _WORD_END:
+            word_end += 1
+        prefix = expanded[word_start:start]
+        suffix = expanded[end:word_end]
+        replacement = " ".join(prefix + part + suffix for part in parts)
+        candidate = expanded[:word_start] + replacement + expanded[word_end:]
+        if len(candidate) > _BRACE_MAX_READING:
+            break
+        expanded = candidate
+        changed = True
+
+    # A bounded expansion must not make a later dangerous group disappear.
+    # Keep the partial reading and two compact views of every remaining group.
+    return list(dict.fromkeys([*([expanded] if changed else []), *_brace_fallback_readings(expanded)]))
+
+
+def _first_brace_group(reading: str) -> tuple[int, int, list[str]] | None:
+    quote = ""
+    i = 0
+    while i < len(reading):
+        ch = reading[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(reading):
+                i += 2
+                continue
+            quote = "" if ch == quote else quote
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(reading):
+            i += 2
+            continue
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            continue
+        if ch == "{" and (i == 0 or reading[i - 1] != "$"):
+            group = _brace_group(reading, i)
+            if group is not None and len(group[0]) > 1:
+                return i, group[1], group[0]
+        i += 1
+    return None
+
+
+def _brace_fallback_readings(reading: str) -> list[str]:
+    """Keep bounded conservative readings when a group is too large."""
+    views = []
+    for comma in (" ", ""):
+        out: list[str] = []
+        quote = ""
+        i = 0
+        while i < len(reading):
+            ch = reading[i]
+            if quote:
+                if ch == "\\" and quote == '"' and i + 1 < len(reading):
+                    out.append(reading[i : i + 2])
+                    i += 2
+                    continue
+                quote = "" if ch == quote else quote
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < len(reading):
+                out.append(reading[i : i + 2])
+                i += 2
+                continue
+            if ch in "\"'":
+                quote = ch
+                out.append(ch)
+            elif ch in "{}":
+                pass
+            elif ch == ",":
+                out.append(comma)
+            else:
+                out.append(ch)
+            i += 1
+        views.append("".join(out))
+    return list(dict.fromkeys(views))
+
+
+# printf escapes: `printf '\x72\x6d -rf /' | sh` runs rm -rf /, and a command
+# substitution that runs printf puts its output where the substitution was
+# (`$(printf '\x72\x6d') -rf /`). The format string is read as printf reads
+# it: \xHH, octal \NNN, then the single-character escapes.
+_SHELL_RUNS_OUTPUT = re.compile(r"\|\s*(?:sudo\s+)?(?:[\w./-]*/)?(?:sh|bash|zsh|dash|ksh|ash)\b|\bbusybox\s+sh\b", re.I)
+_PRINTF_FORMAT = re.compile(r"\bprintf\s+(?:-\S+\s+)*(['\"])((?:[^\\]|\\.){0,500}?)\1", re.S)
+_PRINTF_SUBST = re.compile(
+    r"\$\(\s*printf\s+(?:-\S+\s+)*(['\"])((?:[^\\]|\\.){0,500}?)\1(?P<args>[^)]{0,500}?)\)",
+    re.S,
+)
+_PRINTF_ARGUMENT = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s;&|]+)""", re.S)
+_PRINTF_B_CONVERSION = re.compile(r"%(?!%)[-+ #0]*\d*(?:\.\d*)?b")
+_HEX_ESCAPE = re.compile(r"\\x([0-9a-fA-F]{1,2})")
+_OCTAL_ESCAPE = re.compile(r"\\([0-7]{1,3})")
+_CHAR_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+}
+
+
+def _printf_decode(body: str) -> str:
+    """The bytes printf writes for this format string."""
+    body = _HEX_ESCAPE.sub(lambda m: chr(int(m[1], 16)), body)
+    body = _OCTAL_ESCAPE.sub(lambda m: chr(int(m[1], 8)), body)
+    return re.sub(r"\\(.)", lambda m: _CHAR_ESCAPES.get(m[1], "\\" + m[1]), body, flags=re.S)
+
+
+def _printf_b_reading(format_body: str, arguments: str) -> str:
+    """A conservative reading of printf's escaped arguments and literal text."""
+    args = []
+    for match in _PRINTF_ARGUMENT.finditer(arguments):
+        value = next((part for part in match.groups() if part is not None), "")
+        args.append(_printf_decode(value))
+    literal = re.sub(r"%(?!%)[-+ #0]*\d*(?:\.\d*)?[a-zA-Z]", " ", format_body)
+    return _printf_decode(literal) + (" " + " ".join(args) if args else "")
+
+
+_PRINTF_PREFIX = re.compile(
+    r"(?:(?:sudo|command|exec|env|nohup|nice|timeout|busybox|if|then|else|elif|do|while|until|time|!)\s+)*"
+    r"(?:[A-Za-z_]\w*=[^\s]+\s+)*",
+    re.I,
+)
+_SHELL_PROGRAM_PREFIX = re.compile(
+    r"(?:(?:sudo\s+)?(?:[\w./-]*/)?(?:sh|bash|zsh|dash|ksh|ash)\s+"
+    r"(?:-[^\s]+\s+)*-[cC]\s+|(?:eval|source|\.)\s*)['\"]?\s*$",
+    re.I,
+)
+
+
+def _command_prefix(reading: str, end: int) -> tuple[str, str]:
+    """The unquoted command prefix and quote state at a position."""
+    quote = ""
+    segment_start = 0
+    i = 0
+    while i < end:
+        ch = reading[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < end:
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            elif quote == '"' and reading.startswith("$(", i):
+                segment_start = i + 2
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < end:
+            i += 2
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if reading.startswith("$(", i):
+            segment_start = i + 2
+            i += 2
+            continue
+        if ch in ";|&()\r\n":
+            segment_start = i + 1
+        i += 1
+    return reading[segment_start:end], quote
+
+
+def _printf_is_command(reading: str, start: int) -> bool:
+    prefix, quote = _command_prefix(reading, start)
+    return not quote and _PRINTF_PREFIX.fullmatch(prefix.lstrip()) is not None
+
+
+def _printf_substitution_is_executed(reading: str, start: int) -> bool:
+    prefix, quote = _command_prefix(reading, start)
+    if _PRINTF_PREFIX.fullmatch(prefix.lstrip()):
+        return True
+    return bool(quote == '"' and _SHELL_PROGRAM_PREFIX.search(prefix))
+
+
+def _shell_runs_printf_output(tail: str) -> bool:
+    """A real, unquoted pipeline sends this printf's output to a shell."""
+    quote = ""
+    i = 0
+    while i < len(tail):
+        ch = tail[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(tail):
+                i += 2
+                continue
+            quote = "" if ch == quote else quote
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(tail):
+            i += 2
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if tail.startswith("&&", i) or tail.startswith("||", i):
+            return False
+        if ch in ";&\r\n":
+            return False
+        if ch == "|" and _SHELL_RUNS_OUTPUT.match(tail, i):
+            return True
+        i += 1
+    return False
+
+
+def _printf_command_tail(tail: str) -> str:
+    """The rest of this command, leaving separators inside quotes alone."""
+    quote = ""
+    i = 0
+    while i < len(tail):
+        ch = tail[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(tail):
+                i += 2
+                continue
+            quote = "" if ch == quote else quote
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(tail):
+            i += 2
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if tail.startswith("&&", i) or tail.startswith("||", i):
+            return tail[:i]
+        if ch in ";&\r\n":
+            return tail[:i]
+        i += 1
+    return tail
+
+
+def _substitute_outside_quotes(reading: str) -> str:
+    """Replace `$(printf ...)` where the shell expands it, respecting quotes."""
+    out: list[str] = []
+    i = 0
+    quote = ""
+    while i < len(reading):
+        ch = reading[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = ""
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < len(reading):
+                out.append(reading[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                quote = ""
+                out.append(ch)
+                i += 1
+                continue
+        elif ch == "\\" and i + 1 < len(reading):
+            out.append(reading[i : i + 2])
+            i += 2
+            continue
+        elif ch in "'\"":
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        match = _PRINTF_SUBST.match(reading, i)
+        if match is not None and not _printf_substitution_is_executed(reading, i):
+            match = None
+        if match is not None:
+            out.append(
+                _printf_b_reading(match[2], match["args"])
+                if _PRINTF_B_CONVERSION.search(match[2])
+                else _printf_decode(match[2])
+            )
+            i = match.end()
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _printf_readings(reading: str) -> list[str]:
+    """Readings of a printf whose output a shell runs; none when nothing runs it."""
+    if "printf" not in reading:
+        return []
+    out: list[str] = []
+    substituted = _substitute_outside_quotes(reading)
+    if substituted != reading:
+        out.append(substituted)
+    for match in _PRINTF_FORMAT.finditer(reading):
+        # Only this printf's own command line counts: a shell after ";" or
+        # "&&" runs something else (printf '...' ; echo ok | sh).
+        tail = reading[match.end() :]
+        if not _printf_is_command(reading, match.start()) or not _shell_runs_printf_output(tail):
+            continue
+        command_tail = _printf_command_tail(tail)
+        decoded = _printf_decode(match[2])
+        if decoded:
+            out.append(decoded)
+        # %b expands escapes in its argument rather than in the format string.
+        # Joining quoted arguments with spaces is conservative and keeps the
+        # gate from missing a command assembled across printf conversions.
+        if _PRINTF_B_CONVERSION.search(match[2]):
+            out.append(_printf_b_reading(match[2], command_tail))
+    return out
+
+
 def normalize_for_deny(text: str) -> str:
     """Undo shell obfuscation for the deny check only; the typed text is unchanged."""
     out = re.sub(r"\$\{IFS\}|\$IFS", " ", text)
@@ -1409,7 +1803,29 @@ def normalize_for_deny(text: str) -> str:
         # runs sudo and rm \-rf / runs rm -rf /. Not before _: sudo\_ is the
         # word sudo_, and keeping the backslash still reads it as sudo.
         done.append(re.sub(r"\\(?=[A-Za-z0-9./-])", "", r))
-    return READINGS_SEP.join(dict.fromkeys(done))
+    # Readings that only add a deny: a brace-expanded command, and a printf
+    # whose output a shell runs (its own escapes can spell the command, and
+    # the expansion can spell it again after decoding). printf escapes are
+    # read from the text before the backslashes above are dropped, so both
+    # the text as typed and the reading with $IFS and continuations undone
+    # are decoded.
+    extra: list[str] = []
+    # Once any existing reading is already denied, extra readings cannot
+    # change the gate's verdict and would only create Rust parity churn.
+    if not any(DENY_TEXT.search(r) for r in done):
+        def keep_if_denied(reading: str) -> None:
+            if DENY_TEXT.search(reading):
+                extra.append(reading)
+
+        for source in dict.fromkeys([text, out]):
+            for printed in _printf_readings(source):
+                keep_if_denied(printed)
+                for braced in _brace_readings(printed):
+                    keep_if_denied(braced)
+        for r in done:
+            for braced in _brace_readings(r):
+                keep_if_denied(braced)
+    return READINGS_SEP.join(dict.fromkeys(done + extra))
 
 
 def normalize_for_deny_v1(text: str) -> str:
