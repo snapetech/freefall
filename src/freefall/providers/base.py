@@ -160,6 +160,14 @@ def unreadable_reply(exc: BaseException) -> bool:
     return "xml syntax error" in text or "tool call parsing failed" in text
 
 
+# Stop reasons that mean a planner reply ended normally. A token limit or
+# other stop reason leaves the last streamed line untrusted.
+FINISHED_REASONS = frozenset({"stop", "tool_calls", "function_call", "STOP"})
+# These failures are technical: asking the model to resend an unfinished line
+# is reasonable. Other non-finish reasons can be content or policy stops.
+FAILED_REASONS = frozenset({"insufficient_system_resource", "error"})
+
+
 @dataclass
 class StreamTiming:
     """Wall-clock marks (time.monotonic seconds) for one streamed request."""
@@ -173,6 +181,28 @@ class StreamTiming:
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
+    # None: this provider does not track completion. False: the stream ended
+    # without a normal stop reason. True: the service finished the reply.
+    finished: bool | None = None
+    stop_reason: str | None = None
+    terminated: bool = False  # OpenAI [DONE], which may stand in for finish_reason.
+    saw_finish_reason: bool = False
+
+    def mark_stop(self, reason: object) -> None:
+        self.saw_finish_reason = True
+        if isinstance(reason, str) and reason:
+            self.stop_reason = reason
+        self.finished = isinstance(reason, str) and reason in FINISHED_REASONS
+
+    def mark_terminated(self) -> None:
+        self.terminated = True
+        if not self.saw_finish_reason:
+            self.finished = True
+
+    @property
+    def may_resend(self) -> bool:
+        """Whether the model may be asked to write its unfinished line again."""
+        return not self.saw_finish_reason or self.stop_reason in FAILED_REASONS
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

@@ -43,7 +43,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from ..providers.base import Message, Provider, ProviderError, StreamTiming, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -353,6 +353,21 @@ class Printer:
 
 def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
     return None if mono is None else clock.from_mono(mono)
+
+
+def _ended_early(
+    timing: StreamTiming | None, parser: LineParser, mouse_held: bool = False, rejected: bool = False
+) -> bool:
+    """Whether an unfinished reply line could act or disclose filtered text."""
+    if timing is None or timing.finished is not False or not parser.buffer.strip():
+        return False
+    probe = replace(parser, prose=[])
+    for parsed in probe.flush():
+        if isinstance(parsed, Command) and (parsed.verb in MUTATING or parsed.verb == "move" and mouse_held):
+            return True
+        if not timing.may_resend and (rejected or isinstance(parsed, Rejected)):
+            return True
+    return False
 
 
 class FrameSource(Protocol):
@@ -1853,9 +1868,14 @@ class Brain:
         # skipped like lines after `done`; the turn goes on.
         rejected = False
         skipped: list[str] = []
+        mouse_held = (
+            self._held_at is not None
+            or self.gate.mouse_held()
+            or getattr(getattr(self.executor, "held", None), "button", None) is not None
+        )
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected
+            nonlocal n_cmds, done_queued, rejected, mouse_held
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -1893,6 +1913,8 @@ class Brain:
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
+                if p.verb in ("hold", "release") and p.args.get("key") in ("mouse", "all"):
+                    mouse_held = p.verb == "hold"
                 if p.verb == "done":
                     done_queued = True
 
@@ -1948,6 +1970,23 @@ class Brain:
                         f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
                         "Resend that command, and keep replies shorter."
                     )
+                elif _ended_early(getattr(self.provider, "timing", None), parser, mouse_held, rejected):
+                    timing = getattr(self.provider, "timing", None)
+                    cut = parser.buffer.strip()
+                    parser.buffer = ""
+                    self.print(f"reply ended early: {cut[:80]!r} did not run")
+                    self._log("reply_ended_early", turn=turn, raw=cut)
+                    if timing is not None and timing.may_resend:
+                        self.feedback.append(
+                            f"Your reply ended before it was finished, so its last line {cut[:80]!r} did not run. "
+                            "Resend that command if it is still needed."
+                        )
+                    else:
+                        self.feedback.append(
+                            "The model service stopped your last reply before it was finished, so its unfinished "
+                            "last line did not run. Do not write that line again. Look at the new screenshot and "
+                            "continue the task another way."
+                        )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)

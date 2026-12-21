@@ -96,7 +96,7 @@ class VercelProvider(OpenAICompatibleProvider):
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError("no base URL for vercel")
-        self.timing = StreamTiming()
+        self.timing = StreamTiming(finished=False)
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
@@ -111,6 +111,8 @@ class VercelProvider(OpenAICompatibleProvider):
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
+                if "finish_reason" in choice:
+                    self.timing.mark_stop(choice["finish_reason"])
                 delta = choice.get("delta") or {}
                 text = delta.get("content")
                 if text:

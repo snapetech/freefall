@@ -101,7 +101,7 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
+        self.timing = StreamTiming(finished=False)
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -123,6 +123,8 @@ class OpenAICompatibleProvider:
                 # The planner consumes one command stream. Never interleave alternatives.
                 if choice.get("index", 0) != 0:
                     continue
+                if "finish_reason" in choice:
+                    self.timing.mark_stop(choice["finish_reason"])
                 delta = choice.get("delta")
                 if delta is None:
                     continue

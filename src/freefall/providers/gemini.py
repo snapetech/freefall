@@ -112,7 +112,7 @@ class GeminiProvider:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
-        self.timing = StreamTiming()
+        self.timing = StreamTiming(finished=False)
         payload = build_payload(messages, images, max_tokens, self.thinking)
         retried = False
         while True:
@@ -161,6 +161,8 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
+                        if "finishReason" in cand:
+                            self.timing.mark_stop(cand["finishReason"])
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
                     usage = ev.get("usageMetadata")
@@ -174,7 +176,7 @@ class GeminiProvider:
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True
-                    self.timing = StreamTiming()
+                    self.timing = StreamTiming(finished=False)
                     continue
                 raise
             if retried and yielded:

@@ -474,12 +474,12 @@ class GeminiComputerUseProvider:
         if not self._key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
 
+        self.timing = StreamTiming(finished=False)
         width = images[-1].width if images else self.default_width
         height = images[-1].height if images else self.default_height
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
 
-        self.timing = StreamTiming()
         payload = build_payload(
             messages,
             images,
@@ -526,6 +526,11 @@ class GeminiComputerUseProvider:
                             self.timing.output_tokens = usage.get("candidatesTokenCount")
 
                     for cand in event.get("candidates", ()):
+                        reason = cand.get("finishReason")
+                        if "finishReason" in cand:
+                            self.timing.mark_stop(reason)
+                        if reason == "MAX_TOKENS":
+                            self.timing.truncated = True
                         parts = cand.get("content", {}).get("parts", ())
                         for part in parts:
                             if part.get("thought"):
@@ -567,7 +572,7 @@ class GeminiComputerUseProvider:
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True
-                    self.timing = StreamTiming()
+                    self.timing = StreamTiming(finished=False)
                     continue
                 raise
 

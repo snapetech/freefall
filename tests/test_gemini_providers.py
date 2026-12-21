@@ -452,6 +452,36 @@ def _cu_event(*parts):
 
 
 @pytest.mark.parametrize(
+    "reason, finished, truncated",
+    [
+        ("STOP", True, False),
+        ("SAFETY", False, False),
+        ("MAX_TOKENS", False, True),
+        ("", False, False),
+        (False, False, False),
+        (None, False, False),
+    ],
+)
+def test_computer_use_tracks_whether_the_reply_finished(reason, finished, truncated):
+    candidate = {"content": {"parts": [{"text": "click 1 2"}]}}
+    if reason is not None:
+        candidate["finishReason"] = reason
+    event = {"candidates": [candidate]}
+    data = f"data: {json.dumps(event)}\n\n".encode()
+
+    async def read():
+        provider = GeminiComputerUseProvider(api_key="fixture")
+        chunks = [chunk async for chunk in provider.stream([])]
+        return provider, chunks
+
+    with mock_http(lambda _: httpx.Response(200, content=data)):
+        provider, chunks = asyncio.run(read())
+    assert chunks == ['say "click 1 2"\n']
+    assert provider.timing.finished is finished
+    assert provider.timing.truncated is truncated
+
+
+@pytest.mark.parametrize(
     "chunks",
     [
         ["Ready.\nWhich report?"],
