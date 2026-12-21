@@ -104,10 +104,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
+        state.recordStatus()  // what `freefall-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model
         // or without a key is offered the ChatGPT plan without opening Settings.
-        if state.modelOffer != nil { state.checkChatGPTPlan() }
-        if !state.onboarded { show("onboarding") } else { state.connect() }
+        // A provider the user never chose is the first model that works here
+        // (ModelChoice.firstWorking); the slow checks finish before connecting.
+        if !state.onboarded {
+            state.pickFirstModel {}
+            show("onboarding")
+        } else {
+            state.pickFirstModel { [weak self] in
+                guard let self else { return }
+                if self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked { self.state.checkChatGPTPlan() }
+                self.state.connect()
+            }
+        }
     }
 
     /// Settings > General > Run onboarding again: a fresh flow from the welcome.
@@ -310,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
+        state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.brain.stop()  // only stops a brain this app started
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
     }

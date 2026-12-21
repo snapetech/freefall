@@ -8,9 +8,6 @@
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
-  sarvam:<model>          Sarvam /speech-to-text (saaras:v4): Indian languages and mixed speech,
-                          up to 30 s per request. `sarvam_mode` (config) picks the text: "translate"
-                          (default) writes English, "codemix" keeps Indian words in their own script
   parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
                           a speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
@@ -27,10 +24,8 @@ import io
 import ipaddress
 import math
 import re
-import tempfile
 import time
 import wave
-from pathlib import Path
 from typing import Protocol
 
 import httpx
@@ -61,7 +56,6 @@ LANGUAGES = {
     "pl": "Polish",
     "tr": "Turkish",
     "uk": "Ukrainian",
-    "gu": "Gujarati",
 }
 _CODE = re.compile(r"^[a-z]{2,3}$")
 
@@ -85,7 +79,7 @@ def language_name(code: str | None) -> str:
     return LANGUAGES.get(base, base)
 
 
-VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini", "sarvam": "Sarvam"}
+VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
 
 
 class MissingSTTKey(RuntimeError):
@@ -163,14 +157,7 @@ class OpenAITranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        try:
-            result = resp.json()
-        except ValueError:
-            raise RuntimeError("STT returned an invalid transcription response") from None
-        text = result.get("text") if isinstance(result, dict) else None
-        if not isinstance(text, str):
-            raise RuntimeError("STT returned an invalid transcription response")
-        return text.strip()
+        return (resp.json().get("text") or "").strip()
 
 
 class GeminiTranscription:
@@ -220,13 +207,13 @@ class GeminiTranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        # Candidates are alternative transcripts. Only parts within one answer belong together.
-        for candidate in resp.json().get("candidates") or []:
-            parts = candidate.get("content", {}).get("parts", [])
-            text = "".join(part["text"] for part in parts if part.get("text") and not part.get("thought")).strip()
-            if text:
-                return text
-        return ""
+        parts = [
+            part.get("text", "")
+            for cand in resp.json().get("candidates", [])
+            for part in cand.get("content", {}).get("parts", [])
+            if part.get("text") and not part.get("thought")
+        ]
+        return "".join(parts).strip()
 
 
 class LocalURLError(ValueError):
@@ -263,12 +250,9 @@ class LocalWhisper(OpenAITranscription):
     refused (never followed), proxy settings from the environment are ignored
     (a proxy would carry the audio off the Mac), and no key is sent."""
 
-    def __init__(
-        self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0, *, foundry: bool = False
-    ):
+    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
         super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
         self.timeout_s = timeout_s
-        self.foundry = foundry
 
     @property
     def key_missing(self) -> bool:
@@ -289,16 +273,7 @@ class LocalWhisper(OpenAITranscription):
         url = f"{self.base_url}/audio/transcriptions"
         try:
             async with self._client() as c:
-                if self.foundry:
-                    # Foundry Local 0.14 opens the file itself. Close it before the daemon reads it on Windows.
-                    with tempfile.TemporaryDirectory(prefix="freefall-stt-") as folder:
-                        path = Path(folder).resolve() / "audio.wav"
-                        if path.drive.startswith("\\\\"):
-                            raise RuntimeError("Foundry Local needs a local temporary directory, not a network share")
-                        path.write_bytes(wav)
-                        resp = await c.post(url, json={**data, "filename": str(path)})
-                else:
-                    resp = await c.post(url, data=data, files={"file": ("audio.wav", wav, "audio/wav")})
+                resp = await c.post(url, data=data, files={"file": ("audio.wav", wav, "audio/wav")})
         except httpx.TransportError as exc:
             # The message is the whole hint the app's 40-character overlay
             # shows; brain.log gets the detail. Only the loopback host and
@@ -405,67 +380,18 @@ class DeepSeekTranscription:
         return (resp.json().get("text") or "").strip()
 
 
-# ISO 639 codes Sarvam takes, as BCP-47 in its API. Odia is "od" there, not "or".
-SARVAM_LANGUAGES = {
-    code: f"{code}-IN"
-    for code in (
-        "hi bn kn ml mr pa ta te en gu as ur ne kok ks sd sa sat mni brx mai doi"  # fmt: skip
-    ).split()
-} | {"or": "od-IN", "od": "od-IN"}
-SARVAM_MODES = ("translate", "codemix", "transcribe", "verbatim", "translit")
+class SpeechOff(RuntimeError):
+    """Push to talk is off: the planner runs on this computer and no speech
+    model was picked for it (public #1220, safety/egress.keep_local)."""
 
 
-class SarvamTranscription:
-    """Sarvam's synchronous speech-to-text (docs.sarvam.ai, /speech-to-text).
+class OffSTT:
+    """stt = "off": refuses every utterance before any audio goes anywhere."""
 
-    A language it does not know is sent as "unknown", which detects it."""
-
-    MAX_SECONDS = 30.0  # Sarvam's cap for this endpoint
-    DEFAULT_MODEL = "saaras:v4"
-
-    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = "", mode: str = "translate"):
-        if mode not in SARVAM_MODES:
-            raise ValueError(f"unknown sarvam_mode {mode!r}: use one of {', '.join(SARVAM_MODES)}")
-        self.model = model or self.DEFAULT_MODEL
-        self.mode = mode
-        self.name = f"sarvam:{self.model}"
-        self._key = api_key
-        self.base_url = base_url
-        self.language = normalize_language(language)
-        self.last_ms = 0.0
-
-    def form(self) -> dict[str, str]:
-        return {
-            "model": self.model,
-            "mode": self.mode,
-            "language_code": SARVAM_LANGUAGES.get(self.language, "unknown"),
-        }
-
-    @property
-    def key_missing(self) -> bool:
-        return not self._key
+    name = "off"
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        from .sources import resample
-
-        if self.key_missing:
-            raise MissingSTTKey(self.name)
-        # Checked before upload, like DeepSeek's cap.
-        if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
-            raise AudioTooLong("Sarvam", seconds, self.MAX_SECONDS)
-        wav = pcm_to_wav(resample(pcm, rate, LOCAL_RATE), LOCAL_RATE)
-        t0 = time.perf_counter()
-        resp = await client(self.base_url).post(
-            f"{self.base_url}/speech-to-text",
-            headers={"api-subscription-key": self._key},
-            data=self.form(),
-            files={"file": ("audio.wav", wav, "audio/wav")},
-            timeout=httpx.Timeout(30.0),
-        )
-        self.last_ms = (time.perf_counter() - t0) * 1000
-        if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("transcript") or "").strip()
+        raise SpeechOff("push to talk is off: pick a speech model on this computer, or set stt")
 
 
 class FakeSTT:
@@ -495,18 +421,14 @@ def make_stt(spec: str, config: Config) -> STT:
     language = getattr(config, "stt_language", "")
     if vendor == "fake":
         return FakeSTT(model)
+    if vendor == "off":
+        return OffSTT()
     if vendor == LOCAL_VENDOR:
-        return LocalWhisper(
-            model, config.base_url_unchecked(LOCAL_VENDOR), language, foundry=config.whisper_local_format == "foundry"
-        )
+        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
-    if vendor == "sarvam":
-        return SarvamTranscription(
-            model, config.api_key("sarvam"), config.base_url("sarvam"), language, config.sarvam_mode
-        )
     if is_local(spec):
         return LocalTranscription(spec, normalize_language(language))
     if vendor == "gemini":

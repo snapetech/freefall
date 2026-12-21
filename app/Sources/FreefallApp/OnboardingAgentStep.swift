@@ -4,60 +4,8 @@ import SwiftUI
 
 /// Where a pasted key is: not checked yet, being checked, or the answer.
 enum KeyCheckPhase: Equatable {
-    case idle, checking(UUID), saveFailed
+    case idle, checking
     case done(KeyCheck.Verdict)
-}
-
-/// Editing invalidates the old verdict immediately. Give each submission its
-/// own identity because a user can edit a key and then paste the same text again.
-struct OnboardingKeyForm {
-    private(set) var draft = KeychainDraft()
-    private(set) var phase: KeyCheckPhase
-
-    init(phase: KeyCheckPhase = .idle) { self.phase = phase }
-
-    var value: String {
-        get { draft.value }
-        set {
-            guard newValue != draft.value else { return }
-            draft.value = newValue
-            phase = .idle
-        }
-    }
-
-    var checking: Bool {
-        if case .checking = phase { return true }
-        return false
-    }
-
-    mutating func beginReplacement() {
-        draft.beginReplacement()
-        phase = .idle
-    }
-
-    mutating func beginCheck() -> UUID? {
-        guard draft.canSave, !checking else { return nil }
-        let id = UUID()
-        phase = .checking(id)
-        return id
-    }
-
-    /// Returns true only when this draft was written to the Keychain.
-    mutating func finish(_ id: UUID, verdict: KeyCheck.Verdict, using persist: (String) -> Bool) -> Bool {
-        guard phase == .checking(id) else { return false }
-        guard verdict.saves else { phase = .done(verdict); return false }
-        return save(verdict, using: persist)
-    }
-
-    mutating func saveUnchecked(using persist: (String) -> Bool) -> Bool {
-        save(.notVerified, using: persist)
-    }
-
-    private mutating func save(_ verdict: KeyCheck.Verdict, using persist: (String) -> Bool) -> Bool {
-        let saved = draft.save(using: persist)
-        phase = saved ? .done(verdict) : .saveFailed
-        return saved
-    }
 }
 
 /// Step 1, Agent: accounts already signed in on this Mac first ("Use
@@ -86,11 +34,10 @@ extension OnboardingView {
     /// Who receives data with this provider, from the same rule as the
     /// disclosure (Live off, as it is during setup).
     func dataLine(_ provider: String) -> String {
-        let model = state.modelForProvider(provider)
+        let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
                                       openAIKey: state.keyIsSaved("OPENAI_API_KEY"),
-                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal,
-                                      sarvam: state.voiceToSarvam)
+                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
         return r.isEmpty ? "Data stays on this Mac" : "Data goes to \(Disclosure.list(r))"
     }
 
@@ -98,7 +45,8 @@ extension OnboardingView {
         let before = state.provider
         state.chooseModel(name)  // restarts a running brain (Run onboarding again)
         if state.provider != before {
-            keyForm = OnboardingKeyForm()
+            keyDraft = KeychainDraft()
+            keyCheck = .idle
         }
     }
 
@@ -106,8 +54,43 @@ extension OnboardingView {
     /// speech to text and the safety check still go to that company.
     static let demoLine = "Demo runs on this Mac and never acts. It shows a plan and where it would act. Pick a real model to get work done."
 
+    static let firstLookHint = "A dry run with no model, no key and no permission: Freefall turns the words into a "
+        + "scroll and shows it. Nothing moves, nothing is captured and nothing leaves this Mac."
+
+    /// What the first look did, in one line; nil before it ran.
+    var firstLookLine: String? {
+        switch state.firstLookState {
+        case .idle: return nil
+        case .running: return state.brainNote ?? "Starting Freefall on this Mac"
+        case .done:
+            let time = state.firstLookMS.map { " in \($0) ms" } ?? ""
+            return "Done\(time): \u{201C}\(AppState.instantDemoText)\u{201D} became a scroll, with no model. Dry run, nothing moved."
+        case .failed(let why): return why
+        }
+    }
+
+    /// "See it work first", before any choice: the instant dry run (OnboardingFlow.firstLookAllowed).
+    @ViewBuilder var firstLookSection: some View {
+        if state.firstLookAvailable || state.firstLookState != .idle {
+            HStack(spacing: 10) {
+                Button(state.firstLookState == .idle ? "See it work first: try \u{201C}\(AppState.instantDemoText)\u{201D}"
+                                                     : "Try \u{201C}\(AppState.instantDemoText)\u{201D} again") {
+                    state.runFirstLook()
+                }
+                .buttonStyle(OBTextButton(accent: true))
+                .disabled(state.firstLook || !state.firstLookAvailable)
+                .obControl("See it work first: try \(AppState.instantDemoText)", hint: Self.firstLookHint)
+                if let line = firstLookLine {
+                    Text(line).font(.callout).foregroundStyle(OB.ink2).lineLimit(2)
+                        .obLabel(line)
+                }
+            }
+        }
+    }
+
     @ViewBuilder var agentStep: some View {
         VStack(alignment: .leading, spacing: 16) {
+            firstLookSection
             signedInSection
             manualSection
             if state.provider == "Demo" {
@@ -157,6 +140,13 @@ extension OnboardingView {
                 }
                 .background(RoundedRectangle(cornerRadius: 14).fill(OB.card))
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(OB.line, lineWidth: 1))
+            }
+            if !checkingAccounts, [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Codex is on this Mac but not signed in with ChatGPT. Sign in to use your ChatGPT plan, with no API key.")
+                        .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
+                    ChatGPTSignInControls(state: state)
+                }
             }
             Text("Freefall only asks each tool whether it is signed in. It never opens their sign-in files.")
                 .font(.caption).foregroundStyle(OB.ink2)
@@ -235,12 +225,13 @@ extension OnboardingView {
                                selection: Binding(get: { state.provider }, set: { pick($0) }))
                     if Self.manualProviders.contains(where: { $0.value == state.provider }) {
                         if state.provider == "Local" {
-                            Text("Ollama on this Mac. No key, no cloud. Install Ollama and pull the model once; Freefall never downloads it for you.")
+                            Text(BrainLaunch.localPullHint(model: state.model))
                                 .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
                         } else {
                             keyRow
                         }
                         modelRow
+                        ModelPicksNote(provider: state.provider, model: state.model)
                         Text(dataLine(state.provider)).font(.system(.callout, weight: .semibold)).foregroundStyle(OB.ink)
                     }
                     if !state.chatgptSignIn.usable, state.chatgptSignIn != .unchecked, state.chatgptSignIn != .missing {
@@ -257,45 +248,44 @@ extension OnboardingView {
     @ViewBuilder var keyRow: some View {
         if let account = chosen.keyAccount {
             HStack(spacing: 10) {
-                if hasKey && !keyForm.draft.replacing {
-                    OBStatusTag(on: true, onText: keyForm.phase == .done(.notVerified) ? "Key saved, not verified" : "Key saved in Keychain")
-                    Button("Replace") { keyForm.beginReplacement() }.buttonStyle(OBTextButton(accent: true))
+                if hasKey && !keyDraft.replacing {
+                    OBStatusTag(on: true, onText: keyCheck == .done(.notVerified) ? "Key saved, not verified" : "Key saved in Keychain")
+                    Button("Replace") { keyDraft.beginReplacement(); keyCheck = .idle }.buttonStyle(OBTextButton(accent: true))
                         .obControl("Replace key", hint: "Paste a new \(chosen.name) key")
                 } else {
                     Group {
                         if isStatic {
                             OBFieldLook(text: "Paste your \(chosen.name) key", placeholder: true)
                         } else {
-                            SecureField("Paste your \(chosen.name) key", text: $keyForm.value)
+                            SecureField("Paste your \(chosen.name) key", text: $keyDraft.value)
                                 .textFieldStyle(.roundedBorder).font(.body)
                                 .onSubmit(checkAndSaveKey)
                         }
                     }
                     .obControl("\(chosen.name) API key", hint: "Checked with \(chosen.name), then saved to the login Keychain, never to a file. Return does this.")
-                    Button(keyForm.checking ? "Checking" : "Check and save", action: checkAndSaveKey)
+                    Button(keyCheck == .checking ? "Checking" : "Check and save", action: checkAndSaveKey)
                         .buttonStyle(OBSecondaryButton())
-                        .disabled(!keyForm.draft.canSave || keyForm.checking)
+                        .disabled(!keyDraft.canSave || keyCheck == .checking)
                         .obControl("Check and save key", hint: "Asks \(chosen.name) whether the key works (a free request, no screenshot), then saves it to the login Keychain")
                 }
             }
-            if case .done(let verdict) = keyForm.phase {
+            if case .done(let verdict) = keyCheck {
                 HStack(spacing: 10) {
                     Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(verdict.saves ? OB.ok : OB.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .obLabel(verdict.message)
-                    if (verdict == .unreachable || verdict == .refused) && keyForm.draft.canSave {
+                    if (verdict == .unreachable || verdict == .refused) && keyDraft.canSave {
                         Button("Save without checking") {
-                            if keyForm.saveUnchecked(using: { KeychainStore.save($0, account: account) }) {
-                                state.keySaved(account: account)
-                            }
+                            saveKey()
+                            if hasKey { keyCheck = .done(.notVerified) }
                         }
                         .buttonStyle(OBTextButton(accent: true))
                             .obControl("Save without checking", hint: "Saves the key to the login Keychain without asking \(chosen.name)")
                     }
                 }
             }
-            if keyForm.phase == .saveFailed {
+            if keyDraft.saveFailed {
                 Label("Could not save to Keychain. Try again.", systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(OB.ink)
             }
@@ -324,18 +314,25 @@ extension OnboardingView {
     /// screenshot), then saves it. A refused key is not saved; with no answer
     /// the user may save it anyway.
     func checkAndSaveKey() {
-        guard let account = chosen.keyAccount, let id = keyForm.beginCheck() else { return }
-        let provider = chosen.name, key = keyForm.value
+        guard chosen.keyAccount != nil, keyDraft.canSave, keyCheck != .checking else { return }
+        let provider = chosen.name, key = keyDraft.value
+        keyCheck = .checking
         Task { @MainActor in
             // Where the brain will send this key: a custom base URL (a gateway) when one is set.
             let base = KeyCheck.vendor(provider: provider).flatMap { state.brainBaseURL(vendor: $0) }
             let cleartext = ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
             let verdict = await KeyCheck.check(provider: provider, key: key, baseURL: base, allowCleartext: cleartext,
                                                send: Self.send)
-            guard state.provider == provider, keyForm.value == key else { return }
-            if keyForm.finish(id, verdict: verdict, using: { KeychainStore.save($0, account: account) }) {
-                state.keySaved(account: account)
-            }
+            guard state.provider == provider, keyDraft.value == key else { return }  // changed meanwhile
+            keyCheck = .done(verdict)
+            if verdict.saves { saveKey() }
+        }
+    }
+
+    func saveKey() {
+        guard let account = chosen.keyAccount else { return }
+        if keyDraft.save(using: { KeychainStore.save($0, account: account) }) {
+            state.keySaved(account: account)
         }
     }
 

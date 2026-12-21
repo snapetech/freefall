@@ -222,6 +222,7 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
                 (Value::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
                 (Value::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
                 (Value::Str(k), Value::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
+                (Value::Str(k), Value::U64(n)) if k.as_str() == "pipewire-serial" => stream.serial = Some(*n),
                 _ => {}
             }
         }
@@ -392,7 +393,7 @@ impl Capture for PortalCapture {
             (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
             (true, _) => return Err("Private mode without a window stream".into()),
         };
-        let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
+        let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
@@ -614,4 +615,39 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn streams(props: HashMap<&'static str, Value<'static>>) -> Vec<Stream> {
+        parse_streams(&Value::Value(Box::new(Value::from(vec![(99u32, props)]))))
+    }
+
+    #[test]
+    fn a_stream_keeps_its_pipewire_serial() {
+        let props = HashMap::from([
+            ("source_type", Value::from(portal::SOURCE_MONITOR)),
+            ("pipewire-serial", Value::from(4242u64)),
+        ]);
+        let want = Stream {
+            node: 99,
+            source_type: Some(portal::SOURCE_MONITOR),
+            serial: Some(4242),
+            ..Default::default()
+        };
+        assert_eq!(streams(props), vec![want]);
+    }
+
+    #[test]
+    fn a_stream_without_a_serial_still_parses() {
+        let props = HashMap::from([("size", Value::from((1920i32, 1080i32)))]);
+        let want = Stream {
+            node: 99,
+            size: Some([1920, 1080]),
+            ..Default::default()
+        };
+        assert_eq!(streams(props), vec![want]);
+    }
 }

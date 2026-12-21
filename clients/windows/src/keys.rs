@@ -27,6 +27,18 @@ pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 pub const WHEEL_DELTA: i64 = 120;
 
+/// Wheel units for a count of scroll lines (positive up or left, as
+/// `PlannedEvent::Scroll`): a notch of `WHEEL_DELTA` is three lines
+/// (`LINES_PER_NOTCH`, Windows' default wheel scroll lines), so a line is 40
+/// units and the brain's 120 px notch is one Windows notch. None past the
+/// signed 16-bit range a wheel record or message carries.
+pub fn wheel_units(lines: i64) -> Option<i16> {
+    use freefall_client_core::plan::LINES_PER_NOTCH;
+    lines
+        .checked_mul(WHEEL_DELTA / LINES_PER_NOTCH)
+        .and_then(|units| i16::try_from(units).ok())
+}
+
 /// Left and right Shift, Ctrl, Alt and Windows keys: input must not start
 /// while the user holds one, or plain input would become a different
 /// shortcut. Side-specific codes, so a key the agent itself holds (left
@@ -432,6 +444,31 @@ pub fn drive(
     Ok(())
 }
 
+/// The keyboard layout the keys still held went down with. They go up with
+/// it too: by then another window, with another layout, may be in front,
+/// where a punctuation key (`hold ;`) maps to another key or to none, so the
+/// held key would stay down. `L` is the platform's layout handle.
+#[derive(Debug, Default)]
+pub struct HeldLayout<L>(Option<L>);
+
+impl<L: Copy> HeldLayout<L> {
+    /// The layout for a batch: the held keys' while any are held, else `front`.
+    pub fn for_batch(&self, front: L) -> L {
+        self.0.unwrap_or(front)
+    }
+
+    /// After a batch sent with `used`: kept while keys stay held, forgotten
+    /// once none do.
+    pub fn after_batch(&mut self, held: &Held, used: L) {
+        self.0 = (!held.is_empty()).then_some(used);
+    }
+
+    /// The layout to let every held key go with; forgotten afterwards.
+    pub fn for_release(&mut self, front: L) -> L {
+        self.0.take().unwrap_or(front)
+    }
+}
+
 /// Records that let go of everything in `held`.
 pub fn release_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
     records_each(&held.release_events(), screen, layout)
@@ -545,21 +582,21 @@ pub fn records_with(
                 flags: buttons(*button).1,
             }),
             PlannedEvent::Scroll { dx, dy } => {
-                // Positive wheel deltas scroll up or right; the value is a signed 16-bit count.
-                // Checked: a huge or i64::MIN distance must be refused, not overflow.
-                let reach = dx
-                    .checked_abs()
-                    .zip(dy.checked_abs())
-                    .and_then(|(a, b)| a.max(b).checked_mul(WHEEL_DELTA));
-                if !matches!(reach, Some(r) if r <= 32767) {
+                // Lines are positive up or left; positive wheel deltas scroll
+                // up or right, so the horizontal sign flips. Checked: a huge
+                // or i64::MIN distance is refused, never overflowed.
+                let (Some(up), Some(left)) = (wheel_units(*dy), wheel_units(*dx)) else {
                     return Err("scroll distance exceeds the Windows wheel range".into());
-                }
-                for (flags, lines) in [(MOUSEEVENTF_WHEEL, *dy), (MOUSEEVENTF_HWHEEL, -*dx)] {
-                    if lines != 0 {
+                };
+                for (flags, data) in [
+                    (MOUSEEVENTF_WHEEL, i32::from(up)),
+                    (MOUSEEVENTF_HWHEEL, -i32::from(left)),
+                ] {
+                    if data != 0 {
                         out.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
-                            data: (lines * WHEEL_DELTA) as i32,
+                            data,
                             flags,
                         });
                     }
@@ -732,25 +769,26 @@ mod tests {
         );
         let r = records(&ev(PlannedEvent::Unicode { text: "é😀".into() }), screen).unwrap();
         assert_eq!(r.len(), 6, "one BMP unit plus a surrogate pair, down and up each");
-        let r = records(&ev(PlannedEvent::Scroll { dx: 1, dy: -2 }), screen).unwrap();
+        // Lines, positive up and left: 2 lines down, 1 line right.
+        let r = records(&ev(PlannedEvent::Scroll { dx: -1, dy: -2 }), screen).unwrap();
         assert_eq!(
             r,
             vec![
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -240,
+                    data: -80,
                     flags: MOUSEEVENTF_WHEEL
                 },
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -120,
+                    data: 40,
                     flags: MOUSEEVENTF_HWHEEL
                 },
             ]
         );
-        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
+        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 820 }), screen).is_err());
         for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
             assert!(
                 records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),
@@ -758,12 +796,96 @@ mod tests {
             );
         }
         assert_eq!(
-            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 273 }), screen)
+            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 819 }), screen)
                 .unwrap()
                 .len(),
             1
         );
         assert!(records(&ev(PlannedEvent::KeyDown { key: ";".into() }), screen).is_err());
+    }
+
+    #[test]
+    fn scroll_commands_scroll_the_pixels_asked_the_way_asked() {
+        // Public #1195 and #322: `scroll X Y DX DY` is in screenshot pixels,
+        // DY > 0 down and DX > 0 right. 40 px are a line and 120 px (the
+        // brain's NOTCH_PX) one notch of WHEEL_DELTA; the wheel's positive
+        // deltas scroll up and right.
+        use crate::background::{Msg, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, messages};
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 1920.0, 1080.0],
+            frame: [1920, 1080],
+        };
+        let screen = [0, 0, 1920, 1080];
+        let planned = |line: &str| plan(&parse(line).unwrap(), &map).unwrap();
+        let wheel = |line: &str| -> Vec<(u32, i32)> {
+            records(&planned(line), screen)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| match r {
+                    Record::Mouse { data, flags, .. } if flags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL) != 0 => {
+                        Some((flags, data))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // "scroll down" (360 px, three notches) scrolls down three notches.
+        assert_eq!(wheel("scroll 10 10 0 360"), [(MOUSEEVENTF_WHEEL, -360)]);
+        assert_eq!(wheel("scroll 10 10 0 -360"), [(MOUSEEVENTF_WHEEL, 360)]);
+        assert_eq!(
+            wheel("scroll 10 10 0 120"),
+            [(MOUSEEVENTF_WHEEL, -(WHEEL_DELTA as i32))]
+        );
+        // Most of a 1080-line frame is no longer out of range.
+        assert_eq!(wheel("scroll 10 10 0 918"), [(MOUSEEVENTF_WHEEL, -920)]);
+        // Small distances still move one line, the right way.
+        assert_eq!(wheel("scroll 10 10 0 3"), [(MOUSEEVENTF_WHEEL, -40)]);
+        assert_eq!(wheel("scroll 10 10 0 -59"), [(MOUSEEVENTF_WHEEL, 40)]);
+        // DX > 0 scrolls right: positive horizontal wheel data.
+        assert_eq!(wheel("scroll 10 10 120 0"), [(MOUSEEVENTF_HWHEEL, 120)]);
+        assert_eq!(wheel("scroll 10 10 -120 0"), [(MOUSEEVENTF_HWHEEL, -120)]);
+        assert_eq!(
+            wheel("scroll 10 10 80 -120"),
+            [(MOUSEEVENTF_WHEEL, 120), (MOUSEEVENTF_HWHEEL, 80)]
+        );
+        // The largest distance a 16-bit wheel delta carries (819 lines), and past it.
+        assert_eq!(wheel("scroll 10 10 0 32760"), [(MOUSEEVENTF_WHEEL, -32_760)]);
+        assert!(records(&planned("scroll 10 10 0 32800"), screen).is_err());
+        // Background mode posts the same deltas.
+        assert_eq!(
+            messages(&planned("scroll 10 10 0 360")).unwrap(),
+            [Msg::Wheel {
+                msg: WM_MOUSEWHEEL,
+                x: 10.5,
+                y: 10.5,
+                delta: -360
+            }]
+        );
+        assert_eq!(
+            messages(&planned("scroll 10 10 80 -120")).unwrap(),
+            [
+                Msg::Wheel {
+                    msg: WM_MOUSEWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: 120
+                },
+                Msg::Wheel {
+                    msg: WM_MOUSEHWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: 80
+                },
+            ]
+        );
+        assert!(
+            messages(&planned("scroll 10 10 0 32800"))
+                .unwrap_err()
+                .contains("wheel range")
+        );
     }
 
     #[test]
@@ -821,6 +943,93 @@ mod tests {
 
     fn no_layout(_: char) -> Option<i16> {
         None
+    }
+
+    #[test]
+    fn a_held_punctuation_key_goes_up_as_it_went_down_only_with_the_same_layout() {
+        // From public #1561 (fiodorov9): another window's layout maps ';'
+        // elsewhere (here 'Z', as on Dvorak) or to a shifted key, which is
+        // dropped, so the layout a key went down with must be kept.
+        let us = |c: char| (c == ';').then_some(0x00BA);
+        let other = |c: char| (c == ';').then_some(0x005A);
+        let shifted = |c: char| (c == ';').then_some(0x01BC);
+        let mut held = Held::default();
+        let mut down = Vec::new();
+        drive(
+            &[PlannedEvent::KeyDown { key: ";".into() }],
+            SCREEN,
+            &us,
+            &mut held,
+            &mut |b| {
+                down.extend_from_slice(b);
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        let vk = |r: &[Record]| match r {
+            [Record::Key { vk, .. }] => Some(*vk),
+            _ => None,
+        };
+        assert_eq!(vk(&down), Some(0xBA));
+        assert_eq!(vk(&release_records(&held, SCREEN, &us)), Some(0xBA));
+        assert_eq!(
+            vk(&release_records(&held, SCREEN, &other)),
+            Some(0x5A),
+            "another key goes up"
+        );
+        assert!(release_records(&held, SCREEN, &shifted).is_empty(), "no key goes up");
+    }
+
+    /// Layout handles 1 (US: ';' is 0xBA) and 2 (';' is Z's key).
+    fn layout_of(id: u8) -> impl Fn(char) -> Option<i16> {
+        move |c| (c == ';').then_some(if id == 1 { 0x00BA } else { 0x005A })
+    }
+
+    /// One drive batch the way win/input.rs sends it, with `front` in front.
+    fn batch(events: &[PlannedEvent], front: u8, held: &mut Held, pin: &mut HeldLayout<u8>) -> Vec<Record> {
+        let layout = pin.for_batch(front);
+        let mut sent = Vec::new();
+        drive(
+            events,
+            SCREEN,
+            &layout_of(layout),
+            held,
+            &mut |b| {
+                sent.extend_from_slice(b);
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        pin.after_batch(held, layout);
+        sent
+    }
+
+    #[test]
+    fn held_keys_go_up_with_the_layout_they_went_down_with() {
+        let vk = |r: &[Record]| match r {
+            [Record::Key { vk, .. }] => Some(*vk),
+            _ => None,
+        };
+        let (mut held, mut pin) = (Held::default(), HeldLayout::default());
+        let down = batch(&[PlannedEvent::KeyDown { key: ";".into() }], 1, &mut held, &mut pin);
+        assert_eq!(vk(&down), Some(0xBA));
+        // Another window, with layout 2, is now in front.
+        let up = batch(&[PlannedEvent::KeyUp { key: ";".into() }], 2, &mut held, &mut pin);
+        assert_eq!(vk(&up), Some(0xBA), "the key that went down goes up");
+        assert!(held.is_empty());
+        // Nothing held: the front window's layout again.
+        let press = batch(&[PlannedEvent::KeyDown { key: ";".into() }], 2, &mut held, &mut pin);
+        assert_eq!(vk(&press), Some(0x5A));
+
+        // release all / Esc twice / a takeover: the same rule.
+        let layout = pin.for_release(1);
+        assert_eq!(vk(&release_records(&held, SCREEN, &layout_of(layout))), Some(0x5A));
+        held.clear();
+        assert_eq!(pin.for_batch(1), 1, "forgotten after the release");
     }
 
     #[test]

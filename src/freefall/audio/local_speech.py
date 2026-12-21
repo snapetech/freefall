@@ -225,6 +225,15 @@ def problem(spec: str) -> str | None:
     return None
 
 
+def downloaded(exclude: str = "") -> str | None:
+    """A speech model on this computer that can run now, other than `exclude`:
+    push to talk's fallback when the configured speech-to-text cannot work."""
+    for spec in MODELS:
+        if spec != exclude and problem(spec) is None:
+            return spec
+    return None
+
+
 def installed(spec: str) -> bool:
     """Sizes only: the hashes were checked when the files were written."""
     folder = model_dir(spec)

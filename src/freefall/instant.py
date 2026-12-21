@@ -145,6 +145,8 @@ _BROWSER_NAMES = frozenset(
         "mullvadbrowser",
         "duckduckgo",
         "librewolf",
+        "tor browser",
+        "mullvad browser",
         "waterfox",
         "floorp",
         "vivaldi",

@@ -7,7 +7,8 @@ import FreefallCore
 /// only (never arguments, files, logs or the WebSocket), and are read from the
 /// Keychain only when this class starts or checks its own brain: a brain
 /// someone else runs never gets them. Output goes to
-/// ~/Library/Logs/Freefall/brain.log. The child exits when the app goes away
+/// ~/Library/Logs/Freefall/brain.log; the three logs before it stay as
+/// brain.1.log to brain.3.log (`BrainLogs`). The child exits when the app goes away
 /// (its stdin closes), so a crash never leaves a brain with stale keys behind.
 public final class BrainProcess {
     public enum Outcome: Equatable {
@@ -27,7 +28,14 @@ public final class BrainProcess {
     /// listens (public #958). Behind a lock: start() runs on `queue` and can
     /// take seconds, while sessions read the token on the main thread.
     private let tokenLock = NSLock()
-    private var owner: (token: String, host: String, port: Int)?
+    /// `port`: where the brain listens. `requested`: the port of the brain
+    /// URL; they differ when another program held it (public #1048).
+    private var owner: (token: String, host: String, port: Int, requested: Int)?
+    /// Is the program on host:port a Freefall brain? Replaced in tests.
+    public var isFreefallBrain: (String, Int) -> Bool = { BrainProcess.probe(host: $0, port: $1) }
+    /// How many ports after the brain URL's port are tried when another
+    /// program holds it (8766 to 8775 for the default 8765).
+    public static let fallbackPorts = 10
     public var startTimeout: TimeInterval = 25
     /// Overrides for tests; the app uses the defaults.
     public var install: BrainLaunch.Install? = BrainProcess.readInstall()
@@ -76,7 +84,7 @@ public final class BrainProcess {
         guard running, let ep = BrainLaunch.localEndpoint(brainURL.absoluteString) else { return nil }
         tokenLock.lock()
         defer { tokenLock.unlock() }
-        guard let o = owner, o.host == ep.host, o.port == ep.port else { return nil }
+        guard let o = owner, o.host == ep.host, o.port == ep.port || o.requested == ep.port else { return nil }
         return o.token
     }
 
@@ -88,12 +96,29 @@ public final class BrainProcess {
         guard let token = ownerToken(for: brainURL), let ep = BrainLaunch.localEndpoint(brainURL.absoluteString),
               var c = URLComponents(url: brainURL, resolvingAgainstBaseURL: false) else { return nil }
         c.percentEncodedHost = ep.host.contains(":") ? "[\(ep.host)]" : ep.host
-        c.port = ep.port
+        c.port = listeningPort ?? ep.port
         guard let url = c.url else { return nil }
         return (url, token)
     }
 
-    private func setOwner(_ value: (token: String, host: String, port: Int)?) {
+    /// Where the brain this object started listens, while it runs.
+    public var listeningPort: Int? {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return running ? owner?.port : nil
+    }
+
+    /// The brain URL's port is held by another program and our brain listens
+    /// on the next free one: one sentence for Settings > Brain, else nil.
+    public var movedNote: String? {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        guard running, let o = owner, o.port != o.requested else { return nil }
+        return "Port \(o.requested) is used by another program (not a Freefall brain), so Freefall's brain "
+            + "listens on \(o.port) this time."
+    }
+
+    private func setOwner(_ value: (token: String, host: String, port: Int, requested: Int)?) {
         tokenLock.lock()
         owner = value
         tokenLock.unlock()
@@ -101,25 +126,13 @@ public final class BrainProcess {
 
     /// True when something accepts TCP connections on host:port.
     public static func listening(host: String, port: Int) -> Bool {
-        let ipv6 = host == "::1"
-        let fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
-        if ipv6 {
-            var addr = sockaddr_in6()
-            addr.sin6_family = sa_family_t(AF_INET6)
-            addr.sin6_port = in_port_t(UInt16(port).bigEndian)
-            addr.sin6_addr = in6addr_loopback
-            return withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
-                }
-            } == 0
-        }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(UInt16(port).bigEndian)
-        addr.sin_addr.s_addr = inet_addr(host)
+        addr.sin_addr.s_addr = inet_addr(host == "::1" ? "127.0.0.1" : host)
         let r = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
@@ -130,9 +143,8 @@ public final class BrainProcess {
     /// when the URL is local and nothing listens; restarts our own child when
     /// the spec or a key changed. `keys` (the Keychain read) is called only for
     /// a brain this object starts or already owns. Calls `done` on the main queue.
-    /// `providerSpec` nil = the brain decides from its own config.toml.
     /// `arguments`: extra `serve` flags (voice settings); a change restarts our child too.
-    public func ensure(brainURL: String, providerSpec: String?, arguments: [String] = [],
+    public func ensure(brainURL: String, providerSpec: String, arguments: [String] = [],
                        keys: @escaping () -> [String: String], done: @escaping (Outcome) -> Void) {
         guard let ep = BrainLaunch.localEndpoint(brainURL) else {
             DispatchQueue.main.async { done(.alreadyRunning) }  // remote brain: not ours to start
@@ -145,18 +157,77 @@ public final class BrainProcess {
                 current = k
                 if spec != providerSpec || args != arguments || keysPrint != BrainLaunch.fingerprint(k) { stopNow() }
             }
-            if Self.listening(host: ep.host, port: ep.port) {
-                let mine = running
-                DispatchQueue.main.async { done(mine ? .started : .alreadyRunning) }
+            // The brain URL changed (another port) while our brain runs, maybe
+            // on the port it moved to: it is not the brain for this URL, and a
+            // session there would get no owner token. Stop it; one starts below.
+            if running, let u = URL(string: brainURL), ownerToken(for: u) == nil { stopNow() }
+            // Our brain for this URL, on its port or the one it moved to.
+            if running, let port = listeningPort, Self.listening(host: ep.host, port: port) {
+                DispatchQueue.main.async { done(.started) }
                 return
             }
-            let outcome = start(host: ep.host, port: ep.port, providerSpec: providerSpec, arguments: arguments,
-                                keys: current ?? keys())
+            var port = ep.port
+            if Self.listening(host: ep.host, port: ep.port) {
+                if isFreefallBrain(ep.host, ep.port) {
+                    // A Freefall brain someone else runs: never given our keys.
+                    DispatchQueue.main.async { done(.alreadyRunning) }
+                    return
+                }
+                // Another program holds the port (Docker Desktop, public #1048):
+                // never used as the brain. Ours starts on the next free port.
+                let next = Self.nextFreePort(after: ep.port, count: Self.fallbackPorts) {
+                    !Self.listening(host: ep.host, port: $0)
+                }
+                guard let next else {
+                    let why = BrainLaunch.portsTakenMessage(port: ep.port, count: Self.fallbackPorts)
+                    DispatchQueue.main.async { done(.failed(why)) }
+                    return
+                }
+                port = next
+            }
+            let outcome = start(host: ep.host, port: port, requested: ep.port, providerSpec: providerSpec,
+                                arguments: arguments, keys: current ?? keys())
             DispatchQueue.main.async { done(outcome) }
         }
     }
 
-    func start(host: String, port: Int, providerSpec: String?, arguments: [String] = [],
+    /// The first port after `port` (up to `count` of them) that `isFree` accepts.
+    static func nextFreePort(after port: Int, count: Int, isFree: (Int) -> Bool) -> Int? {
+        guard port < 65535, count > 0 else { return nil }
+        return (port + 1...min(port + count, 65535)).first(where: isFree)
+    }
+
+    /// A Freefall brain upgrades a WebSocket on any path and closes one on a
+    /// path other than /v1/session with 1008 "expected /v1/session"
+    /// (server/__init__.py `websocket`), before any session exists. So a
+    /// request to another path tells it apart from Docker Desktop, a web
+    /// server or any other program, without a session, keys or a frame.
+    /// Never through a proxy; `timeout` caps the whole check.
+    public static func probe(host: String, port: Int, timeout: TimeInterval = 1) -> Bool {
+        let h = host.contains(":") ? "[\(host)]" : host
+        guard let url = URL(string: "ws://\(h):\(port)/v1/freefall-probe") else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let task = session.webSocketTask(with: url)
+        let lock = NSLock()
+        var answer = false
+        let finished = DispatchSemaphore(value: 0)
+        task.receive { _ in
+            let reason = task.closeReason.map { String(decoding: $0, as: UTF8.self) }
+            let isBrain = task.closeCode.rawValue == 1008 && reason == "expected /v1/session"
+            lock.withLock { answer = isBrain }
+            finished.signal()
+        }
+        task.resume()
+        _ = finished.wait(timeout: .now() + timeout)
+        task.cancel()
+        return lock.withLock { answer }
+    }
+
+    func start(host: String, port: Int, requested: Int? = nil, providerSpec: String, arguments: [String] = [],
                keys: [String: String]) -> Outcome {
         let cmd: BrainLaunch.Command
         do {
@@ -175,7 +246,9 @@ public final class BrainProcess {
         p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token)
         let log = logURL
         // Owner-only log (0600): it never holds keys, but it holds what the brain said.
-        FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        // The last run's log moves to brain.1.log first, so a restart after the
+        // brain stopped keeps the error that stopped it.
+        BrainLogs.rotate(log)
         if let h = try? FileHandle(forWritingTo: log) {
             p.standardOutput = h
             p.standardError = h
@@ -188,7 +261,7 @@ public final class BrainProcess {
             return .failed("Could not start the brain (\(cmd.executable)): \(error.localizedDescription)")
         }
         process = p
-        setOwner((token, host, port))
+        setOwner((token, host, port, requested ?? port))
         spec = providerSpec
         args = arguments
         keysPrint = BrainLaunch.fingerprint(keys)

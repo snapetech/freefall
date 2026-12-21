@@ -23,8 +23,8 @@ struct SettingsView: View {
     @ObservedObject var state: AppState
     @ViewState var pane: Pane? = .general
     @StateObject var mic = MicrophonePermission()
-    @StateObject var permissions = PermissionsModel()
     @StateObject var appNotes = AppNotesModel()
+    @ViewState var reportNote: String?
     @ViewState var noteApp = ""
     @ViewState var noteText = ""
     /// The app whose notes Remove is about to delete (asks first).
@@ -44,28 +44,24 @@ struct SettingsView: View {
             }
             .navigationSplitViewColumnWidth(170)
         } detail: {
-            // The heading sits above the form, not over it: the form's scroll
-            // view starts below the heading, so rows never run beneath the
-            // heading or the transparent title bar above it.
-            VStack(spacing: 0) {
+            Group {
+                switch pane ?? .general {
+                case .general: general
+                case .models: models
+                case .safety: safety
+                case .privacy: privacy
+                case .shortcuts: shortcuts
+                case .voice: voice
+                case .about: about
+                }
+            }
+            .formStyle(.grouped)
+            .toggleStyle(CanopySwitch())
+            .safeAreaInset(edge: .top, spacing: 0) {
                 Text((pane ?? .general).rawValue).font(T.title).foregroundStyle(P.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20).padding(.top, 14)
-                Group {
-                    switch pane ?? .general {
-                    case .general: general
-                    case .models: models
-                    case .safety: safety
-                    case .privacy: privacy
-                    case .shortcuts: shortcuts
-                    case .voice: voice
-                    case .about: about
-                    }
-                }
-                .formStyle(.grouped)
-                .toggleStyle(CanopySwitch())
             }
-            .background(Color(nsColor: .controlBackgroundColor))  // the grouped form's own, up through the title bar
         }
         .tint(P.canopy)
         .frame(width: 700, height: 520)
@@ -130,7 +126,7 @@ struct SettingsView: View {
             Toggle(isOn: $state.confirmRisky) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Ask before sending, deleting, paying or entering a password")
-                    Text("Everything else runs without asking. Off: Freefall never asks.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("Off: Freefall asks only before quitting an app or closing a window or tab.").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             Stepper(value: $state.countdown, in: 1...10) {
@@ -177,21 +173,18 @@ struct SettingsView: View {
             }
             LabeledContent("Provider and model") {
                 HStack {
-                    Picker("", selection: Binding(get: { state.provider }, set: state.chooseModel)) {
+                    Picker("", selection: Binding(get: { state.provider }, set: { name in
+                        state.provider = name
+                        state.model = ModelChoice.preselectedModel(provider: name)
+                        state.brainSettingsChanged()
+                    })) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
                     }.labelsHidden().frame(width: 110)
-                    if BrainLaunch.provider(named: state.provider).fromConfigFile {
-                        Text("~/.config/freefall/config.toml").font(T.mono).foregroundStyle(P.ink2)
-                    } else {
-                        TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
-                            .onSubmit { state.brainSettingsChanged() }
-                    }
+                    TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
+                        .onSubmit { state.brainSettingsChanged() }
                 }
             }
-            if BrainLaunch.provider(named: state.provider).fromConfigFile {
-                Text("The brain's own config.toml picks the planner and any custom endpoint; no key is read from the app. Quit and reopen Freefall to pick up edits to the file.")
-                    .font(T.callout).foregroundStyle(P.ink2)
-            }
+            ModelPicksNote(provider: state.provider, model: state.model)
             ChatGPTPlanRow(state: state)
         }
     }
@@ -239,7 +232,7 @@ struct SettingsView: View {
                     }
                 }
                 if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI or Sarvam key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
@@ -281,28 +274,30 @@ struct SettingsView: View {
             memorySection
             appNotesSection
             Section(header: FormHeader("Permissions")) {
-                permissionRow("Screen Recording", permissions.screen) {
+                let granted = state.currentPermissions()
+                permissionRow("Screen Recording", granted.screenRecordingWorks) {
                     PermissionsModel.open("Privacy_ScreenCapture")
                 }
-                permissionRow("Accessibility", permissions.accessibility) {
+                permissionRow(ControlPermission.name(), granted.accessibility) {
                     PermissionsModel.open("Privacy_Accessibility")
+                }
+                if let note = ControlPermission.note() {
+                    Text(note).font(T.callout).foregroundStyle(P.ink2)
+                }
+                if let stale = InputReadiness.staleGrantNote(granted) {
+                    Text(stale).font(T.callout).foregroundStyle(P.ink2)
                 }
                 permissionRow("Microphone", mic.status == .authorized,
                               button: mic.status == .notDetermined ? "Allow" : "Open") {
                     Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
                 }
                 .disabled(mic.requesting)
-            }
-            .onAppear { refreshPermissions() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                refreshPermissions()
+                .onAppear { mic.refresh() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    mic.refresh()
+                }
             }
         }
-    }
-
-    private func refreshPermissions() {
-        permissions.refresh()
-        mic.refresh()
     }
 
     /// Running apps for the Private mode picker, keeping the saved one listed.
@@ -378,32 +373,11 @@ struct SettingsView: View {
                         Text("Voice stays on this Mac")
                         Text("Your speech is turned into text by a Whisper server on this Mac (\(BrainLaunch.Voice.localURL)), never sent to a cloud service. The text of your request still goes to the model you picked. Live mode stays off while this is on, because it streams your voice to its model. Set up the server once: the README section Voice that stays on your Mac.")
                             .font(T.callout).foregroundStyle(P.ink2)
-                    }
-                }
-                Toggle(isOn: Binding(get: { state.voiceSarvam }, set: { on in
-                    state.voiceSarvam = on
-                    state.brainSettingsChanged()
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Use Sarvam")
-                        Text("For Gujarati, Hindi and other Indian languages, also mixed with English. While you push to talk, your voice goes to Sarvam, up to 30 seconds at a time. Live mode does not use it.")
-                            .font(T.callout).foregroundStyle(P.ink2)
-                        if state.voiceKeptLocal {
-                            Text("Not used while your voice stays on this Mac.").font(T.callout).foregroundStyle(P.ink2)
-                        } else if state.voiceSarvam && !KeychainStore.has(account: BrainLaunch.Voice.sarvamKeyAccount) {
-                            Text("Needs a Sarvam key. Paste it in Settings > Models, under SARVAM_API_KEY.")
-                                .font(T.callout).foregroundStyle(P.cutaway)
+                        if let m = LocalSpeechModel.named(state.speechModel) {
+                            // The model wins over this switch, so off here does not mean Live can start.
+                            Text("\(m.name) is picked below, in Speech recognition. Live mode stays off while it is, even with this switch off.")
+                                .font(T.callout).foregroundStyle(P.ink2)
                         }
-                    }
-                }
-                .disabled(state.voiceKeptLocal)
-                if state.voiceToSarvam {
-                    Picker("Sarvam writes", selection: Binding(get: { state.voiceSarvamMixed }, set: { mixed in
-                        state.voiceSarvamMixed = mixed
-                        state.brainSettingsChanged()
-                    })) {
-                        Text("English (translated)").tag(false)
-                        Text("Mixed, as you speak").tag(true)
                     }
                 }
                 Picker("Language", selection: Binding(get: { state.voiceLanguage }, set: { code in
@@ -547,16 +521,11 @@ struct SettingsView: View {
             }
             Picker("App", selection: $noteApp) {
                 Text("Choose a running app").tag("")
-                ForEach(AppNotesModel.noteChoices(running: appNotes.choices,
-                                                  saved: appNotes.answer.appNames,
-                                                  selected: noteApp), id: \.self) { Text($0).tag($0) }
+                ForEach(appNotes.choices, id: \.self) { Text($0).tag($0) }
             }
             TextField("Note", text: $noteText, prompt: Text("One line, up to 200 characters"))
             Button("Add note") {
-                let app = noteApp, note = noteText
-                appNotes.add(app: app, note: note) { ok in
-                    if ok, noteApp == app, noteText == note { noteText = "" }
-                }
+                appNotes.add(app: noteApp, note: noteText) { ok in if ok { noteText = "" } }
             }
             .disabled(appNotes.working || noteApp.isEmpty || noteText.trimmingCharacters(in: .whitespaces).isEmpty)
             if let why = appNotes.error { Text(why).font(T.callout).foregroundStyle(.red) }
@@ -590,6 +559,13 @@ struct SettingsView: View {
                         Text("Version \(Freefall.version). Open source, model-agnostic.").font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
+            }
+            Section(header: FormHeader("Something not working?")) {
+                HStack {
+                    Button("Copy a report") { reportNote = state.pasteboard.write(state.diagnosticReport()) ? "Copied" : "Could not copy" }
+                    if let reportNote { Text(reportNote).font(T.caption).foregroundStyle(P.ink2) }
+                }
+                Text(DiagnosticReport.contents).font(T.callout).foregroundStyle(P.ink2)
             }
         }
     }

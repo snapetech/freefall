@@ -11,7 +11,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
-make appimage-linux     # Linux x86_64 only: build a local AppImage with the bundled brain
+make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (never published)
 make build-clients      # release binaries
 ```
 
@@ -40,22 +40,16 @@ headless binaries refuse it).
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+               [--max-width N]
 ```
 
-**Building for Wayland?** `make build-clients` builds the Linux client
-without PipeWire. The `--fake` example above skips real capture, so it can
-pass even when the client reports "this build has no PipeWire support".
-For Wayland capture, install the PipeWire development headers and clang
-(`libpipewire-0.3-dev` and `clang` on Ubuntu), then run from the repo root:
-
-```sh
-cargo build --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
-```
-
-`make appimage-linux` enables PipeWire by default and writes
-`.scratch/appimage/Freefall-x86_64.AppImage` locally. The prebuilt Linux
-preview on [Releases](https://github.com/walidboulanouar/freefall/releases)
-is named `Freefall-linux-x86_64.AppImage`.
+Screenshots are scaled down by a whole factor to at most 1920 px wide.
+`--max-width N` (320 to 7680) sets another cap. A vision model on this
+computer (Ollama, LM Studio, vLLM) can take over a minute to read a 1920 px
+screenshot on a small GPU or the CPU; `--max-width 1280` sends 960 px on a
+1920-wide screen and answers much sooner (public #1225). The brain gives a
+model server on this computer up to 300 s per read, and a timeout with one
+names this flag.
 
 | Part | X11 | Wayland |
 |---|---|---|
@@ -72,6 +66,16 @@ Portal calls time out (10 s for a call, 120 s for a dialog answer).
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
 or reports an empty size, Freefall uses the frame dimensions.
+The capture links only to the portal's own stream: by its `pipewire-serial`
+(ScreenCast v6), or, from an older portal, by the node id that session
+returned, and only when the portal's PipeWire remote lists that node. If it
+does not, capture is refused; it never falls back to another node, such as
+a camera.
+Frames come as 32-bit RGB in shared memory or, for compositors that share
+only DMA-BUFs and require a modifier (niri), as linear DMA-BUFs, which the
+CPU reads directly. Tiled DMA-BUF layouts are not offered. If the compositor
+and Freefall find no format in common, PipeWire's error ("no more input
+formats") stops capture at once instead of after the 5 seconds.
 
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
@@ -94,6 +98,45 @@ What has run where:
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in
 the client, the brain or its metadata.
+
+Hosted services (public #1250): the brain the AppImage or the Windows client
+starts by itself keeps the shell's keys but runs with `serve
+--only-named-hosted`, so the safety check and speech-to-text use a hosted
+model only when you named one (`decider` / `stt` in the config file,
+`FREEFALL_DECIDER` / `FREEFALL_STT`, `--decider` / `--stt`). Both
+clients print at the start of every run which hosted services the brain sends
+the screen, text or audio to, from its `session.created`; a job an older brain
+does not report is printed as "an unknown service". `Freefall.AppImage brain`
+and `freefall-brain.cmd` run by hand do not add the flag.
+
+Consent before the first frame: a run without `--text` connects, prints
+"connected, no screen sent" and exits. It sends no frame, and the client
+builds no screen or input backend for it (on Wayland no screen-share dialog).
+A real run with `--text` names those hosted services, and the brain itself
+when `--brain` is on another machine, then waits for Enter before its first
+frame (`--yes` accepts without asking; no terminal and no `--yes` sends no
+frame). What is shared and how to stop is printed after the yes. The yes is
+kept per recipient in `~/.freefall/client-consent.json`
+(`%USERPROFILE%\.freefall` on Windows), and a run that names a service not
+accepted yet asks again, as the Mac app's disclosure does. `--fake` runs send
+the fixture frame and do not ask.
+
+Owner proof: a launcher that starts the brain (AppRun, `freefall.cmd`, the
+Windows client's own start) gives it a fresh 32-byte token in
+`FREEFALL_OWNER_TOKEN`, and the client the same token with
+`FREEFALL_OWNER_BRAIN` naming that brain's URL. The client proves the token
+with HMAC-SHA256 over a fresh nonce in `session.create` and stops with "brain
+not verified" before any frame unless the brain proves it back in
+`session.created` (the Mac app's handshake, `core/src/owner.rs`). A brain the
+launch did not start is used but named: "brain not verified: this launch did
+not start the brain". The Windows client starts its brain on the next free
+port when another program (not a Freefall brain) holds the asked one.
+`FREEFALL_OWNER_BRAIN` names the brain the token is for, so a token in the
+environment is never offered to a brain at another address. Until the proof
+matches, the client acts on nothing the brain sends. A brain started with a
+token serves only the Freefall that started it, so a second launch while it
+runs (a second AppImage, Start menu entry or terminal run) is refused: the
+client says another Freefall is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.

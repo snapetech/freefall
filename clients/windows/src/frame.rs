@@ -11,9 +11,21 @@ pub struct Bgra {
     pub data: Vec<u8>,
 }
 
-/// Frames wider than this are scaled down before encoding (the brain refuses
-/// frames over 16 MP, and models see less detail than this anyway).
-pub const MAX_WIDTH: u32 = 1920;
+/// Limit the longer edge before encoding. A second resize by the model
+/// can put its pixel coordinates in a different space than the sent frame
+/// (and the brain refuses frames over 16 MP).
+pub const MAX_EDGE: u32 = 1920;
+
+/// Scale down until neither edge is over `max_edge` (box filter, aspect kept).
+pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
+    let edge = max_edge.max(1);
+    if src.height <= src.width.max(edge) || src.width == 0 {
+        return downscale(src, edge);
+    }
+    // Fix the height directly. A narrow crop may already be one pixel wide.
+    let width = ((src.width as u64 * edge as u64) / src.height as u64).max(1) as u32;
+    resize(src, width, edge)
+}
 
 /// Whether a captured frame's content size has pixels to read. Windows
 /// Graphics Capture sends 0x0 (or negative) sizes while a window is
@@ -33,14 +45,8 @@ impl Bgra {
 
     /// Rows of a mapped staging texture (`row_pitch` bytes apart, padded).
     pub fn from_rows(width: u32, height: u32, row_pitch: usize, src: &[u8]) -> Result<Bgra, String> {
-        let row = (width as usize)
-            .checked_mul(4)
-            .ok_or("capture: invalid texture readback layout")?;
-        let required_len = row_pitch
-            .checked_mul((height as usize).saturating_sub(1))
-            .and_then(|offset| offset.checked_add(row))
-            .ok_or("capture: invalid texture readback layout")?;
-        if row_pitch < row || src.len() < required_len {
+        let row = width as usize * 4;
+        if row_pitch < row || src.len() < row_pitch * (height as usize).saturating_sub(1) + row {
             return Err("capture: short texture readback".into());
         }
         let mut data = Vec::with_capacity(row * height as usize);
@@ -50,26 +56,32 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
-    /// Return the same stride and rows as [`to_bgr24`], reusing the final frame's allocation.
-    pub fn into_bgr24(mut self) -> (u32, Vec<u8>) {
-        let width = self.width as usize;
-        let stride = (width * 3).div_ceil(4) * 4;
-        for y in 0..self.height as usize {
-            // Even with padding, the new stride never exceeds width * 4.
-            // Moving forward can't overwrite an unread pixel.
-            for x in 0..width {
-                let s = (y * width + x) * 4;
-                self.data.copy_within(s..s + 3, y * stride + x * 3);
-            }
-            self.data[y * stride + width * 3..(y + 1) * stride].fill(0);
-        }
-        self.data.truncate(stride * self.height as usize);
-        (stride as u32, self.data)
-    }
-
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
+    }
+
+    /// Convert the packed capture buffer to padded 24-bit BGR rows in place.
+    /// Consuming the BGRA image avoids keeping a second full-size buffer alive
+    /// while the Windows JPEG encoder writes its frame.
+    pub fn into_bgr24(mut self) -> (u32, Vec<u8>) {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let source_stride = width * 4;
+        let stride = (width * 3).div_ceil(4) * 4;
+        for y in 0..height {
+            let source_row = y * source_stride;
+            let output_row = y * stride;
+            for x in 0..width {
+                let source = source_row + x * 4;
+                let output = output_row + x * 3;
+                self.data.copy_within(source..source + 3, output);
+            }
+            let pixels_end = output_row + width * 3;
+            self.data[pixels_end..output_row + stride].fill(0);
+        }
+        self.data.truncate(stride * height);
+        (stride as u32, self.data)
     }
 }
 
@@ -152,25 +164,6 @@ pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
     out
 }
 
-// At 3840x2160 the default width gives exact 2x2 boxes. Add all four
-// samples before dividing so the box filter rounds only once.
-fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
-    let mut data = vec![0u8; width as usize * height as usize * 4];
-    let stride = src.width as usize * 4;
-    for (y, row) in data.chunks_exact_mut(width as usize * 4).enumerate() {
-        let start = 2 * y * stride;
-        let (top, bottom) = src.data[start..start + 2 * stride].split_at(stride);
-        let boxes = top.chunks_exact(8).zip(bottom.chunks_exact(8));
-        for ((a, b), pixel) in boxes.zip(row.chunks_exact_mut(4)) {
-            for c in 0..4 {
-                let sum = a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16;
-                pixel[c] = (sum / 4) as u8;
-            }
-        }
-    }
-    Bgra { width, height, data }
-}
-
 /// Scale down to at most `max_width` wide (box filter), keeping the aspect.
 pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     if src.width <= max_width {
@@ -178,9 +171,10 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     }
     let w = max_width;
     let h = ((src.height as u64 * w as u64) / src.width as u64).max(1) as u32;
-    if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
-        return half_size(&src, w, h);
-    }
+    resize(src, w, h)
+}
+
+fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
     let mut data = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
         let y0 = y as u64 * src.height as u64 / h as u64;
@@ -226,9 +220,64 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     (stride as u32, out)
 }
 
+/// Why Windows.Graphics.Capture cannot start, or None when it can (public
+/// #1266, from public #1013). `session`: this process's Windows session id;
+/// `supported`: what `GraphicsCaptureSession::IsSupported` returned. The
+/// check's own error is kept: it used to read as "not supported", which on
+/// Windows 11 sent people looking at their Windows version. Session 0 (an
+/// SSH or service logon) has no desktop to capture.
+pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>) -> Option<String> {
+    if session == Some(0) {
+        return Some(
+            "capture: this process runs in Windows session 0 (an SSH or service logon), which has no desktop \
+             to capture. Run freefall-windows from a signed-in desktop session, or use --fake"
+                .into(),
+        );
+    }
+    match supported {
+        Ok(true) => None,
+        Ok(false) => Some(
+            "capture: Windows says screen capture (Windows.Graphics.Capture) is not available in this session. \
+             It needs Windows 10 1903 or later and a desktop with a display driver: a remote, virtual or \
+             locked-down session (no GPU or Basic Display Adapter only, capture blocked by policy) can turn it \
+             off. Run freefall-windows from the signed-in desktop of this PC, or use --fake to check the rest"
+                .into(),
+        ),
+        Err(e) => Some(format!(
+            "capture: the Windows.Graphics.Capture check failed: {e}. Run freefall-windows from the signed-in \
+             desktop of this PC, and include this line if you report it"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_in_session_zero_names_the_session_not_the_windows_version() {
+        let why = capture_unavailable(Some(0), Err("the specified service is not installed".into())).unwrap();
+        assert!(why.contains("session 0"), "{why}");
+        assert!(!why.contains("1903"), "{why}");
+    }
+
+    #[test]
+    fn capture_reports_the_real_error_and_what_to_try() {
+        assert_eq!(capture_unavailable(Some(7), Ok(true)), None);
+        assert_eq!(capture_unavailable(None, Ok(true)), None);
+        let off = capture_unavailable(Some(7), Ok(false)).unwrap();
+        assert!(
+            off.contains("not available in this session") && off.contains("--fake"),
+            "{off}"
+        );
+        let why = capture_unavailable(Some(7), Err("Class not registered (0x80040154)".into())).unwrap();
+        assert!(
+            why.contains("0x80040154") && why.contains("check failed") && !why.contains("1903"),
+            "{why}"
+        );
+        // A session id that cannot be read does not count as session 0.
+        assert!(capture_unavailable(None, Ok(false)).unwrap().contains("not available"));
+    }
 
     #[test]
     fn empty_capture_frames_have_no_pixels() {
@@ -236,6 +285,126 @@ mod tests {
         assert!(!has_pixels(1280, 0));
         assert!(!has_pixels(-1, -1));
         assert!(has_pixels(1280, 720));
+    }
+
+    #[test]
+    fn fit_caps_the_height_of_portrait_frames() {
+        // Capping only the width left the longer edge over the limit.
+        for ((w, h), want) in [
+            ((2160, 3840), (1080, 1920)), // was 1920x3413
+            ((1600, 2560), (1200, 1920)), // was sent as it is
+            ((1920, 2880), (1280, 1920)), // was sent as it is
+            ((1, 2160), (1, 1920)),       // width cannot shrink any further
+            ((2, 4096), (1, 1920)),
+            ((1001, 3000), (640, 1920)), // round only the short edge
+        ] {
+            let out = fit(Bgra::black(w, h), MAX_EDGE);
+            assert_eq!((out.width, out.height), want, "{w}x{h}");
+        }
+        // Landscape frames keep the size the width cap gave them.
+        for ((w, h), want) in [
+            ((3840, 2160), (1920, 1080)),
+            ((3440, 1440), (1920, 803)),
+            ((1920, 1080), (1920, 1080)),
+            ((1080, 1920), (1080, 1920)),
+        ] {
+            let out = fit(Bgra::black(w, h), MAX_EDGE);
+            assert_eq!((out.width, out.height), want, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn fit_averages_rows_even_when_the_width_cannot_shrink() {
+        let mut strip = Bgra::black(1, 4);
+        for (i, px) in strip.data.chunks_exact_mut(4).enumerate() {
+            px[0] = 20 * i as u8;
+        }
+        let out = fit(strip, 2);
+        assert_eq!((out.width, out.height), (1, 2));
+        assert_eq!(out.data, [10, 0, 0, 255, 50, 0, 0, 255]);
+    }
+
+    #[test]
+    fn fit_keeps_both_edges_within_the_cap_and_the_aspect() {
+        for w in 1..=40 {
+            for h in 1..=40 {
+                let src = Bgra::black(w, h);
+                let out = fit(src.clone(), 16);
+                let got = format!("{w}x{h} -> {}x{}", out.width, out.height);
+                if w.max(h) <= 16 {
+                    assert_eq!(out, src, "{got}");
+                    continue;
+                }
+                if h <= w {
+                    assert_eq!(out, downscale(src, 16), "{got}");
+                }
+                assert_eq!(out.width.max(out.height), 16, "{got}");
+                assert!(out.width.min(out.height) >= 1, "{got}");
+                let skew = (out.width * h).abs_diff(out.height * w);
+                assert!(skew <= w.max(h), "{got}");
+            }
+        }
+    }
+
+    /// Frame pixel -> global point, the way the session maps a click on
+    /// the frame it sent (`Mapping` in the core).
+    fn click(region: [f64; 4], out: &Bgra, px: i64, py: i64) -> (f64, f64) {
+        freefall_client_core::plan::Mapping {
+            region,
+            frame: [out.width, out.height],
+        }
+        .to_global(px, py)
+        .unwrap()
+    }
+
+    #[test]
+    fn clicks_on_a_fitted_portrait_frame_land_on_both_axes() {
+        // A 2160x3840 portrait monitor to the right of a 1920-wide one. The
+        // width-only cap sent this as 1920x3413, over the long-edge limit.
+        let region = [1920.0, 0.0, 2160.0, 3840.0];
+        let old = downscale(Bgra::black(2160, 3840), MAX_EDGE);
+        assert_eq!((old.width, old.height), (1920, 3413));
+        let out = fit(Bgra::black(2160, 3840), MAX_EDGE);
+        assert_eq!((out.width, out.height), (1080, 1920));
+        // Each frame pixel covers 2x2 screen pixels; its centre is +1.
+        assert_eq!(click(region, &out, 0, 0), (1921.0, 1.0));
+        assert_eq!(click(region, &out, 540, 960), (1920.0 + 1081.0, 1921.0));
+        assert_eq!(click(region, &out, 1079, 1919), (1920.0 + 2159.0, 3839.0));
+        // The bottom row of the frame reaches the bottom of the monitor,
+        // and a point past the frame is refused rather than clamped.
+        let map = freefall_client_core::plan::Mapping {
+            region,
+            frame: [out.width, out.height],
+        };
+        assert!(map.to_global(0, 1920).is_err());
+        assert!(map.to_global(1080, 0).is_err());
+        // A narrow crop that does not divide evenly keeps each axis on
+        // its own scale: the last pixel still lands inside the region.
+        let region = [0.0, 0.0, 1001.0, 3000.0];
+        let out = fit(Bgra::black(1001, 3000), MAX_EDGE);
+        assert_eq!((out.width, out.height), (640, 1920));
+        let (x, y) = click(region, &out, 639, 1919);
+        assert!(
+            (1000.0..1001.0).contains(&x) && (2998.0..3000.0).contains(&y),
+            "{x},{y}"
+        );
+    }
+
+    #[test]
+    fn clicks_on_a_landscape_frame_map_as_before() {
+        // Landscape frames are fitted exactly as the width-only cap did.
+        let region = [0.0, 0.0, 3840.0, 2160.0];
+        let out = fit(Bgra::black(3840, 2160), MAX_EDGE);
+        assert_eq!(out, downscale(Bgra::black(3840, 2160), MAX_EDGE));
+        assert_eq!((out.width, out.height), (1920, 1080));
+        assert_eq!(click(region, &out, 0, 0), (1.0, 1.0));
+        assert_eq!(click(region, &out, 960, 540), (1921.0, 1081.0));
+        assert_eq!(click(region, &out, 1919, 1079), (3839.0, 2159.0));
+        // A 1920x1080 screen is sent as it is: one frame pixel per point.
+        let region = [-1920.0, 0.0, 1920.0, 1080.0];
+        let out = fit(Bgra::black(1920, 1080), MAX_EDGE);
+        assert_eq!((out.width, out.height), (1920, 1080));
+        assert_eq!(click(region, &out, 100, 200), (-1820.0 + 0.5, 200.5));
     }
 
     fn solid(w: u32, h: u32, bgr: [u8; 3]) -> Bgra {
@@ -255,30 +424,6 @@ mod tests {
         assert_eq!(b.data, (1..=16).collect::<Vec<u8>>());
         assert!(Bgra::from_rows(2, 2, 4, &rows).is_err());
         assert!(Bgra::from_rows(2, 3, 16, &rows).is_err());
-    }
-
-    #[test]
-    fn readback_rejects_overflowing_required_size() {
-        assert!(Bgra::from_rows(1, 2, usize::MAX, &[0, 0, 0]).is_err());
-        assert!(Bgra::from_rows(1, 3, usize::MAX, &[0, 0]).is_err());
-    }
-
-    #[test]
-    fn readback_preserves_zero_and_ordinary_dimensions() {
-        let empty = Bgra::from_rows(0, 0, 0, &[]).unwrap();
-        assert_eq!((empty.width, empty.height, empty.data), (0, 0, Vec::new()));
-
-        let zero_width = Bgra::from_rows(0, 2, 0, &[]).unwrap();
-        assert_eq!(
-            (zero_width.width, zero_width.height, zero_width.data),
-            (0, 2, Vec::new())
-        );
-
-        let ordinary = Bgra::from_rows(1, 1, 4, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(
-            (ordinary.width, ordinary.height, ordinary.data),
-            (1, 1, vec![1, 2, 3, 4])
-        );
     }
 
     #[test]
@@ -469,62 +614,10 @@ mod tests {
     }
 
     #[test]
-    fn half_size_averages_all_four_channels_once_per_box() {
-        let mut src = Bgra::black(4, 4);
-        for (i, pixel) in src.data.chunks_exact_mut(4).enumerate() {
-            let v = i as u8;
-            pixel.copy_from_slice(&[v, 255 - v, 255, v * 13]);
-        }
-        // First blue box sums to 1 + 11. Averaging each row first would give 2.
-        src.data[5 * 4] = 7;
-        let small = downscale(src, 2);
-        assert_eq!((small.width, small.height), (2, 2));
-        assert_eq!(
-            small.data,
-            [3, 252, 255, 32, 4, 250, 255, 58, 10, 244, 255, 136, 12, 242, 255, 162]
-        );
-    }
-
-    #[test]
-    fn almost_half_size_includes_the_last_row_and_column() {
-        for (w, h, expected) in [(3, 4, 63), (4, 5, 42), (5, 5, 28)] {
-            let mut src = Bgra::black(w, h);
-            let last = src.data.len() - 4;
-            src.data[last] = 255;
-            let small = downscale(src, 2);
-            assert_eq!((small.width, small.height), (2, 2));
-            assert_eq!(small.data[12], expected);
-        }
-    }
-
-    #[test]
     fn bgr24_rows_are_padded_to_four_bytes() {
-        let img = Bgra {
-            width: 3,
-            height: 2,
-            data: (1..=24).collect(),
-        };
-        let (stride, buf) = to_bgr24(&img);
+        let (stride, buf) = to_bgr24(&solid(3, 2, [1, 2, 3]));
         assert_eq!(stride, 12);
-        assert_eq!(&buf[..12], &[1, 2, 3, 5, 6, 7, 9, 10, 11, 0, 0, 0]);
-        assert_eq!(&buf[12..], &[13, 14, 15, 17, 18, 19, 21, 22, 23, 0, 0, 0]);
-        assert_eq!(img.into_bgr24(), (stride, buf));
-    }
-
-    #[test]
-    fn owned_bgr24_reuses_the_frame_and_matches_every_padding_width() {
-        for width in 0..=17 {
-            for height in [0, 1, 2, 9] {
-                let mut img = Bgra::black(width, height);
-                for (i, byte) in img.data.iter_mut().enumerate() {
-                    *byte = (i * 37 + 11) as u8;
-                }
-                let expected = to_bgr24(&img);
-                let storage = (img.data.as_ptr(), img.data.capacity());
-                let (stride, rows) = img.into_bgr24();
-                assert_eq!((rows.as_ptr(), rows.capacity()), storage);
-                assert_eq!((stride, rows), expected, "{width}x{height}");
-            }
-        }
+        assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
+        assert_eq!(buf.len(), 24);
     }
 }

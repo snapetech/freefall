@@ -718,6 +718,33 @@ def test_live_mode_is_refused_while_voice_stays_on_the_mac():
 
     sent = asyncio.run(run())
     assert sent[-1]["type"] == "live.state" and sent[-1]["data"]["on"] is False
+    assert "Voice stays on this Mac is on" in sent[-1]["data"]["error"]
+
+
+def test_live_refusal_names_the_speech_model_in_use():
+    """#1237: with a speech model on this Mac the "Voice stays on this Mac"
+    switch can be off, so the refusal names the model instead."""
+    from freefall.server.session import Session
+
+    class WS:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, msg):
+            self.sent.append(json.loads(msg))
+
+    async def run():
+        ws = WS()
+        s = Session(Config(stt="whisper:small", live_provider="gemini-live:gemini-4-live"), ws=ws)
+        with pytest.raises(ValueError):
+            await s.live_start()
+        assert s.live is None
+        return ws.sent
+
+    last = asyncio.run(run())[-1]
+    assert last["type"] == "live.state" and last["data"]["on"] is False
+    assert "whisper:small" in last["data"]["error"]
+    assert "Voice stays on this Mac" not in last["data"]["error"]
 
 
 def test_instant_commands_never_open_live_while_voice_stays_local():

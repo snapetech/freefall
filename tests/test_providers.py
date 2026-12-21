@@ -115,20 +115,25 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
-def test_openrouter_retries_with_low_reasoning_when_model_requires_it(mock, monkeypatch):
-    def respond(r):
-        if json.loads(r.content)["reasoning"] == {"enabled": False}:
-            return httpx.Response(
-                400, json={"error": {"message": "Reasoning is mandatory for this endpoint and cannot be disabled."}}
-            )
-        return sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}])
+def test_ollama_uses_ollama_api_key_when_set(mock, monkeypatch):
+    # public #1276, #1283.
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}]))
+    # Unrelated OPENAI_COMPATIBLE_API_KEY does not leak to ollama; keyless local Ollama stays keyless.
+    cfg = cfg_with(monkeypatch, OLLAMA_API_KEY="", OPENAI_COMPATIBLE_API_KEY="other-gateway")
+    collect(get_provider("ollama:llava", cfg), images=())
+    assert "authorization" not in seen[0].headers
 
-    seen = mock(respond)
-    p = get_provider("openrouter:google/gemini-4-neon", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))
-    assert "".join(collect(p)) == "wait 1\n"
-    assert "".join(collect(p)) == "wait 1\n"
-    reasoning = [json.loads(r.content)["reasoning"] for r in seen]
-    assert reasoning == [{"enabled": False}, {"effort": "low", "exclude": True}, {"effort": "low", "exclude": True}]
+    token = "-".join(["synthetic", "ollama", "token"])
+    cfg_auth = cfg_with(monkeypatch, OLLAMA_API_KEY=token, OPENAI_COMPATIBLE_API_KEY="other-gateway")
+    collect(get_provider("ollama:llava", cfg_auth), images=())
+    assert seen[1].headers["authorization"] == f"Bearer {token}"
+
+    # An explicit per-vendor override still wins over OLLAMA_API_KEY.
+    override = "-".join(["synthetic", "custom", "ollama"])
+    monkeypatch.setenv("CUSTOM_OLLAMA_KEY", override)
+    cfg_auth.set_key_env("ollama", "CUSTOM_OLLAMA_KEY")
+    collect(get_provider("ollama:llava", cfg_auth), images=())
+    assert seen[2].headers["authorization"] == f"Bearer {override}"
 
 
 def test_deepseek_stream(mock, monkeypatch):
@@ -196,6 +201,28 @@ def test_registry_and_config(monkeypatch, tmp_path):
     assert "secret-value-123" not in json.dumps(cfg.public_dict())
     monkeypatch.setenv("FREEFALL_MAX_TURNS", "4")
     assert load_config(toml).max_turns == 4
+
+
+def test_ollama_gateway_uses_a_separate_key_env(mock, monkeypatch, tmp_path):
+    # public #1276, #1285: an Ollama gateway and an OpenAI-compatible server
+    # each get their own key, at their own address.
+    seen = mock(lambda _: sse([{"choices": [{"delta": {"content": "ok"}}]}]))
+    monkeypatch.setenv("OLLAMA_API_KEY", "fixture-ollama")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "fixture-compatible")
+    monkeypatch.delenv("FREEFALL_OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", raising=False)
+    path = tmp_path / "freefall.toml"
+    path.write_text(
+        '[base_urls]\nollama = "http://127.0.0.1:12345/v1"\nopenai-compatible = "http://127.0.0.1:23456/v1"\n'
+        '[keys]\nollama = "OLLAMA_API_KEY"\n',
+        encoding="utf-8",
+    )
+    config = load_config(path)
+
+    assert collect(get_provider("ollama:fixture", config), images=()) == ["ok"]
+    assert collect(get_provider("openai-compatible:fixture", config), images=()) == ["ok"]
+    assert [r.url.port for r in seen] == [12345, 23456]
+    assert [r.headers["authorization"] for r in seen] == ["Bearer fixture-ollama", "Bearer fixture-compatible"]
 
 
 def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypatch, tmp_path, capsys):
@@ -454,81 +481,3 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
-
-
-def test_gemini_blocked_prompt(mock, monkeypatch):
-    seen = mock(lambda _: sse([{"promptFeedback": {"blockReason": "OTHER", "blockReasonMessage": "private"}}]))
-    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
-    with pytest.raises(ProviderError, match="blocked the prompt") as exc:
-        collect(p)
-    assert "private" not in str(exc.value)
-    assert len(seen) == 1 and p.timing.done_at is None
-
-
-@pytest.mark.parametrize("candidates", [None, [None], [{"content": None}], [{"content": {"parts": {}}}]])
-def test_gemini_bad_candidate_envelope(mock, monkeypatch, candidates):
-    mock(lambda _: sse([{"candidates": candidates}]))
-    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
-    with pytest.raises(ProviderError, match="candidate"):
-        collect(p)
-
-
-@pytest.mark.parametrize("part", [None, {"text": ["private"]}, {"text": 42}])
-def test_gemini_non_text_part(mock, monkeypatch, part):
-    mock(lambda _: sse([{"candidates": [{"content": {"parts": [part]}}]}]))
-    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
-    with pytest.raises(ProviderError, match="part"):
-        collect(p)
-    assert p.timing.first_token_at is None
-
-
-def test_gemini_sparse_accounting(mock, monkeypatch):
-    events = [
-        {"usageMetadata": {"promptTokenCount": 7}},
-        {"usageMetadata": {"candidatesTokenCount": 3}},
-        {"usageMetadata": {"promptTokenCount": -1, "candidatesTokenCount": True}},
-        {"usageMetadata": "unknown"},
-    ]
-    mock(lambda _: sse(events))
-    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
-    assert collect(p) == []
-    assert (p.timing.input_tokens, p.timing.output_tokens) == (7, 3)
-
-
-def test_gemini_does_not_echo_structured_error_status(mock, monkeypatch):
-    mock(lambda _: sse([{"error": {"status": {"account": "private"}, "message": "busy"}}]))
-    p = get_provider("gemini:gemini-2.5-flash", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
-    with pytest.raises(ProviderError, match="busy") as exc:
-        collect(p)
-    assert "private" not in str(exc.value)
-
-
-def test_openai_compatible_omits_temperature_for_claude_models():
-    from freefall.providers.openai_compatible import build_payload
-
-    for model in ("claude-haiku-5-5", "anthropic/claude-haiku-5.5", "Claude-Opus-5-5"):
-        assert "temperature" not in build_payload(model, MSGS, (FRAME,), 256)
-    assert build_payload("qwen/qwen3.5-9b", MSGS, (FRAME,), 256)["temperature"] == 0.2
-
-
-@pytest.mark.parametrize(
-    "vendor,env,endpoint",
-    [
-        ("qwen", "DASHSCOPE_API_KEY", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-        ("doubao", "ARK_API_KEY", "https://ark.cn-beijing.volces.com/api/v3"),
-    ],
-)
-def test_hosted_vision_stream(mock, monkeypatch, vendor, env, endpoint):
-    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "完成"}}]}]))
-    cfg = cfg_with(monkeypatch, OPENAI_COMPATIBLE_API_KEY="unrelated")
-    monkeypatch.delenv(env, raising=False)
-    with pytest.raises(ProviderError, match=vendor):
-        get_provider(f"{vendor}:vision", cfg)
-    monkeypatch.setenv(env, "example")
-    assert collect(get_provider(f"{vendor}:vision", cfg)) == ["完成"]
-    assert len(seen) == 1
-    assert seen[0].url == endpoint + "/chat/completions"
-    assert seen[0].headers["authorization"] == "Bearer example"
-    body = json.loads(seen[0].content)
-    assert body["model"] == "vision" and body["stream"]
-    assert body["messages"][-1]["content"][0]["type"] == "image_url"

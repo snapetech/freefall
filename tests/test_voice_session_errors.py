@@ -66,7 +66,7 @@ def test_on_device_failure_hides_model_details_but_keeps_setup_advice(session):
         session.emit.reset_mock()
         with patch.object(local_speech, "_run", side_effect=failure):
             asyncio.run(session.listen(SPEECH))
-        session.emit.assert_awaited_once_with("error", code="audio", message=message)
+        session.emit.assert_awaited_once_with("error", code="audio", message=message, speech_fallback=True)
 
 
 def test_local_whisper_connection_error_does_not_show_the_address(session, monkeypatch):
@@ -81,7 +81,9 @@ def test_local_whisper_connection_error_does_not_show_the_address(session, monke
     )
     asyncio.run(session.listen(SPEECH))
     # #544: names the missing local server (port public #628), still without the address.
-    session.emit.assert_awaited_once_with("error", code="audio", message="No local Whisper server. See Settings.")
+    session.emit.assert_awaited_once_with(
+        "error", code="audio", message="No local Whisper server. See Settings.", speech_fallback=True
+    )
 
 
 @pytest.mark.parametrize(

@@ -41,7 +41,9 @@ pub enum PlannedEvent {
     MouseUp {
         button: Button,
     },
-    /// Wheel lines, positive up and left.
+    /// Wheel lines, positive up and left (CGEvent's sign, as the macOS
+    /// client and the Python planner): `plan` turns the protocol's screenshot
+    /// pixels (DY > 0 down, DX > 0 right) into these with [`scroll_lines`].
     Scroll {
         dx: i64,
         dy: i64,
@@ -178,11 +180,18 @@ impl Held {
     }
 }
 
-/// The Python planner uses 40 screenshot pixels per wheel line. Page
-/// movement has the opposite sign and even a small scroll moves one line.
-fn scroll_lines(pixels: i64) -> i64 {
-    // Match Python's round() at half lines so both planners scroll the same distance.
-    let lines = (pixels as f64 / 40.0).round_ties_even() as i64;
+/// Screenshot pixels per scroll line: the macOS client's
+/// `EventPlan.scrollPxPerLine` and the Python planner's `SCROLL_PX_PER_LINE`.
+pub const SCROLL_PX_PER_LINE: i64 = 40;
+/// Lines per wheel notch (detent): the brain's `NOTCH_PX` of 120 px is three
+/// lines of 40 px, and Windows and the X11 toolkits scroll three lines a notch.
+pub const LINES_PER_NOTCH: i64 = 3;
+
+/// Wheel lines for a scroll of `pixels` screenshot pixels, the planners' rule:
+/// `-round(pixels / 40)` with Python's half-to-even rounding, and one line the
+/// right way for any small non-zero distance. Positive lines move up or left.
+pub fn scroll_lines(pixels: i64) -> i64 {
+    let lines = (pixels as f64 / SCROLL_PX_PER_LINE as f64).round_ties_even() as i64;
     if lines == 0 { -pixels.signum() } else { -lines }
 }
 
@@ -274,9 +283,11 @@ mod tests {
     }
 
     #[test]
-    fn scroll_uses_signed_lines_independent_of_frame_scale() {
+    fn scroll_pixels_become_signed_lines_like_the_other_planners() {
+        // Public #322: the protocol's DX/DY are screenshot pixels (DY > 0
+        // down), and every client wants wheel lines, positive up and left.
         for (dx, dy, lines_x, lines_y) in [
-            (0, 360, 0, -9), // "scroll down"
+            (0, 360, 0, -9), // "scroll down": three notches of 120 px
             (120, -5, -3, 1),
             (-1, 0, 1, 0),
             (59, -60, -1, 2),
@@ -294,6 +305,8 @@ mod tests {
                 ]
             );
         }
+        // The frame scale does not change the distance: lines, not pixels.
+        assert_eq!(scroll_lines(0), 0);
         assert!(scroll_lines(i64::MIN) > 0);
         assert!(scroll_lines(i64::MAX) < 0);
     }

@@ -80,7 +80,7 @@ def test_no_local_whisper_server_fits_and_logs_the_detail(offline, monkeypatch, 
     port = _closed_port()
     monkeypatch.setenv("FREEFALL_WHISPER_LOCAL_BASE_URL", f"http://127.0.0.1:{port}/v1")
     err, last_error = _listen(Config(stt="whisper-local", provider="fake:scripted", decider="local"), monkeypatch)
-    assert err == {"code": "audio", "message": "No local Whisper server. See Settings."}
+    assert err == {"code": "audio", "message": "No local Whisper server. See Settings.", "speech_fallback": True}
     assert len(err["message"]) <= LIMIT
     # The detail is in brain.log (stderr) and last_error, not in the overlay.
     log = capsys.readouterr().err

@@ -16,7 +16,8 @@ public struct SessionConfig {
     public var targetApp: String?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
-    /// Ask before sending, deleting, paying or entering credentials. Off: never ask.
+    /// Ask before sending, deleting, paying or entering credentials. Off: ask
+    /// only before quitting an app or closing a window or tab.
     public var confirmations = true
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
@@ -47,10 +48,19 @@ public struct SessionConfig {
     public var takeoverTolerance: PointerTolerance { pointerTolerance.effective(for: mode) }
     /// Live mode: play the agent's voice (brain -> client PCM). Off for freefall-client.
     public var speakLive = false
+    /// This client streams the microphone (the app). The command-line client
+    /// streams none, so its overlay never shows Listening: Live sees the
+    /// screen there but hears nothing (public #1182).
+    public var sendsMicrophone = true
     /// Spoken `say` lines (Settings > Voice). nil = silent (freefall-client default).
     public var speech: SpeechSettings?
     /// The OpenAI key for the optional cloud voice, read only when it is picked.
     public var speechKey: () -> String? = { nil }
+    /// Push to talk's last speech path (OnDeviceSpeech.swift): nil = none
+    /// (freefall-client). The app passes Apple's on-device recognizer.
+    public var onDeviceSpeech: OnDeviceRecognizer?
+    /// The language Apple's on-device speech listens for.
+    public var speechLocale: Locale = .current
     /// Install the listen-only takeover tap. Drive always installs it; only
     /// the app's `--self-test` (a dry run) turns it off, so the test never
     /// asks for Input Monitoring.
@@ -160,6 +170,10 @@ public final class ClientSession {
     let work = DispatchQueue(label: "freefall.exec")
     let axWork = DispatchQueue(label: "freefall.ax")
     public private(set) var live: LiveState?
+    /// Whether the app's microphone is capturing right now (push to talk
+    /// held, or Live on). The app owns the microphone, so it answers; nil
+    /// counts Live alone. Read on the main thread, where brain events land.
+    public var microphoneOpen: (() -> Bool)?
     lazy var voice = VoicePlayer()
     var lastState: ClientState?
     var lastFocus: (role: String, title: String, context: String)?
@@ -391,7 +405,10 @@ public final class ClientSession {
     /// last one it has.
     func newCapturer() -> ScreenCapturer {
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
-            DispatchQueue.main.async { self?.sendFrame(f) }
+            DispatchQueue.main.async {
+                self?.noteScreenFrame()
+                self?.sendFrame(f)
+            }
         }
         c.seq = max(c.seq, lastFrameSeq)
         return c
@@ -504,13 +521,79 @@ public final class ClientSession {
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
         guard mayTalk else { return }
+        talk.keep(chunk)
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+    }
+
+    /// This push to talk's audio, kept on this Mac only for the on-device
+    /// fallback; replaced by the next push to talk. The microphone's thread
+    /// appends while the main thread starts, ends and takes it: one lock.
+    final class TalkAudio: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pcm = Data()
+        private var keeping = false
+
+        func begin(keeping on: Bool) { lock.withLock { pcm = Data(); keeping = on } }
+        func end() { lock.withLock { keeping = false } }
+        func keep(_ chunk: Data) {
+            lock.withLock {
+                if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
+            }
+        }
+        /// The recording, emptied: used once.
+        func take() -> Data { lock.withLock { defer { pcm = Data() }; return pcm } }
+        var copy: Data { lock.withLock { pcm } }
+    }
+
+    let talk = TalkAudio()
+    /// The kept recording (tests).
+    var talkPCM: Data { talk.copy }
+    var saidOnDeviceNotice = false
+
+    /// The brain could not transcribe this recording (`speech_fallback`):
+    /// Apple's on-device speech tries the copy kept on this Mac. The text goes
+    /// to the brain like a typed request; when nothing on this Mac can
+    /// transcribe it, the brain's message (which says what to set up) shows.
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+        let recognizer = config.onDeviceSpeech
+        let locale = config.speechLocale
+        let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
+                                                 locale: locale, hasAudio: !pcm.isEmpty)
+        var text: String?
+        if choice == .appleOnDevice, let recognizer {
+            text = try? await recognizer.transcribe(pcm, locale: locale)
+        }
+        let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        await MainActor.run { self.finishOnDevice(heard, after: e) }
+    }
+
+    func finishOnDevice(_ text: String, after e: ErrorEvent) {
+        guard !text.isEmpty else {
+            overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
+            events.error(e)
+            return
+        }
+        events.log("push to talk: transcribed with Apple's on-device speech (\(e.message))")
+        if saidOnDeviceNotice {
+            overlay?.model.transcript(text)
+        } else {
+            saidOnDeviceNotice = true
+            overlay?.model.say(SpeechFallback.notice)
+        }
+        resumeInput()
+        send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
+    }
+
+    /// Push to talk pressed (not Live, which streams continuously).
+    public func beginTalk() {
+        talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
@@ -703,6 +786,21 @@ public final class ClientSession {
                                               truncated: truncated ? true : nil))
     }
 
+    /// The label the overlay shows for the brain's `label`. "Listening" is
+    /// the brain's resting label: it sends it between tasks whether or not
+    /// anything is heard. It shows only while this client's microphone is
+    /// capturing, and as idle otherwise (public #1242). A client that
+    /// streams no microphone never shows it (public #1182).
+    static func shownLabel(_ label: String, microphoneOpen: Bool) -> String {
+        !microphoneOpen && label == AgentLabel.listening.rawValue ? AgentLabel.idle.rawValue : label
+    }
+
+    /// This client's microphone is capturing now: the app's answer
+    /// (`microphoneOpen`) when it gives one, else whether Live is on.
+    var microphoneCapturing: Bool {
+        config.sendsMicrophone && (microphoneOpen?() ?? (live != nil))
+    }
+
     /// The frontmost app name the brain may see (it goes into the planner's
     /// context): in Private mode only the target's own name, never another
     /// app's; on the whole screen, whichever app is in front.
@@ -727,6 +825,16 @@ public final class ClientSession {
     var framesHeld: (why: SecureFieldMask.Hold, since: Double)?
     /// The last frame seq sent this session, across capture restarts.
     var lastFrameSeq: UInt32 = 0
+
+    /// When ScreenCaptureKit last delivered a real frame (never the gray
+    /// self-test frames). Proof that Screen Recording works even when
+    /// `CGPreflightScreenCaptureAccess()` says it does not.
+    public private(set) var lastScreenFrameAt: Date?
+
+    /// Called on the main queue for every captured screen frame.
+    public func noteScreenFrame(at date: Date = Date()) {
+        lastScreenFrameAt = date
+    }
 
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
         framesHeld = why.map { ($0, since) }
@@ -817,7 +925,7 @@ public final class ClientSession {
                     takeoverPending = false
                     halt(nack: nil)
                 }
-                overlay?.model.setLabel(l.label, detail: l.detail)
+                overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
                 events.label(l)
             }
         case EventType.commands:
@@ -860,7 +968,7 @@ public final class ClientSession {
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
-                overlay?.model.set(state: l.on ? .listening : .idle)
+                overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
             }
@@ -879,6 +987,13 @@ public final class ClientSession {
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
+                if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
+                    let pcm = talk.take()
+                    if !pcm.isEmpty {
+                        Task { await self.transcribeOnDevice(pcm, after: e) }
+                        return
+                    }
+                }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)

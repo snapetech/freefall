@@ -19,6 +19,16 @@ def collect(monkeypatch, body: str) -> list[str]:
     return asyncio.run(stream())
 
 
+def test_comments_alone_are_not_stream_data(monkeypatch):
+    with pytest.raises(ProviderError, match="sent no stream events"):
+        collect(monkeypatch, ": keepalive\n\n")
+
+
+def test_stream_can_finish_without_text(monkeypatch):
+    assert collect(monkeypatch, "data: [DONE]\n\n") == []
+    assert collect(monkeypatch, ': keepalive\n\ndata: {"usage": {"prompt_tokens": 7}}\n\n') == []
+
+
 def test_multiline_event_keeps_nested_data_and_ignores_comments(monkeypatch):
     body = (
         "event: message\r\n"

@@ -20,8 +20,6 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-For on-device transcription with Python 3.12 or 3.13, use `".[dev,local-stt]"` in the install command above. Download a model separately with `.\.venv\Scripts\freefall.exe speech-model install whisper:small`.
-
 Keep Win32 calls behind platform checks. Test event encoding with a fake dispatcher, use synthetic frames, and bind local test servers to loopback only. The Swift app builds on macOS only.
 
 ## The merge gate: `make ci`
@@ -59,12 +57,28 @@ Windows yet is skipped by name in `tests/conftest.py` with its reason and
 issue, never the whole job.
 
 
-## Benchmark and release checks
+## How we review contributions
 
-When changing a benchmark or preparing a release, run `make bench-check` on
-the checkout. It checks recorded trial counts and regenerates the published
-page in memory. See the [regression guide](scripts/bench_regressions.md)
-for speech endpoint controls and comparisons of saved reports.
+Freefall can see your screen and act in your apps, and many people send
+changes, so every change goes through the same steps:
+
+- **Read by the maintainer.** Every change is reviewed by the maintainer
+  before it lands (`.github/CODEOWNERS`).
+- **Outside pull requests are ported, not merged as they are** (since 15
+  December 2026; the first 16 were merged directly). When we take a change
+  from an outside pull request, we write it into our own tree with its
+  tests, name the pull request in the commit and add its author as a
+  co-author (`Co-authored-by`), so you keep the credit.
+- **The merge gate.** `make ci` must pass: lint, every test (offline, no
+  real screen or input), and the security checks above (secret scan on the
+  full history, known-vulnerability audit of every pinned dependency,
+  license and source checks, workflow policy).
+- **The safety gate holds.** It asks before sending a
+  message or email, deleting, purchases and payments, and entering
+  credentials. No answer within 60 s means no, a client with no screen
+  answers no unless told otherwise, and Space or Return asks when Freefall
+  cannot tell what it would press. Quitting an app or closing a window or
+  tab asks even with confirmations off. Details: [SECURITY.md](SECURITY.md).
 
 ## Rules
 
@@ -81,13 +95,6 @@ for speech endpoint controls and comparisons of saved reports.
 2. Register the vendor alias in `providers/__init__.py` (`VENDORS`).
 3. Add a key env var default in `config.py` (`DEFAULT_KEY_ENVS`) and a base URL if needed.
 4. Add a mocked streaming test in `tests/test_providers.py`.
-
-For a vision planner, run `make bench-click` for the offline scorer check.
-Then use `python scripts/bench_click.py --provider vendor:MODEL --plan` to
-inspect the workload before making a request. Include the suite digest,
-first-click successes, misses and moved-target checks in a comparison.
-The [click benchmark guide](scripts/bench_click.md) covers coordinate
-spaces, a fixed-point negative control and the explicit request budget.
 
 ## Adding a decider
 

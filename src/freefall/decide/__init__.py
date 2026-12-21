@@ -3,8 +3,9 @@
 Specs:
   local                          offline heuristics (default, no network)
   openai:gpt-6-luna              OpenAI Decisions API
-  gemini[:<model>]               Google Gemini Decisions API (default:
-                                 gemini-decision-2)
+  gemini-decision[:<model>]      Google Gemini Decisions API (gemini-decision-2
+                                 by default, or gemini-decision-1); also
+                                 spelled gemini:gemini-decision-2
   structured:<provider spec>     JSON answers from any provider, e.g.
                                  structured:openrouter:google/gemini-2.5-flash
   jev[:<model>]                  TypeSafe Jev (optional)
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 import importlib
 
-from ..config import Config, split_spec
+from ..config import Config, ConfigError, split_spec
 from ..providers import instantiate
 from .base import Answer, Decider, Question
 
@@ -32,9 +33,9 @@ DECIDERS: dict[str, str] = {
     "openai": "openai_decisions",
     "openai-decisions": "openai_decisions",
     "decisions": "openai_decisions",
-    "gemini": "gemini_decision",
-    "gemini-decision": "gemini_decision",
-    "gemini-decisions": "gemini_decision",
+    "gemini-decision": "gemini_decisions",
+    # gemini:gemini-decision-2, spelled like openai:gpt-6-luna (public #1564, VIKSIT-GARG).
+    "gemini": "gemini_decisions",
     "structured": "structured",
     "jev": "jev",
     "typesafe": "jev",
@@ -47,9 +48,9 @@ def get_decider(spec: str, config: Config | None = None) -> Decider:
     kind, rest = split_spec(spec)
     mod_name = DECIDERS.get(kind)
     if mod_name is None:
-        raise ValueError(f"unknown decider {kind!r}; known: {', '.join(sorted(DECIDERS))}")
+        raise ConfigError(f"unknown decider {kind!r}; known: {', '.join(sorted(DECIDERS))}")
     try:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:
-        raise ValueError(f"decider {kind!r} is not available in this build ({exc.name})") from exc
+        raise ConfigError(f"decider {kind!r} is not available in this build ({exc.name})") from exc
     return instantiate(module, "Decider", rest, config)

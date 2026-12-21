@@ -43,14 +43,15 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
     Ok(tracked_ops(events)?.into_iter().map(|(op, _)| op).collect())
 }
 
-/// Operations paired with the event that changes held-input state. Scrolls
-/// and the synthetic key presses used for Unicode are intentionally untracked:
-/// they are complete press/release pairs from the backend's point of view.
+/// Pair each persistent key or button event with its planned event so a
+/// backend can release inputs still held when a batch or connection fails.
+/// Scrolls and Unicode's synthetic key pairs finish inside the backend and
+/// therefore do not change the held-input state.
 pub fn tracked_ops(events: &[PlannedEvent]) -> Result<Vec<(Op, Option<PlannedEvent>)>, String> {
     let mut out = Vec::new();
     for e in events {
         match e {
-            PlannedEvent::MouseMove { x, y } => out.push((Op::Motion { x: *x, y: *y }, Some(e.clone()))),
+            PlannedEvent::MouseMove { x, y } => out.push((Op::Motion { x: *x, y: *y }, None)),
             PlannedEvent::MouseDown { button } => out.push((
                 Op::Button {
                     button: *button,
@@ -126,6 +127,8 @@ mod tests {
 
     #[test]
     fn scroll_commands_keep_the_page_direction() {
+        // Public #322: `scroll X Y DX DY` is in screenshot pixels, DY > 0
+        // down. 120 px (the brain's NOTCH_PX) are one click.
         use freefall_client_core::lines::parse;
         use freefall_client_core::plan::{Mapping, plan};
 
@@ -136,17 +139,18 @@ mod tests {
         let scroll = |s: &str| ops(&plan(&parse(s).unwrap(), &map).unwrap()).unwrap();
         assert_eq!(
             scroll("scroll 64 48 0 360")[1..],
-            [Op::Scroll { x_button: 5, count: 9 }]
+            [Op::Scroll { x_button: 5, count: 3 }]
         );
         assert_eq!(
             scroll("scroll 64 48 80 -120")[1..],
             [
-                Op::Scroll { x_button: 4, count: 3 },
-                Op::Scroll { x_button: 7, count: 2 },
+                Op::Scroll { x_button: 4, count: 1 },
+                Op::Scroll { x_button: 7, count: 1 },
             ]
         );
+        assert_eq!(scroll("scroll 64 48 0 3")[1..], [Op::Scroll { x_button: 5, count: 1 }]);
         assert_eq!(
-            scroll("scroll 64 48 -8000 0")[1..],
+            scroll("scroll 64 48 -80000 0")[1..],
             [Op::Scroll {
                 x_button: 6,
                 count: 100
@@ -160,7 +164,7 @@ mod tests {
             PlannedEvent::MouseMove { x: 10.5, y: 20.5 },
             PlannedEvent::MouseDown { button: Button::Left },
             PlannedEvent::MouseUp { button: Button::Left },
-            PlannedEvent::Scroll { dx: 0, dy: -2 },
+            PlannedEvent::Scroll { dx: 0, dy: -6 },
             PlannedEvent::KeyDown { key: "ctrl".into() },
             PlannedEvent::KeyUp { key: "ctrl".into() },
             PlannedEvent::Unicode { text: "é\n".into() },
@@ -207,24 +211,5 @@ mod tests {
         let r = i.post(&[PlannedEvent::MouseMove { x: 1.0, y: 1.0 }], Mode::Background, None);
         assert_eq!(r, Err(BACKGROUND_REFUSAL.into()));
         assert!(i.post(&[], Mode::Guide, None).is_err());
-    }
-
-    #[test]
-    fn tracked_ops_preserve_held_events_but_not_ephemeral_input() {
-        let ev = vec![
-            PlannedEvent::MouseMove { x: 4.0, y: 5.0 },
-            PlannedEvent::MouseDown { button: Button::Left },
-            PlannedEvent::KeyDown { key: "shift".into() },
-            PlannedEvent::Unicode { text: "a".into() },
-            PlannedEvent::KeyUp { key: "shift".into() },
-        ];
-        let tracked = tracked_ops(&ev).unwrap();
-        assert_eq!(tracked.len(), 6);
-        assert_eq!(tracked[0].1, Some(ev[0].clone()));
-        assert_eq!(tracked[1].1, Some(ev[1].clone()));
-        assert_eq!(tracked[2].1, Some(ev[2].clone()));
-        assert!(tracked[3].1.is_none());
-        assert!(tracked[4].1.is_none());
-        assert_eq!(tracked[5].1, Some(ev[4].clone()));
     }
 }

@@ -55,11 +55,28 @@ def test_every_text_gets_the_same_deny_verdicts():
         text, flags = case[0], case[1]
         n = g.normalize_for_deny(text)
         want_n = case[2] if len(case) > 2 else text
-        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1
+        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1 | int(g.windows_asks(text)) << 2
         if n != want_n or got != flags:
             bad.append((text, flags, got))
     assert not bad, f"{len(bad)} texts changed verdict; {REGENERATE}: {bad[:5]}"
     assert len(fixture()["texts"]) > 5_000
+
+
+def test_the_windows_prefilters_never_skip_a_match():
+    """windows_deny runs WINDOWS_DENY_COMMAND and WINDOWS_DENY_LAUNCH only on
+    a reading with a command word or an encoded-command switch
+    (WIN_COMMAND_WORD), and WINDOWS_DENY_LAUNCH only on one with a shell word
+    too (WIN_SHELL_WORD). On every fixture text
+    and reading, a pattern that matches must have its words, or the check
+    would skip a deny."""
+    skipped = []
+    for case in fixture()["texts"]:
+        for t in g.windows_deny_texts(case[0]):
+            if g.WINDOWS_DENY_COMMAND.search(t) and not g.WIN_COMMAND_WORD.search(t):
+                skipped.append(("command", t))
+            if g.WINDOWS_DENY_LAUNCH.search(t) and not (g.WIN_SHELL_WORD.search(t) and g.WIN_COMMAND_WORD.search(t)):
+                skipped.append(("launch", t))
+    assert not skipped, skipped[:5]
 
 
 def test_every_rule_case_gets_the_same_verdict(monkeypatch):
@@ -136,9 +153,40 @@ def _rust_raw(name: str) -> str:
     return m.group(2)
 
 
+def _rust_str(s: str) -> str:
+    """A Rust string literal: printable ASCII as is, anything else escaped.
+    Same encoding as the fixture generator, kept here so the test runs in a
+    tree without scripts/parity/."""
+    out = []
+    for ch in s:
+        if ch in '\\"':
+            out.append("\\" + ch)
+        elif " " <= ch <= "~":
+            out.append(ch)
+        else:
+            out.append(f"\\u{{{ord(ch):x}}}")
+    return '"' + "".join(out) + '"'
+
+
 def test_the_rust_gate_compiles_the_python_patterns():
     assert _rust_raw("DENY_TEXT") == g.DENY_TEXT.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT") == g.WINDOWS_DENY_TEXT.pattern
+    assert _rust_raw("WINDOWS_ASK_TEXT") == g.WINDOWS_ASK_TEXT.pattern
+    assert _rust_raw("WINDOWS_DENY_TEXT_V1") == g.WINDOWS_DENY_TEXT_V1.pattern
+    assert _rust_raw("WINDOWS_DENY_TEXT_ANYWHERE") == g.WINDOWS_DENY_TEXT_ANYWHERE.pattern
+    assert _rust_raw("INVISIBLE_MARKS") == g._INVISIBLE_MARKS
+    assert _rust_raw("WINDOWS_DENY_COMMAND") == g.WINDOWS_DENY_COMMAND.pattern
+    assert _rust_raw("WINDOWS_DENY_LAUNCH") == g.WINDOWS_DENY_LAUNCH.pattern
+    assert _rust_raw("WIN_SPLIT_VAR") == g._WIN_SPLIT_VAR.pattern
+    assert _rust_raw("PS_BUILT_CALL") == g._PS_BUILT_CALL.pattern
+    assert _rust_raw("PS_STRING") == g._PS_STRING
+    assert _rust_raw("WIN_COMMAND_WORD") == g.WIN_COMMAND_WORD.pattern
+    assert _rust_raw("WIN_SHELL_WORD") == g.WIN_SHELL_WORD.pattern
+    # The agent patterns (agent.rs) are exported as escaped string literals.
+    src = PATTERNS.read_text(encoding="utf-8")
+    for name in ("_FREEFALL_AGENT", "_CHECKS_OFF", "_QUOTED", "_COMMAND_END", "_CONTINUATION"):
+        literal = _rust_str(getattr(g, name).pattern)
+        assert f"pub const {name.lstrip('_')}: &str = {literal};" in src, name
 
 
 def _members(ranges) -> set[int]:
@@ -178,5 +226,5 @@ def test_probes_and_fuzz_get_the_same_verdicts():
     for case in f["probes"] + f["fuzz"]["cases"]:
         text, flags = case[0], case[1]
         n = g.normalize_for_deny(text)
-        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1
+        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1 | int(g.windows_asks(text)) << 2
         assert (n, got) == (case[2] if len(case) > 2 else text, flags), text

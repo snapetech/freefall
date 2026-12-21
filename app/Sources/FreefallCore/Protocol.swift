@@ -114,7 +114,8 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var target_app: String?
     /// "screen" (whole display) or "app" (Private mode: only target_app's windows).
     public var capture: String?
-    /// false: the user turned confirmations off; the brain never asks.
+    /// false: the user turned confirmations off; the brain asks only before
+    /// quitting an app or closing a window or tab.
     public var confirmations: Bool?
     /// Optional features this client implements: "ax.query", "live", "voice.out",
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
@@ -141,8 +142,8 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// Live backends the app may start. Untested ones (the Qwen Omni stub) and
 /// the offline fake stay reachable from `freefall-client` for development only.
 public enum LiveProviders {
-    public static let appDefault = "gemini-live:gemini-4-live"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "openai-realtime", "realtime", "openai"]
+    public static let appDefault = "gemini-live:gemini-live-1"
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
 
     /// `spec` when the app may use it, else the default.
     public static func forApp(_ spec: String?) -> String {
@@ -376,9 +377,13 @@ public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?
     public var routine_only: Bool? = nil
-    public init(text: String, replay: Bool? = nil) {
+    /// The app's on-device transcript of a push to talk the brain could not
+    /// transcribe: handled as speech (docs/PROTOCOL.md).
+    public var spoken: Bool? = nil
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil) {
         self.text = text
         self.replay = replay
+        self.spoken = spoken
     }
 }
 
@@ -480,6 +485,8 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var brain: String?
     public var provider: String?
     public var decider: String?
+    /// The brain's speech-to-text spec. Absent from older brains.
+    public var stt: String? = nil
     /// The brain's speech-to-text runs on this Mac (whisper-local). Absent from older brains.
     public var voice_local: Bool?
     /// The brain's half of the owner proof (BrainLaunch.ownerProof), only
@@ -686,16 +693,20 @@ public struct ClockReport: Codable, Equatable, Sendable {
 public struct ErrorEvent: Codable, Equatable, Sendable {
     public var code: String
     public var message: String
+    /// Push to talk only: the brain could not transcribe the recording, so the
+    /// app may transcribe its own copy on device (docs/PROTOCOL.md).
+    public var speech_fallback: Bool?
 
-    public init(code: String, message: String) {
+    public init(code: String, message: String, speech_fallback: Bool? = nil) {
         self.code = code
         self.message = message
+        self.speech_fallback = speech_fallback
     }
 }
 
 public enum Freefall {
-    public static let version = "0.2.0"
-    public static let clientName = "Freefall.app/0.2"
+    public static let version = "0.3.0"
+    public static let clientName = "Freefall.app/0.3"
     /// Value put in kCGEventSourceUserData on every event Freefall posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE

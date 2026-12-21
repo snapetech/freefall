@@ -47,14 +47,11 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
-from ..commands import MAX_TYPE_CHARS, _clean
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
-# Allow one escape per character plus the verb, element id, quotes and optional numbering.
-MAX_TYPE_LINE_CHARS = 2 * MAX_TYPE_CHARS + 32
 
 TOOL_DESCRIPTION = (
     "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
@@ -127,6 +124,41 @@ INSTALL_HINT = (
     "Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
     "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path."
 )
+MODEL_NOT_ON_PLAN = re.compile(r"model_not_found|model is not supported|model[^.]{0,80}does not exist", re.I)
+
+
+def codex_error(prefix: str, err: Any, model: str | None) -> str:
+    """Codex's error in plain words. Codex often passes the API's JSON body
+    on as its message; the readable part is the inner message, which a
+    200-character cut of the raw JSON can lose. A model the ChatGPT plan does
+    not offer gets a next step: `model` is the name Freefall asked for, "" when
+    it asked for none (Codex then uses the model from its own settings), and
+    None when the caller does not know."""
+    raw = str((err.get("message") if isinstance(err, dict) else None) or "unknown")
+    text, code = raw, ""
+    start = raw.find("{")
+    if start >= 0:
+        try:
+            body, _ = json.JSONDecoder().raw_decode(raw[start:])
+        except ValueError:
+            body = None
+        inner = body.get("error") if isinstance(body, dict) else None
+        inner = inner if isinstance(inner, dict) else body if isinstance(body, dict) else {}
+        if isinstance(inner.get("message"), str) and inner["message"].strip():
+            text = (raw[:start].strip(" :") + ": " if raw[:start].strip(" :") else "") + inner["message"].strip()
+            code = str(inner.get("code") or "")
+    out = f"{prefix}: {text[:300]}"
+    if code == "model_not_found" or MODEL_NOT_ON_PLAN.search(raw):
+        if model:
+            out += f' Freefall asked Codex for "{model[:80]}". Set the model to "default" so Codex picks one your ChatGPT plan includes.'
+        elif model == "":
+            out += (
+                ' Freefall asked for no model, so Codex used the model in its own settings (the "model" line in'
+                " ~/.codex/config.toml). Remove that line or set a model your ChatGPT plan includes."
+            )
+        else:
+            out += ' Set the model to "default", and check the "model" line in ~/.codex/config.toml.'
+    return out
 
 
 # ------------------------------------------------------------------ finding the CLI
@@ -597,7 +629,7 @@ class CodexClient:
             raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
-            raise ProviderError(f"Codex {method} failed: {str(err.get('message') or 'error')[:200]}")
+            raise ProviderError(codex_error(f"Codex {method} failed", err, None))
         return msg.get("result")
 
     async def reply(self, request: dict, result: Any = None, error: dict | None = None) -> None:
@@ -640,12 +672,7 @@ async def shared_client(
     async with _LOCKS[key][1]:
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
-            if client.account:
-                return client
-            # Signed out when it started, and the account is read only then:
-            # after `codex login` a new app-server has to look again.
-            del _CLIENTS[key]
-            await client.close()
+            return client
         if transport_factory is not None:
             transport = transport_factory(argv, cwd)
         else:
@@ -659,6 +686,12 @@ async def shared_client(
         except BaseException:
             await client.close()
             raise
+        if not client.account:
+            # A signed-out app-server is never kept: it read the login once at
+            # start, so after `codex login` the next request must start a new
+            # one to see it (public #1533).
+            await client.close()
+            raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         _CLIENTS[key] = client
         return client
 
@@ -685,15 +718,9 @@ def split_lines(raw: Any) -> list[str]:
             continue
         for line in item.replace("\r", "\n").split("\n"):
             line = line.strip()
-            if not line:
-                continue
-            prefix = line[:MAX_LINE_CHARS]
-            if len(line) > MAX_LINE_CHARS and re.match(r"(?:type|write)\b", _clean(prefix.lstrip("`")), re.I):
-                # A truncated type can still parse. Keep its slot even when dropping it.
-                out.append(line if len(line) <= MAX_TYPE_LINE_CHARS else "")
-            else:
-                out.append(prefix)
-    return [line for line in out[:MAX_LINES_PER_CALL] if line]
+            if line:
+                out.append(line[:MAX_LINE_CHARS])
+    return out[:MAX_LINES_PER_CALL]
 
 
 def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[str, list[dict]]:
@@ -805,7 +832,6 @@ class ChatGPTProvider:
         calls_seen: set[str] = set()
         attempt = 0
         attempt_len = 0
-        timer: asyncio.TimerHandle | None = None
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
@@ -813,26 +839,17 @@ class ChatGPTProvider:
             turn = await client.request("turn/start", turn_params)
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + self.turn_timeout_s
-            # One timer for the whole turn: when it fires it wakes only this
-            # turn's queue, never the brain's own task (the consumer may be
-            # doing its own work at a yield below). A plain queue.get() also
-            # keeps a caller's cancel that lands as the message arrives: on
-            # Python 3.11, wait_for dropped it and the brain then waited
-            # forever for a turn it had cancelled (an early done during the
-            # Codex turn).
-            expired = object()
-            timer = loop.call_at(deadline, queue.put_nowait, expired)
-            received = 0
+            # A deadline per read, never around the yields below: those would
+            # make it cancel the brain's own task. asyncio.timeout, not
+            # wait_for: on Python 3.11, wait_for drops a cancel that lands as
+            # the message arrives, and the brain then waits forever for a
+            # turn it cancelled (an early done during the Codex turn).
+            deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
             while True:
-                if received == 64:  # Give the timer and a cancellation a chance during a burst of queued deltas.
-                    await asyncio.sleep(0)
-                    received = 0
-                msg = await queue.get()
-                if msg is expired or loop.time() >= deadline:
+                if deadline - asyncio.get_running_loop().time() <= 0:
                     raise TimeoutError
-                received += 1
+                async with asyncio.timeout_at(deadline):
+                    msg = await queue.get()
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
@@ -886,7 +903,7 @@ class ChatGPTProvider:
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
-                    raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
+                    raise ProviderError(codex_error("Codex error", err, self.model))
                 elif method == "error":
                     # Codex retries the request but continues the reply: a
                     # tool call it finished was saved before it ran, so the
@@ -898,17 +915,10 @@ class ChatGPTProvider:
                     text = []
                 elif method == "turn/completed":
                     finished = True
-                    t = params.get("turn")
-                    status = t.get("status") if isinstance(t, dict) else None
-                    if status == "failed":
-                        err = t.get("error")
-                        message = err.get("message") if isinstance(err, dict) else None
-                        raise ProviderError(f"Codex turn failed: {str(message or 'unknown')[:200]}")
-                    if status == "interrupted":
-                        # Never release the chat text an interrupted turn wrote.
-                        raise ProviderError("Codex turn was interrupted")
-                    if status != "completed":
-                        raise ProviderError("Codex turn did not complete")
+                    t = params.get("turn") or {}
+                    if t.get("status") == "failed":
+                        err = t.get("error") or {}
+                        raise ProviderError(codex_error("Codex turn failed", err, self.model))
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the
@@ -918,8 +928,6 @@ class ChatGPTProvider:
         except TimeoutError as exc:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
-            if timer is not None:
-                timer.cancel()
             client.unsubscribe(thread_id)
             if turn_id and not finished and not client.closed:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.
