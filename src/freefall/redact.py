@@ -118,6 +118,17 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bnpm_[A-Za-z0-9]{36,}\b"), MARK),
     (re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}"), MARK),
     (re.compile(r"\bdckr_(?:pat|oat)_[A-Za-z0-9_-]{27,}"), MARK),
+    # Other distinctive service token shapes. GitHub, GitLab, npm and the
+    # other token families above already cover their corresponding forms.
+    (
+        re.compile(
+            r"\b(?:ABIA[0-9A-Z]{16}|ACCA[0-9A-Z]{16}|hf_[A-Za-z0-9]{34}"
+            r"|[sr]k_(?:live|test)_[A-Za-z0-9]{24,}"
+            r"|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}"
+            r"|SK[0-9A-Fa-f]{32})\b"
+        ),
+        MARK,
+    ),
 ]
 
 
