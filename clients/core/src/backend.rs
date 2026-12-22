@@ -58,6 +58,12 @@ pub trait Accessibility {
     fn focus(&mut self, _target: TargetBinding) -> Option<Focus> {
         None
     }
+    /// Identity of the control with the keyboard, used only to detect whether
+    /// it changed between a screenshot and plain keyboard input. None when
+    /// unknown or another app is in front.
+    fn focused(&mut self, _target: TargetBinding) -> Option<Vec<i32>> {
+        None
+    }
 }
 
 /// The focused element as `client.state` reports it (`ax_focus`): its role,

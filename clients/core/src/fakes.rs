@@ -83,6 +83,8 @@ pub struct FakeAccessibility {
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub focus: Rc<RefCell<Option<Focus>>>,
     pub focus_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub focused: Rc<RefCell<Option<Vec<i32>>>>,
+    pub focused_reads: i32,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -105,6 +107,11 @@ impl Accessibility for FakeAccessibility {
     fn focus(&mut self, target: TargetBinding) -> Option<Focus> {
         self.focus_reads.borrow_mut().push(target);
         self.focus.borrow().clone()
+    }
+    fn focused(&mut self, _target: TargetBinding) -> Option<Vec<i32>> {
+        self.focused_reads += 1;
+        let id = self.focused.borrow().clone()?;
+        Some(if id.is_empty() { vec![self.focused_reads] } else { id })
     }
 }
 
@@ -212,6 +219,7 @@ pub struct FakeHandles {
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub focus: Rc<RefCell<Option<Focus>>>,
     pub focus_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub focused: Rc<RefCell<Option<Vec<i32>>>>,
     pub pointer: Rc<RefCell<Option<Point>>>,
     pub frontmost: Rc<RefCell<Option<TargetBinding>>>,
 }
@@ -246,6 +254,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         alive: probe.alive.clone(),
         focus: ax.focus.clone(),
         focus_reads: ax.focus_reads.clone(),
+        focused: ax.focused.clone(),
         pointer: input.pointer.clone(),
         frontmost: probe.frontmost.clone(),
     };

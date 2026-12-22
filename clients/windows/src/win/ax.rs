@@ -575,6 +575,42 @@ impl Accessibility for WinAx {
             Some(uia::focus_report(&node(&focused), &nodes, &texts))
         }
     }
+
+    fn focused(&mut self, target: TargetBinding) -> Option<Vec<i32>> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::System::Ole::SafeArrayDestroy;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        if probe::start_time(target.pid) != Some(target.start_time) {
+            return None;
+        }
+        // SAFETY: only read the focused element while the bound app is in
+        // front; copy and free the SAFEARRAY and native runtime-id buffer.
+        unsafe {
+            if probe::owner_of(GetForegroundWindow()).0 != target.pid {
+                return None;
+            }
+            let element = self.uia.GetFocusedElement().ok()?;
+            if element.CurrentProcessId().ok()? as u32 != target.pid {
+                return None;
+            }
+            let ids = element.GetRuntimeId().ok()?;
+            let mut native = std::ptr::null_mut();
+            let length = self.uia.IntSafeArrayToNativeArray(ids, &mut native);
+            let _ = SafeArrayDestroy(ids);
+            let length = match length.ok().and_then(|n| usize::try_from(n).ok()) {
+                Some(length) if length > 0 && !native.is_null() => length,
+                _ => {
+                    if !native.is_null() {
+                        CoTaskMemFree(Some(native as *const _));
+                    }
+                    return None;
+                }
+            };
+            let identity = std::slice::from_raw_parts(native, length).to_vec();
+            CoTaskMemFree(Some(native as *const _));
+            (probe::start_time(target.pid) == Some(target.start_time) && !identity.is_empty()).then_some(identity)
+        }
+    }
 }
 
 #[cfg(test)]

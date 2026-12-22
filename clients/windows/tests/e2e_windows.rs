@@ -595,6 +595,47 @@ fn full_screen_capture_sends_the_primary_display() {
 }
 
 #[test]
+fn the_control_with_the_keyboard_is_told_from_another() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fx = fixture();
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    let mut b = win::backends(Some(target), false).unwrap();
+    let tree = b.ax.tree(target, [0.0, 0.0, 1000.0, 1000.0], [1000, 1000]).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, [1000, 1000]);
+    let mut focus = |role: &str| {
+        let el = table.iter().find(|e| e.role == role).unwrap();
+        b.ax.act(target, el, &AxAction::Focus).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        // SAFETY: a plain query.
+        let front = win::probe::pid_of(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() });
+        if front != target.pid {
+            assert_eq!(b.ax.focused(target), None, "{role}: another app is in front");
+            return None;
+        }
+        let start = Instant::now();
+        let id = b.ax.focused(target);
+        eprintln!("{role}: {id:?} in {:?}", start.elapsed());
+        assert_eq!(b.ax.focused(target), id, "read twice");
+        Some(id.unwrap_or_else(|| panic!("the {role} has the keyboard")))
+    };
+    if let (Some(field), Some(button), Some(again)) = (focus("field"), focus("button"), focus("field")) {
+        assert_ne!(field, button);
+        assert_eq!(again, field, "the same control again");
+    } else {
+        eprintln!("SKIPPED: another app stays in front on this desktop");
+    }
+    let other = TargetBinding {
+        pid: std::process::id(),
+        start_time: 1,
+    };
+    assert_eq!(b.ax.focused(other), None, "the keyboard is not in that app");
+}
+
+#[test]
 fn a_dialog_its_app_keeps_out_of_captures_is_not_drawn() {
     if !enabled() {
         return;

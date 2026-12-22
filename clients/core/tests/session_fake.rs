@@ -1567,3 +1567,84 @@ fn other_input_during_a_screen_read_still_sends_it() {
         assert!(brain.idle());
     }
 }
+
+#[test]
+fn a_plain_type_goes_only_to_the_box_that_had_the_keyboard_in_the_picture() {
+    let (message, search) = (Some(vec![42, 1]), Some(vec![42, 2]));
+    let unsteady = Some(vec![]);
+    let stale = ["stale_target"];
+    let cases: Vec<(_, _, &[&str], &[&str])> = vec![
+        (&message, &message, &["type \"hi\""], &["ok"]),
+        (&message, &search, &["type \"hi\""], &stale),
+        (&message, &search, &["press ctrl+a"], &stale),
+        // Talking does not move it, and only our own line may.
+        (
+            &message,
+            &search,
+            &["say \"now\"", "type \"hi\""],
+            &["ok", "stale_target"],
+        ),
+        (&message, &search, &["click 640 360", "type \"hi\""], &["ok", "ok"]),
+        // Not known then or now (another app is in front): as before.
+        (&None, &search, &["type \"hi\""], &["ok"]),
+        (&message, &None, &["type \"hi\""], &["ok"]),
+        // An app whose ids change at every read: they say nothing.
+        (&unsteady, &unsteady, &["type \"hi\""], &["ok"]),
+        // These do not go to the box with the keyboard.
+        (
+            &message,
+            &search,
+            &["scroll 640 360 0 3", "release shift"],
+            &["ok", "ok"],
+        ),
+    ];
+    for (before, now, lines, want) in cases {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        *h.focused.borrow_mut() = before.clone();
+        assert!(c.capture_once().unwrap());
+        for kind in ["media", "media.frame.meta", "ax.elements"] {
+            brain.expect(kind);
+        }
+        *h.focused.borrow_mut() = now.clone();
+        let mut run = |seq: u32| -> Vec<String> {
+            let cmd = |(i, line): (usize, &&str)| json!({"cmd_id": format!("c{i}"), "line": line, "frame_seq": seq, "mode": "background"});
+            let cmds: Vec<Value> = lines.iter().enumerate().map(cmd).collect();
+            let results = command(&mut brain, &mut c, json!(cmds));
+            results
+                .iter()
+                .map(|r| r["error"].as_str().unwrap_or("ok").to_string())
+                .collect()
+        };
+        assert_eq!(run(1), want, "{before:?} -> {now:?}: {lines:?}");
+        let refused = want.contains(&"stale_target");
+        assert_eq!(h.posted.borrow().is_empty(), refused);
+        if refused {
+            // The next picture shows where the keyboard is now.
+            assert!(c.capture_once().unwrap());
+            for kind in ["media", "media.frame.meta", "ax.elements"] {
+                brain.expect(kind);
+            }
+            let cmd = json!([{"cmd_id": "c9", "line": lines.last().unwrap(), "frame_seq": 2, "mode": "background"}]);
+            assert_eq!(command(&mut brain, &mut c, cmd)[0]["ok"], true);
+        }
+    }
+}
+
+#[test]
+fn a_refused_type_does_not_let_the_next_one_through() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    *h.focused.borrow_mut() = Some(vec![42, 1]);
+    for _ in 0..2 {
+        assert!(c.capture_once().unwrap());
+        for kind in ["media", "media.frame.meta", "ax.elements"] {
+            brain.expect(kind);
+        }
+    }
+    *h.focused.borrow_mut() = Some(vec![42, 2]);
+    // Again from the same picture, then from the other one before the move.
+    for (i, seq) in [1, 1, 2].into_iter().enumerate() {
+        let cmd = json!([{"cmd_id": format!("c{i}"), "line": "type \"hi\"", "frame_seq": seq, "mode": "background"}]);
+        assert_eq!(command(&mut brain, &mut c, cmd)[0]["error"], "stale_target", "try {i}");
+    }
+    assert!(h.posted.borrow().is_empty());
+}

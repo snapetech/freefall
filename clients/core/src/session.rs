@@ -151,6 +151,10 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    /// Keyboard focus observed beside each frame, with the count of our own
+    /// actions completed before that capture.
+    focus: VecDeque<(u32, u64, Option<Vec<i32>>)>,
+    acted: u64,
     guard: FrameGuard,
     tables: VecDeque<SavedTable>,
     table_serial: u32,
@@ -192,6 +196,8 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            focus: VecDeque::new(),
+            acted: 0,
             guard,
             tables: VecDeque::new(),
             table_serial: 0,
@@ -355,6 +361,7 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
+        let focused = self.binding().and_then(|target| self.b.ax.focused(target));
         let frame = self.b.capture.grab(display, &plan)?;
         // A stop or a takeover during the grab is reported here. The brain
         // treats any later frame as newer, so discard this older one.
@@ -384,6 +391,10 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
+        self.focus.push_back((seq, self.acted, focused));
+        if self.focus.len() > KEEP_FRAMES {
+            self.focus.pop_front();
+        }
         self.frames.push_back((
             seq,
             Mapping {
@@ -398,6 +409,25 @@ impl<T: Transport> Client<T> {
             self.send_table(target, seq, plan.region, size)?;
         }
         Ok(true)
+    }
+
+    /// Whether plain keyboard input would go to a different control than the
+    /// one that had focus for this screenshot. Read twice so controls whose
+    /// identity changes on every UIA read do not create false refusals.
+    fn keyboard_moved(&mut self, line: &Line, seq: u32) -> bool {
+        if self.cfg.mode == Mode::DryRun || !matches!(line, Line::Type { .. } | Line::Press { .. }) {
+            return false;
+        }
+        let Some(target) = self.binding() else { return false };
+        let Some((_, acted, Some(planned))) = self.focus.iter().find(|(s, ..)| *s == seq) else {
+            return false;
+        };
+        if *acted != self.acted {
+            return false; // our own earlier input may have moved the focus
+        }
+        let planned = planned.clone();
+        let now = self.b.ax.focused(target);
+        now.as_ref().is_some_and(|now| now != &planned) && self.b.ax.focused(target) == now
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
@@ -647,6 +677,15 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        let nothing_done = match &outcome {
+            Ok(o) => o["via"] == "noop" || o["via"] == "dry-run",
+            // This refusal happens before anything is posted; old frames must
+            // keep detecting the same moved keyboard focus.
+            Err(e) => e == "stale_target",
+        };
+        if !nothing_done {
+            self.acted += 1;
+        }
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -697,6 +736,9 @@ impl<T: Transport> Client<T> {
             .find(|(s, _)| *s == seq)
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
+        if self.keyboard_moved(&line, seq) {
+            return Err("stale_target".into());
+        }
         let events = plan::plan(&line, &mapping)?;
         // Resolve standalone releases only. A complete click or drag owns its paired up event.
         let events = if let [plan::PlannedEvent::MouseUp { button }] = events.as_slice() {
