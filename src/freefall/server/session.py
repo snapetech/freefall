@@ -419,6 +419,8 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
+        # The first MCP observe waits once for a table when the client sends it.
+        self._observe_waited_for_elements = False
         # Acting modes: earlier tasks and how they ended, oldest first, so
         # "make it bigger" or "go back to the game" means something. Part of
         # the user's Memory: kept only while memory is on (memory.set with
@@ -2020,13 +2022,27 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                return dict(
+                out = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                # Expose the same #N table the planner sees, but only when a
+                # non-local client bound a target app. No table source is not
+                # the same as an app with no controls.
+                if self.target_app and not self.local:
+                    wait_empty = (
+                        not self._observe_waited_for_elements
+                        and self.elements.received == 0
+                        and "ax.elements" in self.capabilities
+                    )
+                    table = await self.elements.wait_for(f.seq, f.width, f.height, wait_empty=wait_empty)
+                    if wait_empty:
+                        self._observe_waited_for_elements = True
+                    out["elements"] = table.lines() if table else []
+                return out
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":

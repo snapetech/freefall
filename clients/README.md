@@ -37,8 +37,9 @@ not print the argument.
 
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+acting command itself) and drive. Linux Drive asks for a typed `yes` on each
+run and still needs `drive_allowed = true` in the brain's config. Windows
+continues to refuse Drive mode.
 
 Both clients accept up to 256 Unicode characters for `--private`, the
 limit for `target_app` in `session.create`. A longer value fails before
@@ -47,7 +48,8 @@ the client connects. The client never shortens the target name.
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+freefall-linux [--brain URL] [--text TEXT | --stay [SECONDS]] [--mode dry-run|background|guide|drive]
+               [--private NAME|pid:N]
                [--max-width N] [--remember-drive]
 freefall-linux --forget-grants
 ```
@@ -63,6 +65,24 @@ screenshot on a small GPU or the CPU; `--max-width 1280` sends 960 px on a
 1920-wide screen and answers much sooner (public #1225). The brain gives a
 model server on this computer up to 300 s per read, and a timeout with one
 names this flag.
+
+With no `--text` or `--stay`, the client only checks the brain connection and
+sends no screen. `--stay` keeps a real capture session open for MCP clients;
+frames refresh about once a second, and `freefall_observe` returns the current
+image plus the accessibility `#N` element rows when the bound app provides
+them. `freefall_act` sends its commands through the same client. Press Esc
+twice or Ctrl+C to stop and release held input. Add a number after `--stay`
+to stop after that many seconds; bare `--stay` runs until stopped.
+
+On X11, safety-gate questions use desktop notifications with Allow and Deny.
+An approval names the window that had focus and is refused if another window
+has focus when the command runs. If notifications are unavailable, the answer
+is no. On Wayland, where this client cannot distinguish the focused window,
+confirmation requests are denied.
+
+Drive mode uses the real mouse and keyboard. It asks for a typed `yes` on each
+run (`--yes` does not apply and the answer is not saved). The brain must also
+have `drive_allowed = true` in its own config unless this launch started it.
 
 | Part | X11 | Wayland |
 |---|---|---|

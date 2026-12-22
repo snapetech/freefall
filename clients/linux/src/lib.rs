@@ -29,6 +29,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod confirm;
 pub mod display;
 pub mod input;
 pub mod keysyms;
@@ -56,7 +57,8 @@ use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
-use freefall_client_core::session::UserMonitor;
+use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::session::{Confirmer, UserMonitor};
 
 use crate::monitor::ChannelMonitor;
 
@@ -128,6 +130,9 @@ pub fn with_cause(why: String, cause: Option<String>) -> String {
 /// The Linux client's own flag, after the shared ones in `--help`.
 pub const MAX_WIDTH_USAGE: &str = "       [--max-width N]  scale screenshots down to at most N px wide (default 1920; \
      1280 helps a slow model on this computer, public #1225)";
+
+pub const STAY_USAGE: &str = "       [--stay [SECONDS]]  stay connected for MCP clients until stopped (optional time limit)\n       \
+     [--mode drive]  real mouse and keyboard; asks for a typed yes on every run";
 
 /// Smallest and largest `--max-width`.
 pub const MAX_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 320..=7680;
@@ -208,26 +213,138 @@ pub fn forget_grants() -> Result<String, String> {
 }
 
 /// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args, flags: &LinuxFlags, output: impl FnMut(String)) -> Result<(), String> {
+pub fn run_real(a: &Args, flags: &LinuxFlags, mut output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref(), flags.remember_drive)?;
     let sharing = disclosure(a, real.server, real.monitor.is_some());
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
-        user_events: user_monitor(monitor),
+        user_events: if a.stay.is_some() {
+            stop_on_ctrl_c(user_monitor(monitor))
+        } else {
+            user_monitor(monitor)
+        },
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(sharing)),
         is_instant: None,
         owner_token: None,
+        confirmer: if a.stay.is_some() { confirmer(&mut output) } else { None },
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
+}
+
+/// Asks with notifications only where the window a yes is for can be told
+/// apart and brought back. On Wayland, confirmation stays denied.
+#[cfg(target_os = "linux")]
+fn confirmer(output: &mut dyn FnMut(String)) -> Option<Box<dyn Confirmer>> {
+    if display::detect(&|name| std::env::var(name).ok()) != display::DisplayServer::X11 {
+        output("note: on Wayland, everything the safety gate would ask about is refused".into());
+        return None;
+    }
+    if notifications_off() {
+        output(format!("warning: {NOTIFICATIONS_OFF}"));
+    }
+    match x11::X11::connect() {
+        Ok(x) => Some(Box::new(confirm::Notifications::new(Box::new(x)))),
+        Err(why) => {
+            output(format!("note: cannot ask you anything, so the answer is no: {why}"));
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn confirmer(_: &mut dyn FnMut(String)) -> Option<Box<dyn Confirmer>> {
+    None
+}
+
+pub const NOTIFICATIONS_OFF: &str = "desktop notifications are turned off, so you will not see Freefall's \
+     Allow and Deny questions, and each one counts as no after its timeout. Turn them on in System Settings > \
+     Notifications";
+
+#[cfg(target_os = "linux")]
+fn notifications_off() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Some((schema, key)) = notification_setting(&desktop) else {
+        return false;
+    };
+    std::process::Command::new("gsettings")
+        .args(["get", schema, key])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "false")
+}
+
+fn notification_setting(desktop: &str) -> Option<(&'static str, &'static str)> {
+    let desktop = desktop.to_ascii_lowercase();
+    if desktop.contains("cinnamon") {
+        Some(("org.cinnamon.desktop.notifications", "display-notifications"))
+    } else if desktop.contains("gnome") {
+        Some(("org.gnome.desktop.notifications", "show-banners"))
+    } else {
+        None
+    }
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
 /// before every command.
 pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
     Box::new(move || monitor.drain())
+}
+
+/// `inner`, with Ctrl+C read as Esc twice so the session releases its holds.
+pub fn stop_on_ctrl_c(mut inner: UserMonitor) -> UserMonitor {
+    let mut armed = false;
+    Box::new(move || {
+        if !armed {
+            ctrl_c::arm();
+            armed = true;
+        }
+        let mut events = inner();
+        if ctrl_c::take() {
+            events.extend(escape_twice());
+        }
+        events
+    })
+}
+
+fn escape_twice() -> [UserEvent; 2] {
+    let esc = UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t: f64::MAX,
+    };
+    [esc, esc]
+}
+
+mod ctrl_c {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PRESSED: AtomicBool = AtomicBool::new(false);
+
+    pub fn take() -> bool {
+        PRESSED.swap(false, Ordering::SeqCst)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn arm() {
+        use std::ffi::c_int;
+        unsafe extern "C" {
+            fn signal(signum: c_int, handler: usize) -> usize;
+        }
+        const SIGINT: c_int = 2;
+        const SIG_DFL: usize = 0;
+        extern "C" fn pressed(_: c_int) {
+            PRESSED.store(true, Ordering::SeqCst);
+            unsafe { signal(SIGINT, SIG_DFL) };
+        }
+        unsafe { signal(SIGINT, pressed as extern "C" fn(c_int) as usize) };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn arm() {}
 }
 
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
@@ -267,21 +384,21 @@ pub fn main() -> i32 {
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
-    let a = match runner::parse_args(&args) {
+    let a = match runner::parse_args_with_drive(&args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             if e.starts_with("usage:") || e.contains("\nusage:") {
-                eprintln!("{MAX_WIDTH_USAGE}\n{LINUX_USAGE}");
+                eprintln!("{MAX_WIDTH_USAGE}\n{STAY_USAGE}\n{LINUX_USAGE}");
             }
             return 2;
         }
     };
     let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
+    // A run without --text or --stay only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and
     // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    let result = if a.fake || a.connection_check() {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
@@ -469,6 +586,35 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn notification_switch_is_known_for_cinnamon_and_gnome() {
+        assert_eq!(
+            notification_setting("X-Cinnamon"),
+            Some(("org.cinnamon.desktop.notifications", "display-notifications"))
+        );
+        assert_eq!(
+            notification_setting("ubuntu:GNOME"),
+            Some(("org.gnome.desktop.notifications", "show-banners"))
+        );
+        assert_eq!(notification_setting("KDE"), None);
+    }
+
+    #[test]
+    fn ctrl_c_becomes_escape_twice_for_session_cleanup() {
+        use freefall_client_core::safety::{Decision, InputArbiter};
+
+        for before in [None, Some(3.0)] {
+            let mut arbiter = InputArbiter::new();
+            if let Some(t) = before {
+                let esc = UserEvent { t, ..escape_twice()[0] };
+                assert_eq!(arbiter.observe(esc, false), Decision::Ignore);
+            }
+            let events = escape_twice();
+            assert_eq!(arbiter.observe(events[0], false), Decision::Ignore);
+            assert_eq!(arbiter.observe(events[1], false), Decision::KillAll);
+        }
     }
 
     #[test]

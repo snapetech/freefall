@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -28,6 +28,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::confirm;
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -46,6 +47,29 @@ struct Atoms {
     wm_pid: u32,
     wm_state: u32,
     wm_state_hidden: u32,
+    active_window: u32,
+    wm_name: u32,
+    utf8: u32,
+}
+
+impl confirm::Windows for X11 {
+    fn front(&mut self) -> Option<u32> {
+        self.keyboard_window()
+    }
+
+    fn title(&mut self, id: u32) -> String {
+        X11::title(self, id)
+    }
+
+    fn bring_back(&mut self, id: u32) -> bool {
+        // A notification click may still be raising its window. Let that
+        // settle before asking the window manager to restore the approved one.
+        let limit = Duration::from_secs(2);
+        if self.steady_window(None, limit) == Some(id) {
+            return true;
+        }
+        self.activate(id).is_ok() && self.steady_window(Some(id), limit).is_some()
+    }
 }
 
 /// One X connection with what every backend needs from it.
@@ -69,6 +93,9 @@ impl X11 {
             wm_pid: atom(b"_NET_WM_PID")?,
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+            active_window: atom(b"_NET_ACTIVE_WINDOW")?,
+            wm_name: atom(b"_NET_WM_NAME")?,
+            utf8: atom(b"UTF8_STRING")?,
         };
         Ok(X11 {
             conn,
@@ -85,6 +112,56 @@ impl X11 {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|v| v.collect()))
             .unwrap_or_default()
+    }
+
+    /// The active window only when the X server focus belongs to it; XTest
+    /// keystrokes follow the server's focus.
+    fn keyboard_window(&self) -> Option<Window> {
+        let active = *self
+            .prop32(self.root, self.atoms.active_window, AtomEnum::WINDOW, 1)
+            .first()?;
+        let focus = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+        // 0 and 1 are None and PointerRoot, not windows.
+        (active > 1 && focus > 1 && self.frame_of(active)? == self.frame_of(focus)?).then_some(active)
+    }
+
+    fn title(&self, w: Window) -> String {
+        self.conn
+            .get_property(false, w, self.atoms.wm_name, self.atoms.utf8, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn steady_window(&self, want: Option<Window>, limit: Duration) -> Option<Window> {
+        const STEADY: Duration = Duration::from_millis(400);
+        let start = Instant::now();
+        let (mut last, mut since) = (None, start);
+        while start.elapsed() < limit {
+            let now = self.keyboard_window();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+            if last.is_some() && (want.is_none() || last == want) && since.elapsed() >= STEADY {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn activate(&self, w: Window) -> Result<(), String> {
+        const FROM_PAGER: u32 = 2;
+        let message = xproto::ClientMessageEvent::new(
+            32,
+            w,
+            self.atoms.active_window,
+            [FROM_PAGER, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        self.conn.send_event(false, self.root, mask, message).map_err(e)?;
+        self.conn.flush().map_err(e)
     }
 
     /// Top-level ancestor (child of the root) of `w`.

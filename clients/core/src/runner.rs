@@ -3,6 +3,7 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--stay [SECONDS]]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -19,7 +20,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, Confirmer, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,9 +34,21 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Stay connected with no task of its own. None: no stay; Some(0): until
+    /// stopped; Some(n): for n seconds.
+    pub stay: Option<u64>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_impl(args, false)
+}
+
+/// Arguments for a client that has tested its live desktop stop and Drive paths.
+pub fn parse_args_with_drive(args: &[String]) -> Result<Args, String> {
+    parse_args_impl(args, true)
+}
+
+fn parse_args_impl(args: &[String], stay_and_drive: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -44,55 +57,78 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        stay: None,
     };
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(flag) = it.next() {
-        let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--brain" => a.brain = value()?,
+            "--brain" => a.brain = it.next().cloned().ok_or(format!("{flag} needs a value"))?,
             arg if matches!(arg.split('=').next(), Some("--provider" | "--model")) => {
                 return Err(format!(
                     "Start the brain with --provider PROVIDER:MODEL to select the model.\n\
                      Use --brain URL to connect this client to a running brain.\n{USAGE}"
                 ));
             }
-            "--text" => a.text = Some(value()?),
-            "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
-            "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--text" => a.text = Some(it.next().cloned().ok_or(format!("{flag} needs a value"))?),
+            "--mode" => {
+                let mode = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
+                a.mode = Mode::parse(&mode).ok_or("mode is dry-run, background, guide or drive")?;
+            }
+            "--private" => a.private = Some(it.next().cloned().ok_or(format!("{flag} needs a value"))?),
+            "--seconds" => {
+                a.seconds = it
+                    .next()
+                    .cloned()
+                    .ok_or(format!("{flag} needs a value"))?
+                    .parse()
+                    .map_err(|_| "seconds must be a number")?;
+            }
+            "--stay" => {
+                let seconds = if it.peek().is_some_and(|next| !next.starts_with('-')) {
+                    it.next()
+                        .expect("peeked stay duration")
+                        .parse()
+                        .map_err(|_| "stay must be a number of seconds")?
+                } else {
+                    0
+                };
+                a.stay = Some(seconds);
+            }
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    // Drive is enabled only for the Linux client with a typed yes and the
+    // independent brain-side drive_allowed setting. Windows still refuses it.
+    if a.mode == Mode::Drive && !stay_and_drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
-    // session.create limits target_app to 256 Unicode characters.
     if a.private.as_ref().is_some_and(|name| name.chars().count() > 256) {
         return Err("--private needs an app name or path of at most 256 characters".into());
     }
-    // Background acts only on a bound app, and only --private binds one: a full
-    // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
         return Err("background mode acts on one app: add --private APP, for example --private notepad".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.stay.is_some() && a.text.is_some() {
+        return Err("--stay takes its work from an MCP client: leave out --text".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+impl Args {
+    /// A run with no task and no stay only checks the connection; it captures
+    /// nothing. A stay run needs real capture backends for its external driver.
+    pub fn connection_check(&self) -> bool {
+        self.text.is_none() && self.stay.is_none()
+    }
+}
+
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--stay [SECONDS]]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -110,7 +146,7 @@ const LAST_WORD: Duration = Duration::from_secs(30);
 /// scripted demo model was asked to act outside dry-run.
 const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
 /// What a run without `--text` prints: it captured nothing.
-pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
+pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text or --stay: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
 /// gave it, so it cannot prove what it is.
 pub const NOT_VERIFIED: &str = "brain not verified: this launch did not start the brain";
@@ -199,6 +235,8 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Asks the user what the safety gate asks. None: every answer is no.
+    pub confirmer: Option<Box<dyn Confirmer>>,
 }
 
 impl RunHooks {
@@ -211,6 +249,7 @@ impl RunHooks {
             consent: None,
             is_instant: None,
             owner_token: None,
+            confirmer: None,
         }
     }
 }
@@ -248,6 +287,14 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        let gate = hooks
+            .consent
+            .as_mut()
+            .ok_or("drive mode needs a real run: leave out --fake")?;
+        gate.check_drive(&mut output)?;
+        cfg.drive_consent = true;
+    }
     cfg.check_planner_key = a.text.is_some() && hooks.is_instant.is_some();
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -270,7 +317,11 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
-    let created = c.start(Duration::from_secs(5))?;
+    c.set_confirmer(hooks.confirmer);
+    let created = c.start(Duration::from_secs(5)).map_err(|e| match a.mode {
+        Mode::Drive => format!("{e} (drive mode also needs drive_allowed = true in the brain's own config file)"),
+        _ => e,
+    })?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
@@ -282,13 +333,13 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.connection_check() {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // Never send text to find out whether this request needs a model.
     // An instant command still passes through normal consent and safety checks.
-    if let (Some(message), Some(is_instant)) = (&created.planner_key_error, hooks.is_instant) {
+    if let (Some(message), Some(is_instant), Some(text)) = (&created.planner_key_error, hooks.is_instant, &a.text) {
         c.poll_user()?;
         if c.stopped() {
             output("stopped: Esc pressed twice".into());
@@ -340,9 +391,28 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_request(text)?;
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
+    let outcome = match (&a.text, a.stay) {
+        (Some(text), None) => {
+            c.send_request(text)?;
+            let start = Instant::now();
+            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output)
+        }
+        (None, Some(seconds)) => {
+            output(match seconds {
+                0 => "staying connected for MCP clients until stopped".to_string(),
+                n => format!("staying connected for {n} s (MCP can drive this session)"),
+            });
+            let start = Instant::now();
+            stay_connected(
+                &mut c,
+                (seconds > 0).then(|| Duration::from_secs(seconds)),
+                || start.elapsed(),
+                &mut output,
+            )
+        }
+        (Some(_), Some(_)) => unreachable!("--text and --stay are rejected by the parser"),
+        (None, None) => unreachable!("connection checks return above"),
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -358,7 +428,12 @@ pub fn run_with_output(
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        let how = if a.stay.is_some() {
+            "Esc pressed twice or Ctrl+C"
+        } else {
+            "Esc pressed twice"
+        };
+        output(format!("stopped: {how}"));
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -501,9 +576,83 @@ fn end_without_app<T: Transport>(c: &mut Client<T>, why: &str) -> Result<(), Str
     Err(why.into())
 }
 
+/// Answer the brain with no task of our own until the user stops it or the
+/// optional time budget runs out. A long-lived session prints and drops each
+/// result as it comes instead of keeping unbounded output in memory.
+fn stay_connected<T: Transport>(
+    c: &mut Client<T>,
+    budget: Option<Duration>,
+    mut elapsed: impl FnMut() -> Duration,
+    output: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let mut next_frame = elapsed() + Duration::from_secs(1);
+    let mut last_log = String::new();
+    loop {
+        if budget.is_some_and(|budget| elapsed() >= budget) {
+            return Ok(());
+        }
+        c.poll_user()?;
+        if !c.stopped() {
+            c.pump(Duration::from_millis(100))?;
+        }
+        let acted = !c.results.is_empty();
+        for r in c.results.drain(..) {
+            let error = r.error.as_deref().unwrap_or_default();
+            output(format!("{} ok={} {error}", r.cmd_id, r.ok));
+        }
+        for s in c.said.drain(..) {
+            output(format!("say: {s}"));
+        }
+        c.labels.clear();
+        for line in c.log.drain(..) {
+            if line != last_log {
+                output(format!("log: {line}"));
+                last_log = line;
+            }
+        }
+        for hint in c.take_refusal_hints() {
+            output(hint);
+        }
+        if c.stopped() {
+            return Ok(());
+        }
+        let now = elapsed();
+        if budget.is_some_and(|budget| now >= budget) {
+            return Ok(());
+        }
+        if acted {
+            next_frame = next_frame.min(now + Duration::from_millis(200));
+        }
+        if now >= next_frame {
+            c.capture_once()?;
+            next_frame = now + Duration::from_secs(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stay_is_opt_in_and_excludes_a_task() {
+        let bare = parse_args(&s(&[])).unwrap();
+        assert!(bare.connection_check());
+        assert_eq!(parse_args(&s(&["--stay"])).unwrap().stay, Some(0));
+        assert_eq!(parse_args(&s(&["--stay", "45"])).unwrap().stay, Some(45));
+        assert!(
+            !parse_args(&s(&["--stay", "--mode", "dry-run"]))
+                .unwrap()
+                .connection_check()
+        );
+        assert!(parse_args(&s(&["--text", "hello", "--stay"])).is_err());
+        assert!(parse_args(&s(&["--stay", "later"])).is_err());
+        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(
+            parse_args_with_drive(&s(&["--mode", "drive", "--stay"])).unwrap().mode,
+            Mode::Drive
+        );
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
@@ -758,6 +907,34 @@ mod tests {
             "{out:?}"
         );
         assert!(asked.borrow().is_empty(), "nothing to consent to");
+    }
+
+    #[test]
+    fn drive_requires_a_new_typed_yes_before_contacting_the_brain() {
+        let a = parse_args_with_drive(&s(&[
+            "--brain",
+            "ws://127.0.0.1:9/v1/session",
+            "--mode",
+            "drive",
+            "--stay",
+            "--yes",
+        ]))
+        .unwrap();
+        let path = consent_file("drive-runner");
+        for answer in [None, Some("\n"), Some("y\n"), Some("no\n")] {
+            let (hooks, _) = real_hooks(&path, &[answer]);
+            let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+            assert!(err.starts_with("drive mode not started"), "{answer:?}: {err}");
+        }
+        let (hooks, _) = real_hooks(&path, &[Some("yes\n")]);
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert!(!err.starts_with("drive mode not started"), "{err}");
+        assert!(!path.exists(), "the drive yes is never kept");
+        assert!(
+            run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {})
+                .unwrap_err()
+                .contains("leave out --fake")
+        );
     }
 
     #[test]
@@ -1334,6 +1511,66 @@ mod tests {
                 .private
                 .as_deref(),
             Some("FixtureApp")
+        );
+    }
+
+    #[test]
+    fn stay_pumps_commands_and_refreshes_until_its_budget() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session":"s_1","brain":"test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        brain
+            .send_text(encode(
+                ev::COMMANDS,
+                Some("s_1"),
+                1.0,
+                2,
+                &json!({"cmds":[{"cmd_id":"c1","line":r#"note "x""#}]}),
+            ))
+            .unwrap();
+
+        let budget = Duration::from_secs(3);
+        let mut clock = [0, 0, 1, 1, 2, 2, 3].into_iter().map(Duration::from_secs);
+        let mut output = Vec::new();
+        let result = stay_connected(&mut c, Some(budget), || clock.next().unwrap_or(budget), &mut |line| {
+            output.push(line)
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(*handles.grabs.borrow(), 3, "initial capture plus one a second");
+        assert!(output.iter().any(|line| line == "c1 ok=true "), "{output:?}");
+
+        let mut replies = Vec::new();
+        while let Ok(Some(incoming)) = brain.recv(Duration::ZERO) {
+            if let Incoming::Text(text) = incoming {
+                replies.push(text);
+            }
+        }
+        assert!(
+            replies
+                .iter()
+                .any(|line| line.contains("computer.command.results") && line.contains("c1")),
+            "the MCP-style command result goes back to the brain: {replies:?}"
         );
     }
 }

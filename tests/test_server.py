@@ -486,6 +486,127 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
+def test_observe_returns_only_current_safe_element_rows(monkeypatch, tmp_path):
+    from freefall.mcp import Bridge
+    from freefall.capture.capturer import Capturer
+    from freefall.types import DisplayGeometry, Frame
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("freefall.mcp.socket_path", lambda _: "unused")
+    monkeypatch.setattr("freefall.mcp.load_config", lambda: Config(provider="fake", decider="fake"))
+    display = DisplayGeometry(1, 0, 0, 128, 96, 1)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: None)
+
+    def fake_start(self):
+        self.ring.push(Frame(frame()[13:], 128, 96, 0, display=display))
+        return self
+
+    monkeypatch.setattr(Capturer, "start", fake_start)
+
+    async def run():
+        bridge = Bridge()
+        try:
+            assert "elements" not in (await bridge.call("observe"))  # local source
+            s = bridge.local
+            s.local = False
+            assert "elements" not in (await bridge.call("observe"))  # no target app
+            s.target_app = "FixtureApp"
+            s.elements.receive(
+                {
+                    "table": "old-size",
+                    "frame_seq": 0,
+                    "frame": [64, 48],
+                    "elements": [{"n": 1, "role": "AXButton", "x": 1, "y": 1, "w": 4, "h": 4}],
+                }
+            )
+            assert (await bridge.call("observe"))["elements"] == []
+            s.elements.receive(
+                {
+                    "table": "current",
+                    "frame_seq": 0,
+                    "frame": [128, 96],
+                    "elements": [
+                        {"n": 2, "role": "AXButton", "x": 10, "y": 10, "w": 20, "h": 10, "title": "Search"},
+                        {
+                            "n": 3,
+                            "role": "AXTextField",
+                            "x": 10,
+                            "y": 40,
+                            "w": 60,
+                            "h": 10,
+                            "secure": True,
+                            "value": "hunter2",
+                        },
+                    ],
+                }
+            )
+            rows = (await bridge.call("observe"))["elements"]
+            assert rows == ['#2 button "Search" @20,15']
+            assert "hunter2" not in " ".join(rows)
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_first_private_observe_waits_once_for_late_element_table(monkeypatch, tmp_path):
+    import time
+
+    from freefall.mcp import Bridge
+    from freefall.capture.capturer import Capturer
+    from freefall.types import DisplayGeometry, Frame
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("freefall.mcp.socket_path", lambda _: "unused")
+    monkeypatch.setattr("freefall.mcp.load_config", lambda: Config(provider="fake", decider="fake"))
+    display = DisplayGeometry(1, 0, 0, 128, 96, 1)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: None)
+
+    def fake_start(self):
+        self.ring.push(Frame(frame()[13:], 128, 96, 0, display=display))
+        return self
+
+    monkeypatch.setattr(Capturer, "start", fake_start)
+
+    async def run():
+        bridge = Bridge()
+        try:
+            seq = (await bridge.call("observe"))["seq"]
+            s = bridge.local
+            s.local = False
+            s.target_app = "FixtureApp"
+            s.capabilities = {"ax.elements"}
+            table = {
+                "table": "t1",
+                "frame_seq": seq,
+                "frame": [128, 96],
+                "elements": [{"n": 2, "role": "AXButton", "x": 10, "y": 10, "w": 20, "h": 10, "title": "Search"}],
+            }
+
+            async def arrive():
+                await asyncio.sleep(0.08)
+                s.elements.receive(table)
+
+            late = asyncio.create_task(arrive())
+            started = time.monotonic()
+            first = await bridge.call("observe")
+            waited = time.monotonic() - started
+            await late
+            assert first["elements"] == ['#2 button "Search" @20,15']
+            assert waited < 0.25
+
+            started = time.monotonic()
+            again = await bridge.call("observe")
+            assert again["elements"] == first["elements"]
+            assert time.monotonic() - started < 0.1
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
 def test_confirmation_approval_and_task_events(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     # A background task needs a non-scripted planner (fake: runs in dry-run only),

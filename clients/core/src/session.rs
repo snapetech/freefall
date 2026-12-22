@@ -143,6 +143,20 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// Puts the safety gate's questions to the user without blocking the session:
+/// frames, Esc twice and takeover go on while a question is open.
+pub trait Confirmer {
+    /// Show the question. An error means no one can be asked: the answer is no.
+    fn ask(&mut self, request: &ConfirmRequest) -> Result<(), String>;
+    /// The answers since the last call, as (confirm_id, approved).
+    fn answers(&mut self) -> Vec<(String, bool)>;
+    /// Called right before a command posts input: an error refuses it. An
+    /// approved command must still go where it was going when the user was asked.
+    fn ready(&mut self, _cmd_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 struct SavedTable {
     id: String,
     size: [u32; 2],
@@ -189,6 +203,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Asks the user what the gate asks. None: `cfg.confirm` answers.
+    confirmer: Option<Box<dyn Confirmer>>,
     last_ran: Option<(String, Instant)>,
     last_state: Option<ClientState>,
     pub state_lag: Duration,
@@ -229,6 +245,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             hidden: false,
             monitor: None,
+            confirmer: None,
             last_ran: None,
             last_state: None,
             state_lag: STATE_LAG,
@@ -594,6 +611,7 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.send_answers()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let incoming = match self.pending.pop_front() {
@@ -642,15 +660,18 @@ impl<T: Transport> Client<T> {
                 }
             }
             BrainEvent::ConfirmRequest(r) => {
+                if let Some(asker) = self.confirmer.as_mut().filter(|_| !self.stopped) {
+                    match asker.ask(r) {
+                        Ok(()) => {
+                            self.log.push(format!("asking you: {}", r.summary));
+                            return Ok(());
+                        }
+                        Err(why) => self.log.push(why),
+                    }
+                }
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                self.send_confirm(r.confirm_id.clone(), approved)?;
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -682,6 +703,20 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+        }
+        Ok(())
+    }
+
+    fn send_confirm(&mut self, confirm_id: String, approved: bool) -> Result<(), String> {
+        self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id, approved })
+    }
+
+    fn send_answers(&mut self) -> Result<(), String> {
+        let answers = self.confirmer.as_mut().map(|c| c.answers()).unwrap_or_default();
+        for (id, approved) in answers {
+            self.log
+                .push(format!("you answered: {}", if approved { "allow" } else { "no" }));
+            self.send_confirm(id, approved)?;
         }
         Ok(())
     }
@@ -770,6 +805,9 @@ impl<T: Transport> Client<T> {
                 return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
             }
             // The brain's own `release all` ends a drag where the pointer is.
+            if let Some(asker) = self.confirmer.as_mut() {
+                asker.ready(&c.cmd_id)?;
+            }
             let released = self.release(false);
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
@@ -807,6 +845,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
+        }
+        if let Some(asker) = self.confirmer.as_mut() {
+            asker.ready(&c.cmd_id)?;
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => {
@@ -909,6 +950,11 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Ask the user instead of answering every confirmation with `cfg.confirm`.
+    pub fn set_confirmer(&mut self, confirmer: Option<Box<dyn Confirmer>>) {
+        self.confirmer = confirmer;
     }
 
     /// Feed everything the user did since the last poll to the session.
@@ -1051,6 +1097,9 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        if let Some(asker) = self.confirmer.as_mut() {
+            asker.ready(&c.cmd_id)?;
+        }
         self.b.input.before_action(target);
         let via = self.b.ax.act(target, &current, &action)?;
         if let (AxAction::Insert(text), Some(old)) = (&action, &current.value) {
@@ -1081,6 +1130,7 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                self.confirmer = None; // an open question can no longer be allowed
                 NackScope::Escape
             }
         };
@@ -1175,6 +1225,14 @@ impl<T: Transport> Client<T> {
     pub fn refusal_hints(&self) -> impl Iterator<Item = String> + '_ {
         self.refusals.iter().map(|r| format!("{}: {}", r.cmd_id, r.hint))
     }
+
+    /// Take the local Windows diagnostics in a long-lived session.
+    pub fn take_refusal_hints(&mut self) -> Vec<String> {
+        self.refusals
+            .drain(..)
+            .map(|r| format!("{}: {}", r.cmd_id, r.hint))
+            .collect()
+    }
 }
 
 /// Exit, an error or a panic: never leave a key or button down.
@@ -1242,6 +1300,38 @@ mod tests {
             name: "FixtureApp".into(),
         };
         (Client::new(cfg, end, backends), brain, h)
+    }
+
+    struct RefuseInput;
+
+    impl Confirmer for RefuseInput {
+        fn ask(&mut self, _: &ConfirmRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn answers(&mut self) -> Vec<(String, bool)> {
+            Vec::new()
+        }
+        fn ready(&mut self, _: &str) -> Result<(), String> {
+            Err("test confirmation refusal".into())
+        }
+    }
+
+    #[test]
+    fn confirmation_readiness_gates_coordinate_and_accessibility_input() {
+        let (mut c, _brain, h) = background();
+        h.tree.borrow_mut().push(save(Some(0xA0)));
+        assert!(c.capture_once().unwrap());
+        c.set_confirmer(Some(Box::new(RefuseInput)));
+
+        let raw: WireCommand = serde_json::from_value(json!({
+            "cmd_id":"raw", "line":"click 20 20", "frame_seq":1, "mode":"background"
+        }))
+        .unwrap();
+        assert_eq!(c.run(&raw), Err("test confirmation refusal".into()));
+
+        assert_eq!(c.run(&press("t1")), Err("test confirmation refusal".into()));
+        assert!(h.posted.borrow().is_empty(), "coordinates did not reach input");
+        assert!(h.acted.borrow().is_empty(), "AX did not reach the target");
     }
 
     #[test]

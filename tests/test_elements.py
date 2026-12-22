@@ -165,6 +165,11 @@ def test_store_waits_for_a_table_of_the_frame():
     async def run():
         s = ElementStore()
         assert await s.wait_for(5, W, H, timeout=0.05) is None  # nothing received: no wait
+        late_first = asyncio.get_running_loop().call_later(0.05, s.put, table(SEARCH, table="t0", seq=5))
+        first = await s.wait_for(5, W, H, timeout=1, wait_empty=True)
+        assert first is not None and first.table == "t0"
+        late_first.cancel()
+        s = ElementStore()
         s.put(table(FIELD, seq=4))
         late = asyncio.get_running_loop().call_later(0.05, s.put, table(SEARCH, table="t2", seq=5))
         got = await s.wait_for(5, W, H, timeout=1)
@@ -179,6 +184,13 @@ def test_store_waits_for_a_table_of_the_frame():
         assert (await s.wait_for(8, W, H, timeout=1)).table == "t2"
 
     asyncio.run(run())
+
+
+def test_secure_wire_elements_are_never_kept():
+    secure = dict(FIELD, value="hunter2", secure=True)
+    parsed = parse_table(payload(secure, SEARCH))
+    assert list(parsed.elements) == [2]
+    assert "hunter2" not in " ".join(parsed.lines())
 
 
 # ----------------------------------------------------------------- safety

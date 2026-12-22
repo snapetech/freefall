@@ -98,10 +98,9 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         ..a.clone()
     };
     let owner_token = ensured.owner_token;
-    // A run without --text only checks the connection: no capture backend,
-    // no input hooks; the fake ones stand in and no frame is sent. It still
-    // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    // A run without --text or --stay only checks the connection. --stay
+    // needs real captures for the external MCP driver.
+    let result = if a.connection_check() {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -149,6 +148,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
             .and_then(|exe| brain::bundled_python(&exe))
             .map(brain::instant_check),
         owner_token,
+        confirmer: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -161,6 +161,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         consent: Some(Gate::terminal(a.yes)),
         is_instant: None,
         owner_token,
+        confirmer: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

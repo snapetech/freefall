@@ -7,6 +7,7 @@ WebSocket like the macOS app does.
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
                  [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--stay [SECONDS]]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -38,10 +39,19 @@ key and follow the usual consent rules. Older brains and standalone clients
 without the bundled Python keep the task-time check.
 
 Command results and replies go to stdout. The exit status is 0 when the task
-is done, when you stopped it with Esc twice, or when there was no `--text`
-(a connection check); 1 when the brain stopped the task, `--seconds` ran out
-first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
+is done, when you stopped it with Esc twice, when there was no `--text` or
+`--stay` (a connection check), or when a timed `--stay` ended; 1 when the brain
+stopped the task, `--seconds` ran out first or the run failed (no brain, for
+one), with the reason on stderr; 2 for bad arguments, including a blank
 `--text`. The Linux client (`freefall-linux`) shares this runner.
+
+`--stay` keeps the session open with no task of its own, so an external MCP
+driver can use it: `freefall_observe` returns this client's latest frame and
+accessibility element table (`#N` ids) when the client can provide one, and
+`freefall_act` sends commands down the same socket. Frames refresh about once
+a second. Press Esc twice to stop everything. Add a number after `--stay` to
+stop after that many seconds; bare `--stay` runs until stopped. `--stay` and
+`--text` refuse each other.
 
 If every build script fails on Windows with `LNK1104: cannot open file
 ...build_script_build-*.exe`, the checkout path is too long: files under
