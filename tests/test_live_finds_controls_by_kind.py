@@ -200,7 +200,7 @@ async def click(line, finder, more=()):
         if kind == "ax.query":
             return {"query_id": key, "app": "Notes", "elements": [*rows(), *more], "frame": [1280, 830]}
 
-    async def live_act(lines):
+    async def live_act(lines, named=()):
         sent.extend(lines)
         return [f"{line} (ok)" for line in lines]
 

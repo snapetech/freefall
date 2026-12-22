@@ -303,6 +303,12 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
+def named_target(found: Found) -> dict:
+    """The app's names for a found control, or the requested label for a
+    control located only on the picture."""
+    return found.element if found.element is not None else {"role": found.role, "title": found.label}
+
+
 class LiveAgent:
     def __init__(
         self,
@@ -342,6 +348,7 @@ class LiveAgent:
         self.metrics = LiveMetrics()
         self.refs: OrderedDict[str, Found] = OrderedDict()
         self._ref_seq = 0
+        self._last_resolved_named: list[dict] = []
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._queued: dict[asyncio.Task, bool] = {}  # not started yet -> stopped locally
@@ -748,6 +755,8 @@ class LiveAgent:
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
         matched: list[str] = []
+        found: list[Found] = []
+        self._last_resolved_named = []
         self._last_resolved_targets = matched
         if verb in REF_VERBS and REF.search(resolved):
             self._touch_refs(line)
@@ -769,6 +778,7 @@ class LiveAgent:
                     if f is None:
                         return None, f"unknown ref {m.group(3)}"
                 matched.append(f"{f.label} ({f.x},{f.y})")
+                found.append(f)
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -791,14 +801,19 @@ class LiveAgent:
                 else [(p.args["x"], p.args["y"])]
             )
             for x, y in pts:
-                near = any(
-                    abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
-                )
+                near = [
+                    f
+                    for f in self.refs.values()
+                    if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX
+                ]
                 if not near:
                     return (
                         None,
                         f'{line!r}: use @"description", a find ref like @t1, or open "App Name" to focus an app — not raw coordinates',
                     )
+                if not any((f.x, f.y) == (x, y) for f in found):
+                    found.extend(near)
+        self._last_resolved_named = [named_target(f) for f in found]
         return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
@@ -834,7 +849,8 @@ class LiveAgent:
                     if err:
                         return {"ok": False, "done": done, "error": err}
                     targets.extend(self._last_resolved_targets)
-                    out = await self.s.live_act([resolved])
+                    named = self._last_resolved_named
+                    out = await (self.s.live_act([resolved], named) if named else self.s.live_act([resolved]))
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()

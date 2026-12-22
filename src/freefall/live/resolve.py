@@ -163,6 +163,8 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    # The accessibility entry it came from, with every name the app gives it.
+    element: dict | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -477,6 +479,7 @@ class Resolver:
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
+            element=c,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:

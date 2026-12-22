@@ -16,7 +16,7 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
-from ..elements import _clean_text
+from ..elements import TEXT_KEYS, _clean_text
 from ..platforms import resolve_platform
 from ..providers import unknown_vendor
 from ..act.keys import normalize_key
@@ -129,6 +129,7 @@ def _reported_name(name: str) -> str:
 
 class WireGate(SafetyGate):
     asked_cmd = None  # the last command the user was asked about
+    lands_on: tuple[dict, ...] = ()
 
     def __init__(self, session, decider):
         self.s = session
@@ -189,7 +190,7 @@ class WireGate(SafetyGate):
             verdict.reason.removeprefix("target is ")
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
-        )
+        ) or ", ".join(dict.fromkeys(self._describe(cmd, "", [el]) for el in self.lands_on))
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         approved = await s.request(
             key,
@@ -518,6 +519,7 @@ class SessionBrain(Brain):
     _recoveries = 0
     _refused_line = None  # the last action line, when the client refused it
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
+    _named: tuple[dict, ...] = ()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -804,7 +806,29 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    def _plan(self, cmd):
+        """Include controls the Live resolver found at pixel targets in the
+        safety plan, even without an accessibility table for the app."""
+        plan = super()._plan(cmd)
+        self.gate.lands_on = ()
+        if self._named and cmd.verb in ("click", "double", "drag"):
+            plan["targets"] = [*plan["targets"], *self._named]
+            self.gate.lands_on = tuple(plan["targets"])
+        return plan
+
+    async def raw(self, lines, named=()):
+        """Run direct lines with named controls that Live resolved by position."""
+        self._named = tuple(
+            {k: v for k in ("role", *TEXT_KEYS) if (v := _clean_text(el.get(k)))}
+            for el in named
+            if isinstance(el, dict)
+        )
+        try:
+            return await self._raw(lines)
+        finally:
+            self._named = ()
+
+    async def _raw(self, lines):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
