@@ -1861,6 +1861,8 @@ SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown
 # message, submit a form or post: a chat composer is a text area like any
 # other (dev #353).
 TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"}
+PLAIN_ROLES = {"AXRow", "AXCell", "AXCheckBox", "row", "cell", "checkbox"}
+A_WORD = re.compile(r"\b[^\W\d_]{2,}\b")
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
@@ -2481,6 +2483,25 @@ class SafetyGate:
         return element_describe(el) + (f" in dialog {quote(dialog[:200])}" if dialog else "")
 
     @staticmethod
+    def names_itself(cmd: Command, targets: Sequence[dict]) -> bool:
+        """A numbered line on a text input, or a named row, cell or check box:
+        that and the typed text say what the line does. A button "OK" does
+        what the task says, and so does a code, where its last digit can send
+        the form. By position the task always counts."""
+        els = SafetyGate._elements(cmd, targets) if cmd.verb.startswith("el_") else []
+        types = cmd.verb == "el_type"
+        if types and all(word.isupper() for word in A_WORD.findall(cmd.args["text"])):
+            return False
+
+        def plain(el: dict) -> bool:
+            role = str(el.get("role") or "")
+            if role in TEXT_INPUT_ROLES:
+                return True
+            return role in PLAIN_ROLES and bool(element_name(el)) and not (types and role.startswith("AX"))
+
+        return bool(els) and not is_focus_key(cmd) and all(map(plain, els))
+
+    @staticmethod
     def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
         """Why the action asks whatever the score, or "". A target whose own
         names are a risky word (button "Delete selected", an icon button with
@@ -2554,7 +2575,8 @@ class SafetyGate:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
                 # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
                 async with asyncio.timeout(self.timeout_s):
-                    answers = await self.decider.decide([question], text=text, images=images)
+                    alone = isinstance(self.decider, LocalDecider) and self.names_itself(cmd, targets)
+                    answers = await self.decider.decide([question], text=action if alone else text, images=images)
                 backend = getattr(self.decider, "name", "decider")
             except MalformedDecision:
                 # It answered, with nothing usable (decide/nemotron.py): like

@@ -8,14 +8,24 @@ import math
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncGenerator, AsyncIterator
 from urllib.request import getproxies
 
 import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import DAILY, IN_FLIGHT, NOT_IN_PLAN, SPENT, WEB_PAGE, ProviderError, StreamTiming, parse_retry_after
+from .base import (
+    DAILY,
+    IN_FLIGHT,
+    NOT_IN_PLAN,
+    SPENT,
+    WEB_PAGE,
+    ProviderError,
+    StreamTiming,
+    parse_retry_after,
+    reads_text_only,
+)
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -319,7 +329,7 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[dict[str, Any], None]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
@@ -333,7 +343,7 @@ async def sse_json(
             except RuntimeError:
                 body = b""
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {reason}"
-            if resp.status_code == 404 and model_spec:
+            if resp.status_code == 404 and model_spec and not reads_text_only(text):
                 text += model_not_found_hint(model_spec)
             raise ProviderError(
                 text,

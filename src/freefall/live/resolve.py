@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..capture.ring import FrameRing
-from ..commands import POINTER, Command, parse_line
+from ..commands import GRID, NORM1000, Command, coordinate_space, grid_to_px, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
@@ -400,8 +400,6 @@ class ProviderGrounder:
         self.output_tokens = 0
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
-        from ..commands import GRID, NORM1000, coordinate_space, grid_to_frame
-
         grid = coordinate_space(self.provider) == NORM1000  # e.g. Gemini models point on a 0-1000 grid
         units = (
             f"on a 0-{GRID} grid (0 0 top-left, {GRID} {GRID} bottom-right)"
@@ -423,19 +421,29 @@ class ProviderGrounder:
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
-        for line in text.splitlines():
-            if grid:
-                p = parse_line(line, width=GRID + 1, height=GRID + 1)
-                p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
-            else:
-                p = parse_line(line, width=frame.width, height=frame.height)
-            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
-                # A scroll anchor isn't a target, and later coordinates may
-                # refer to the screen after scrolling.
-                if p.verb == "scroll":
-                    return None
-                return int(p.args["x"]), int(p.args["y"])
-        return None
+        # Only a single click identifies the target. A scroll anchor can be
+        # the centre of the screen even when the target is nowhere in sight.
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines:
+            return None
+        width, height = (GRID + 1, GRID + 1) if grid else (frame.width, frame.height)
+        parsed = [parse_line(line, width=width, height=height) for line in lines]
+        if any(not isinstance(cmd, Command) for cmd in parsed):
+            return None
+        clicks = [cmd for cmd in parsed if cmd.verb == "click"]
+        if len(clicks) != 1 or any(cmd.verb not in {"click", "say"} for cmd in parsed):
+            return None
+        if any("not found" in str(cmd.args.get("text", "")).casefold() for cmd in parsed if cmd.verb == "say"):
+            return None
+        cmd = clicks[0]
+        if not isinstance(cmd, Command) or cmd.verb != "click":
+            return None
+        if cmd.args["button"] != "left" or cmd.args["count"] != 1:
+            return None
+        x, y = cmd.args["x"], cmd.args["y"]
+        if grid:
+            return grid_to_px(x, frame.width), grid_to_px(y, frame.height)
+        return x, y
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]

@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+from contextlib import aclosing
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -109,46 +110,48 @@ class OpenAICompatibleProvider:
             path += "/chat/completions"
         endpoint = base._replace(path=path).geturl()
         self.timing = StreamTiming(finished=False)
-        async for ev in sse_json(
+        events = sse_json(
             endpoint,
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
-            choices = ev.get("choices")
-            if choices is None:
-                choices = []
-            if not isinstance(choices, list) or not all(isinstance(c, dict) for c in choices):
-                raise ProviderError(f"{self.vendor} sent invalid stream choices")
-            for choice in choices:
-                # The planner consumes one command stream. Never interleave alternatives.
-                if choice.get("index", 0) != 0:
-                    continue
-                if "finish_reason" in choice:
-                    self.timing.mark_stop(choice["finish_reason"])
-                delta = choice.get("delta")
-                if delta is None:
-                    continue
-                if not isinstance(delta, dict):
-                    raise ProviderError(f"{self.vendor} sent an invalid stream delta")
-                text = delta.get("content")
-                if text is not None and not isinstance(text, str):
-                    raise ProviderError(f"{self.vendor} sent non-text stream content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
-            usage = ev.get("usage")
-            if isinstance(usage, dict) and usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+        )
+        async with aclosing(events):
+            async for ev in events:
+                if "error" in ev:
+                    err = ev["error"]
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                choices = ev.get("choices")
+                if choices is None:
+                    choices = []
+                if not isinstance(choices, list) or not all(isinstance(c, dict) for c in choices):
+                    raise ProviderError(f"{self.vendor} sent invalid stream choices")
+                for choice in choices:
+                    # The planner consumes one command stream. Never interleave alternatives.
+                    if choice.get("index", 0) != 0:
+                        continue
+                    if "finish_reason" in choice:
+                        self.timing.mark_stop(choice["finish_reason"])
+                    delta = choice.get("delta")
+                    if delta is None:
+                        continue
+                    if not isinstance(delta, dict):
+                        raise ProviderError(f"{self.vendor} sent an invalid stream delta")
+                    text = delta.get("content")
+                    if text is not None and not isinstance(text, str):
+                        raise ProviderError(f"{self.vendor} sent non-text stream content")
+                    if text:
+                        self.timing.mark_token()
+                        yield text
+                    if choice.get("finish_reason") == "length":
+                        self.timing.truncated = True
+                usage = ev.get("usage")
+                if isinstance(usage, dict) and usage:
+                    self.timing.input_tokens = usage.get("prompt_tokens")
+                    self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.mark_done()
 
 

@@ -11,6 +11,7 @@ import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 import pytest
 
 from freefall import catalog
@@ -18,8 +19,8 @@ from freefall.cli import main
 from freefall.config import Config, load_config
 from freefall.providers import get_provider
 from freefall.providers.base import Frame, Message, ProviderError, ToolSpec
-from freefall.providers.openai_compatible import is_ollama
-from freefall.providers.vercel import tool_call_line
+from freefall.providers.openai_compatible import OpenAICompatibleProvider, is_ollama
+from freefall.providers.vercel import VercelProvider, tool_call_line
 
 KEY = "vck_test0000secret0000value0000"
 OR_KEY = "sk-or-v1-test0000secret0000value"
@@ -187,6 +188,34 @@ def test_vercel_needs_a_named_model_and_a_key(monkeypatch):
     assert p.base_url == "https://ai-gateway.vercel.sh/v1"
     with pytest.raises(ProviderError, match="AI_GATEWAY_API_KEY"):
         collect(p)
+
+
+@pytest.mark.parametrize("adapter", [VercelProvider, OpenAICompatibleProvider])
+@pytest.mark.parametrize("stop", ["error", "close"])
+def test_chat_stream_releases_response_before_returning(offline, monkeypatch, adapter, stop):
+    async def body():
+        yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        yield b'data: {"error":{"message":"busy"}}\n\n'
+        pytest.fail("the caller should not drain the response")
+
+    async def run():
+        response = httpx.Response(200, content=body())
+        transport = httpx.MockTransport(lambda request: response)
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr("freefall.providers._http.client", lambda url: client)
+            provider = adapter("a/b", KEY, "https://example.invalid")
+            stream = provider.stream([Message("user", "hello")])
+            assert await anext(stream) == "hello"
+            assert not response.is_closed
+            if stop == "error":
+                with pytest.raises(ProviderError, match="busy"):
+                    await anext(stream)
+            else:
+                await stream.aclose()
+            assert response.is_closed
+            assert not client.is_closed
+
+    asyncio.run(run())
 
 
 def test_vercel_errors_never_carry_the_key(offline, server, monkeypatch, caplog):

@@ -15,6 +15,7 @@ and safety gate as text.
 from __future__ import annotations
 
 import json
+from contextlib import aclosing
 from typing import Any, AsyncIterator, Sequence
 
 from ..commands import quote
@@ -98,37 +99,39 @@ class VercelProvider(OpenAICompatibleProvider):
             raise ProviderError("no base URL for vercel")
         self.timing = StreamTiming(finished=False)
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
-        async for ev in sse_json(
+        events = sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
             payload=self.request(messages, images, tools, max_tokens),
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
-            for choice in ev.get("choices") or []:
-                if "finish_reason" in choice:
-                    self.timing.mark_stop(choice["finish_reason"])
-                delta = choice.get("delta") or {}
-                text = delta.get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                for tc in delta.get("tool_calls") or []:
-                    slot = calls.setdefault(int(tc.get("index", len(calls))), {"name": "", "arguments": ""})
-                    fn = tc.get("function") or {}
-                    slot["name"] += fn.get("name") or ""
-                    slot["arguments"] += fn.get("arguments") or ""
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+        )
+        async with aclosing(events):
+            async for ev in events:
+                if "error" in ev:
+                    err = ev["error"]
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
+                for choice in ev.get("choices") or []:
+                    if "finish_reason" in choice:
+                        self.timing.mark_stop(choice["finish_reason"])
+                    delta = choice.get("delta") or {}
+                    text = delta.get("content")
+                    if text:
+                        self.timing.mark_token()
+                        yield text
+                    for tc in delta.get("tool_calls") or []:
+                        slot = calls.setdefault(int(tc.get("index", len(calls))), {"name": "", "arguments": ""})
+                        fn = tc.get("function") or {}
+                        slot["name"] += fn.get("name") or ""
+                        slot["arguments"] += fn.get("arguments") or ""
+                    if choice.get("finish_reason") == "length":
+                        self.timing.truncated = True
+                usage = ev.get("usage")
+                if usage:
+                    self.timing.input_tokens = usage.get("prompt_tokens")
+                    self.timing.output_tokens = usage.get("completion_tokens")
         for _, call in sorted(calls.items()):
             if call["name"]:
                 self.timing.mark_token()

@@ -1017,15 +1017,53 @@ def test_grounder_follows_the_provider_coordinate_space():
     assert asyncio.run(grounder(px).locate("Search", frame)) == (500, 500)
     assert "1000x800" in px.prompt
 
-    # Gemini may narrate before pointing at the visible target.
-    for verb in ("click", "double", "move"):
-        reply = f'say "Here is Search"\n{verb} 250 200'
-        assert asyncio.run(grounder(Stub("pixels", reply)).locate("Search", frame)) == (250, 200)
-        assert asyncio.run(grounder(Stub("norm1000", reply)).locate("Search", frame)) == (250, 160)
+    # Benign narration may precede the one primary click. Other actions do not
+    # identify a target, and "not found" cannot be followed by a guessed click.
+    reply = 'say "Here is Search"\nclick 250 200'
+    assert asyncio.run(grounder(Stub("pixels", reply)).locate("Search", frame)) == (250, 200)
+    assert asyncio.run(grounder(Stub("norm1000", reply)).locate("Search", frame)) == (250, 160)
 
     # A document scroll is anchored at the screen center, not on Search.
-    for reply in ("scroll 500 400 0 100", "scroll 500 400 0 100\nclick 20 30"):
+    for reply in (
+        "scroll 500 400 0 100",
+        "scroll 500 400 0 100\nclick 20 30",
+        "move 20 30",
+        "double 20 30",
+        "click 20 30 right",
+        "click 20 30 left x3",
+        "click 20 30\nclick 40 50",
+        'say "not found"\nclick 20 30',
+    ):
         assert asyncio.run(grounder(Stub("pixels", reply)).locate("Search", frame)) is None
+
+
+def test_live_scroll_anchor_cannot_become_a_click_target():
+    from freefall.providers.fake import FakeProvider
+    from freefall.providers.gemini_computer_use import action_to_lines
+
+    async def run():
+        s, _ = local_session()
+        s.capabilities.clear()
+        s.cfg.grounder = "fake"
+        await s.live_start()
+        try:
+            frame = s.ring.newest()
+            (scroll,) = action_to_lines(
+                "scroll_document", {"direction": "down"}, width=frame.width, height=frame.height
+            )
+            s.live.resolver.grounder.provider = FakeProvider(script=[scroll, scroll, "click 35 20\n"])
+            found = await s.live.tool_find("Search button")
+            assert not found["found"] and "ref" not in found
+            result = await s.live.tool_act(['click @"Search button"'])
+            assert not result["ok"] and "could not find" in result["error"]
+            assert not s.live.refs and not s.acted
+
+            result = await s.live.tool_act(['scroll @"Search results" 0 5'])
+            assert result["ok"] and result["done"][0].startswith("scroll 35 20 0 5 ")
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
 
 
 def test_act_failed_ignores_words_inside_the_command():

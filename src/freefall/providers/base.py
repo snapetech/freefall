@@ -85,7 +85,18 @@ BLIP_MAX_WAIT_S = 5.0
 LIMIT_MAX_WAIT_S = 60.0
 LIMIT_TOTAL_WAIT_S = 120.0
 LIMIT_WAITS_S = (1.0, 5.0, 15.0, 30.0)
+_NO_PICTURES = re.compile(
+    r"(?:support|missing data required for) image input|image input is not supported|"
+    r"image_url\W{1,3}is (?:not|only) supported|unknown variant \W?image_url|"
+    r"at most 0 image|not a multimodal model|not support images(?=[.,;\"]|$)|image inputs are not supported",
+    re.I,
+)
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+
+
+def reads_text_only(error: str) -> bool:
+    """The server refused the picture of the screen: this model cannot see it."""
+    return bool(_NO_PICTURES.search(error))
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -255,6 +266,8 @@ def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     for e in _chain(exc):
         status = _status(e)
+        if isinstance(e, ProviderError) and reads_text_only(str(e)):
+            return "This model cannot see your screen: it reads text only. Pick a model that takes images."
         if step := _blocked_on_the_way(e, status):
             return step
         if status == 402 and IN_FLIGHT in str(e):
