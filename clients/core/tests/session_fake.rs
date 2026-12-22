@@ -697,6 +697,26 @@ fn each_capture_cycle_reads_the_live_display_layout() {
 }
 
 #[test]
+fn a_read_that_stopped_at_its_limit_says_more_is_not_listed() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Delete", [600, 300, 80, 30], true));
+    let mut table = |cut: bool| {
+        h.cut_short.set(cut);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    assert_eq!(table(false)["truncated"], json!(null));
+    let cut = table(true);
+    assert_eq!((&cut["truncated"], &cut["unchanged"]), (&json!(true), &json!(null)));
+    assert_eq!(cut["elements"][0]["title"], json!("Delete"));
+    assert_eq!(table(true)["unchanged"], json!(true));
+    let whole = table(false);
+    assert_eq!((&whole["truncated"], &whole["unchanged"]), (&json!(null), &json!(null)));
+}
+
+#[test]
 fn session_create_carries_the_platform() {
     let (client_end, brain_end) = mem_pair();
     let mut brain = Brain(brain_end);

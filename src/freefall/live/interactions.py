@@ -48,7 +48,7 @@ from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..redact import redact
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, MissingLiveKey, Usage, resample_pcm16
+from .base import LiveEvent, MissingLiveKey, Usage, resample_pcm16, with_now
 
 DEFAULT_MODEL = "gemini-live-duplex-1"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -181,10 +181,12 @@ class GeminiInteractionsBackend:
             additional_headers={"x-goog-api-key": self._key},
             max_size=16 << 20,
             proxy=ws_proxy(self.url),
+            happy_eyeballs_delay=0.25,
         )
         self._ws = await self._cm.__aenter__()
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+        system = with_now(system)
         self._system, self._tools = system, tuple(tools)
         self._closed = False
         await self._open()

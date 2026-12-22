@@ -116,7 +116,7 @@ def test_connect_creates_an_unstored_interaction_with_the_tools():
         create = sock.sent[0]
         assert create["event_type"] == "interaction.create"
         assert create["model"] == "gemini-live-duplex-1" and create["store"] is False
-        assert create["system_instruction"] == "be brief"
+        assert create["system_instruction"].startswith("be brief\n")
         assert [t["name"] for t in create["tools"]] == [t.name for t in TOOLS]
         assert all(t["type"] == "function" for t in create["tools"])
         assert create["generation_config"]["audio_config"]["input_stream"] == "audio/pcm;rate=16000"

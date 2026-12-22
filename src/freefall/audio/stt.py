@@ -35,6 +35,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
+from ..providers.base import BLIP_MAX_WAIT_S, ProviderError, blip_delay, parse_retry_after
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
@@ -109,6 +110,28 @@ def missing_key(stt: object) -> bool:
     return getattr(stt, "key_missing", False) is True
 
 
+def _failed(resp: httpx.Response) -> ProviderError:
+    return ProviderError(
+        f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}",
+        status=resp.status_code,
+        retry_after=parse_retry_after(resp.headers.get("retry-after")),
+    )
+
+
+def second_try(spec: str, exc: Exception) -> float | None:
+    """Return a short retry delay for a transient remote speech failure."""
+    if is_local(spec) or split_spec(spec)[0] == LOCAL_VENDOR or isinstance(exc, httpx.TimeoutException):
+        return None
+    wait = blip_delay(exc)
+    if wait is not None:
+        return wait
+    # A 429 with Retry-After is an explicit short throttle, not the account
+    # quota signal handled by the planner's longer limit flow.
+    if isinstance(exc, ProviderError) and exc.status == 429 and exc.retry_after is not None:
+        return min(BLIP_MAX_WAIT_S, exc.retry_after)
+    return None
+
+
 class STT(Protocol):
     name: str
 
@@ -166,7 +189,7 @@ class OpenAITranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise _failed(resp)
         try:
             payload = resp.json()
         except ValueError as exc:
@@ -222,7 +245,7 @@ class GeminiTranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise _failed(resp)
         for candidate in resp.json().get("candidates", []):
             parts = [
                 part.get("text", "")
@@ -407,7 +430,7 @@ class DeepSeekTranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise _failed(resp)
         return (resp.json().get("text") or "").strip()
 
 
@@ -464,7 +487,7 @@ class SarvamTranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise _failed(resp)
         return (resp.json().get("transcript") or "").strip()
 
 

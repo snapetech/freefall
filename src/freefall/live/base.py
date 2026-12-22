@@ -8,7 +8,10 @@ agent transcripts, agent audio, function calls, barge-in, usage). The
 
 from __future__ import annotations
 
+import sys
+import time
 from dataclasses import dataclass, field
+from email.utils import formatdate
 from typing import Any, AsyncIterator, Protocol, Sequence
 
 from ..providers.base import ProviderError
@@ -104,6 +107,22 @@ class LiveBackend(Protocol):
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None: ...
     def events(self) -> AsyncIterator[LiveEvent]: ...
     async def close(self) -> None: ...
+
+
+def read_time_zone() -> None:
+    """Refresh Python's view if the user's local time zone changed."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.PyDLL("ucrtbase")._tzset()
+    else:
+        time.tzset()
+
+
+def with_now(system: str) -> str:
+    """Add the user's current local date and time for relative-date requests."""
+    read_time_zone()
+    return f"{system}\n\nNow, as this starts: {formatdate(localtime=True)}, the user's local time"
 
 
 def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:

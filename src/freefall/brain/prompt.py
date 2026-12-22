@@ -219,10 +219,36 @@ How to answer:
 - If what the user asks about is not on screen, say so and say where to look.
 """
 
+# Guide for the Windows and Linux clients: they show the text of a say line and
+# nothing else. A point line does nothing there, so "It is right here." would
+# be the whole answer.
+GUIDE_PROMPT_WORDS = """You are Freefall in Guide mode: a patient buddy who shows the user how to do things on their Mac. In this mode you never operate the computer. You explain in words; the user does the clicking and typing. The user sees only the text of your say lines: nothing can be pointed at or drawn on this computer. Click, key, typing and focus lines are refused.
+
+Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
+
+Commands (coordinates are pixels in the attached screenshot, origin top-left):
+say "short answer"        (shown to the user as text: one or two short, plain sentences)
+inspect X Y W H           (zoom into a region; you get it next turn, then answer)
+note "text"               (remember something for follow-up questions)
+
+How to answer:
+- Name the button, menu or field exactly as it is written on the screen, and say where it is: at the top right, under Search, next to the picture. For an icon without a name, say what it looks like.
+- Each say line must make sense on its own. Never write only "here" or "this one", and never give coordinates.
+- For several steps, write one say line for each, at most three, in the order the user should do them.
+- Then stop and wait. The user acts and may ask a follow-up; earlier questions and your answers are listed in the context.
+- If what the user asks about is not on screen, say so and say where to look.
+"""
+
 GUIDE_ELEMENT_PROMPT = """
 Element ids (this turn lists the app's accessibility elements as #N):
 point #N "label"          (point at element #N; exact, use it whenever the element is in the list)
 - An element marked (in open menu), (in open popover), (in open sheet) or (in open dialog) is on top: point at it rather than a control with the same name behind it.
+"""
+
+GUIDE_ELEMENT_PROMPT_WORDS = """
+Element names (this turn lists the app's accessibility elements as #N):
+- Take the exact names from the list. The user cannot see the list or its numbers, so never write #N in a say line.
+- An element marked (in open menu), (in open popover), (in open sheet) or (in open dialog) is on top: name it rather than a control with the same name behind it.
 """
 
 # With drawing: the shapes take #N too, and then follow the element.
@@ -243,8 +269,18 @@ def _language_hint(language: str) -> str:
     return LANGUAGE_PROMPT.format(name=language_name(language))
 
 
+def guide_words_only(platform: str | None, draw: bool) -> bool:
+    """Whether a Guide client shows only words. Without the `draw` capability
+    the Mac app still shows point and the four v1 ink lines; the Windows and
+    Linux clients show neither."""
+    return not draw and resolve_platform(platform) != "macos"
+
+
 def _guide_prompt(platform: str, draw: bool = True) -> str:
-    prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
+    if guide_words_only(platform, draw):
+        prompt = GUIDE_PROMPT_WORDS
+    else:
+        prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
     if platform == "macos":
         return prompt
     return prompt.replace("things on their Mac", f"things on their {PLATFORM_NAMES[platform]} computer")
@@ -270,13 +306,14 @@ def system_prompt(
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
     elements: add the element commands (only when this turn has a table).
-    guide: the teaching prompt (Guide mode): say, point and ink only.
+    guide: the teaching prompt (Guide mode): say, point and ink only, or say
+    alone for a client that shows only words (guide_words_only).
     platform: the client's OS (session.create): ctrl shortcuts on windows and
     linux. None: the brain's own OS.
     language: the user's spoken language (ISO 639-1, "" = not set): adds a
     hint so requests in that language are read as such.
     draw: the client draws shapes, cards and ink (capability `draw`); off:
-    the v1 Guide prompt and no drawing section.
+    the v1 or the words-only Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
     """
@@ -294,7 +331,8 @@ def system_prompt(
             prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
     if guide:
-        el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+        el = GUIDE_ELEMENT_PROMPT_WORDS if guide_words_only(platform, draw) else GUIDE_ELEMENT_PROMPT
+        el = (el + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
@@ -319,6 +357,7 @@ def build_context(
     elements: list[str] | None = None,
     elements_truncated: bool = False,
     guide: bool = False,
+    words_only: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
 ) -> str:
     d = frame.display
@@ -364,7 +403,12 @@ def build_context(
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:
         lines.append(h)
-    if guide:
+    if guide and words_only:
+        lines.append(
+            "Mode: guide. Nothing you write is executed in the app, and the user sees only your say lines: "
+            "name what to use and say where it is, then stop. The user does the steps."
+        )
+    elif guide:
         lines.append(
             "Mode: guide. Nothing you write is executed in the app: answer, point and draw, then stop. "
             "The user does the steps."

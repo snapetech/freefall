@@ -262,6 +262,8 @@ struct Walk<'a> {
     region: [f64; 4],
     frame: [u32; 2],
     nodes: usize,
+    /// An object was left out because a walk limit was reached.
+    cut: bool,
     listed: Vec<Listed>,
 }
 
@@ -281,6 +283,7 @@ impl Walk<'_> {
 
     fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
+            self.cut = true;
             return None;
         }
         self.nodes += 1;
@@ -341,14 +344,14 @@ impl Walk<'_> {
 }
 
 /// Walk the target's applications into nodes (rects in frame pixels), and
-/// the objects behind every listable node.
+/// the objects behind every listable node, and whether a limit left anything out.
 pub fn read_tree(
     src: &mut dyn Source,
     target: TargetBinding,
     probe: &dyn ProcessProbe,
     region: [f64; 4],
     frame: [u32; 2],
-) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
+) -> Result<(Vec<AxNode>, Vec<Listed>, bool), String> {
     let apps = target_apps(src, target, probe)?;
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
@@ -359,6 +362,7 @@ pub fn read_tree(
         region,
         frame,
         nodes: 0,
+        cut: false,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -367,7 +371,7 @@ pub fn read_tree(
             roots.push(to_ax(&a, target));
         }
     }
-    Ok((roots, w.listed))
+    Ok((roots, w.listed, w.cut))
 }
 
 /// The listed object an element of the table refers to (same role, title,
@@ -758,7 +762,8 @@ pub mod tests {
         let target = TargetBinding { pid: 10, start_time: 7 };
         let probe = Alive(HashMap::from([(10, 7), (20, 9)]));
         // Frame shows global [100,100,400,300] at 800x600 (scale 2).
-        let (roots, listed) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        let (roots, listed, cut) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        assert!(!cut, "walk completed");
         assert!(
             bus.info_reads.iter().all(|o| o.bus != ":1.9"),
             "the other app's objects are never read, even embedded"
@@ -810,8 +815,24 @@ pub mod tests {
             pid: 10,
             start_time: 99,
         };
-        let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
+        let (roots, listed, _) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
         assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+    }
+
+    #[test]
+    fn a_walk_that_reaches_its_limit_says_so() {
+        // A list of 3,000 rows is read before the button after it.
+        let mut bus = FakeBus::fixture();
+        let rows: Vec<ObjRef> = (0..MAX_NODES).map(|i| obj(":1.5", &format!("/row{i}"))).collect();
+        for r in &rows {
+            bus.add(r.clone(), "list item", 32, "Row", [150, 150, 200, 20], vec![], None);
+        }
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.splice(0..0, rows);
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (roots, _, cut) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = freefall_client_core::privacy::element_table(&roots, target, [400, 300]);
+        assert!(cut && !table.iter().any(|e| e.title.as_deref() == Some("Go")));
     }
 
     #[test]
@@ -852,7 +873,7 @@ pub mod tests {
             .push(obj(":1.5", "/dlg"));
         let target = TargetBinding { pid: 10, start_time: 7 };
         let probe = Alive(HashMap::from([(10, 7)]));
-        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (roots, ..) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
         let (table, _) = element_table(&roots, target, [400, 300]);
         let dialog = |t: &str| {
             table

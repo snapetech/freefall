@@ -32,8 +32,12 @@ def session():
     ],
 )
 def test_transcription_failure_and_retry(session, monkeypatch, failure, reason):
+    """The message comes when it fails for good: a busy service and a dropped
+    connection get a second try first."""
+    monkeypatch.setattr("freefall.providers.base.BLIP_WAIT_S", 0.0)
     session.start = AsyncMock()
-    replies = iter([failure, 200])
+    twice = failure == 503 or isinstance(failure, (httpx.ConnectError, httpx.ReadError))
+    replies = iter([failure] * (2 if twice else 1) + [200])
 
     def respond(request):
         reply = next(replies)
@@ -55,6 +59,100 @@ def test_transcription_failure_and_retry(session, monkeypatch, failure, reason):
             assert session.start.await_args.args[0] == "try again"
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def service(session, monkeypatch):
+    """A made-up speech service: it gives `replies` in order, then writes the
+    words down. `asked` has the size of every recording it got."""
+    replies, asked = [], []
+
+    def respond(request):
+        asked.append(len(request.content))
+        reply = replies.pop(0) if replies else httpx.Response(200, json={"text": "write the list down"})
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(stt, "client", lambda _: client)
+    monkeypatch.setattr(local_speech, "downloaded", lambda **kw: None)
+    session.start = AsyncMock()
+    return replies, asked
+
+
+@pytest.mark.parametrize(
+    ("failure", "wait"),
+    [
+        (httpx.Response(503, json={"error": "busy"}), 1.0),
+        (httpx.Response(429, headers={"retry-after": "3"}, json={"error": "slow down"}), 3.0),
+        (httpx.Response(429, headers={"retry-after": "600"}, json={"error": "slow down"}), 5.0),
+        (httpx.RemoteProtocolError("dropped"), 1.0),
+    ],
+)
+@pytest.mark.parametrize("vendor", ["openai-compatible:test", "gemini:test", "deepseek:asr"])
+def test_a_talk_survives_one_moment_of_failure(session, service, monkeypatch, failure, wait, vendor):
+    replies, asked = service
+    replies.append(failure)
+    if vendor.startswith("gemini"):
+        text = {"candidates": [{"content": {"parts": [{"text": "write the list down"}]}}]}
+        replies.append(httpx.Response(200, json=text))
+    monkeypatch.setenv("GEMINI_API_KEY", "made-up-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "made-up-key")
+    session.cfg.stt = vendor
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    async def run():
+        with patch("freefall.server.session.asyncio.sleep", sleep):
+            await session.listen(SPEECH)
+
+    asyncio.run(run())
+    assert session.start.await_args.args[0] == "write the list down"
+    session.emit.assert_not_awaited()
+    assert waits == [wait] and len(asked) == 2 and asked[0] == asked[1]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.Response(401, json={"error": "bad key"}), httpx.Response(400, json={}), httpx.ReadTimeout("30 s")],
+)
+def test_no_second_try_for_a_refused_key_or_after_a_timeout(session, service, failure):
+    replies, asked = service
+    replies.append(failure)
+    asyncio.run(session.listen(SPEECH))
+    session.start.assert_not_awaited()
+    session.emit.assert_awaited_once()
+    assert len(asked) == 1
+
+
+def test_a_downloaded_model_is_used_at_once(session, service, monkeypatch):
+    replies, asked = service
+    replies.append(httpx.Response(503, json={}))
+    monkeypatch.setattr(local_speech, "downloaded", lambda **kw: "fake:hello")
+    monkeypatch.setattr("freefall.server.session.second_try", lambda *a: pytest.fail("no wait here"))
+    asyncio.run(session.listen(SPEECH))
+    assert session.start.await_args.args[0] == "hello" and len(asked) == 1
+
+
+def test_stop_ends_the_wait_for_the_second_try(session, service):
+    replies, asked = service
+    replies.append(httpx.Response(429, headers={"retry-after": "5"}, json={}))
+
+    async def run():
+        session.transcription = asyncio.create_task(session.listen(SPEECH))
+        while not asked:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        async with asyncio.timeout(1):
+            await session.stop()
+        assert session.transcription.cancelled()
+
+    asyncio.run(run())
+    session.start.assert_not_awaited()
+    assert len(asked) == 1
 
 
 def test_on_device_failure_hides_model_details_but_keeps_setup_advice(session):

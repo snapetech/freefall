@@ -45,6 +45,7 @@ class OpenAIRealtime:
             ssl=ssl.create_default_context(cafile=certifi.where()),
             additional_headers={"Authorization": f"Bearer {key}"},
             proxy=ws_proxy(url),
+            happy_eyeballs_delay=0.25,
         ) as ws:
             self.timing.mark_headers()
 

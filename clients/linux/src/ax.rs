@@ -13,6 +13,7 @@ pub struct AtspiAx<S: Source> {
     probe: Box<dyn ProcessProbe>,
     /// Objects behind the last tree read (the session re-reads right before acting).
     listed: Vec<Listed>,
+    cut: bool,
     last_target: Option<TargetBinding>,
 }
 
@@ -22,6 +23,7 @@ impl<S: Source> AtspiAx<S> {
             src,
             probe,
             listed: Vec::new(),
+            cut: false,
             last_target: None,
         }
     }
@@ -29,10 +31,15 @@ impl<S: Source> AtspiAx<S> {
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
+        let (roots, listed, cut) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
         self.listed = listed;
+        self.cut = cut;
         self.last_target = Some(target);
         Ok(roots)
+    }
+
+    fn cut_short(&self) -> bool {
+        self.cut
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

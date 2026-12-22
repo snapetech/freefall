@@ -135,6 +135,7 @@ struct SavedTable {
     id: String,
     size: [u32; 2],
     entries: Vec<privacy::TableEntry>,
+    truncated: bool,
 }
 
 pub struct Client<T: Transport> {
@@ -390,10 +391,12 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
-        let (entries, truncated) = privacy::table_entries(&tree, target, size);
+        let (entries, table_truncated) = privacy::table_entries(&tree, target, size);
+        let truncated = table_truncated || self.b.ax.cut_short();
         if let Some(last) = self.tables.back()
             && last.size == size
             && last.entries == entries
+            && last.truncated == truncated
         {
             let table = last.id.clone();
             return self.send(
@@ -415,6 +418,7 @@ impl<T: Transport> Client<T> {
             id: table.clone(),
             size,
             entries,
+            truncated,
         });
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();

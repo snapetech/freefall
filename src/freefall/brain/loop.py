@@ -31,6 +31,7 @@ from ..commands import (
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
+    SHOW_VERBS,
     Command,
     LineParser,
     Rejected,
@@ -70,7 +71,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .prompt import build_context, guide_words_only, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -738,7 +739,11 @@ class Brain:
             return True
         if not self.cfg.guide and not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
             return True  # a type line too long for this backend, and the rest of its turn
-        return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+        return self.cfg.guide and (cmd.verb not in GUIDE_VERBS or self._shows_nothing(cmd))
+
+    def _shows_nothing(self, cmd: Command) -> bool:
+        """A pointer or drawing line for a Guide client that shows only words."""
+        return cmd.verb in SHOW_VERBS and guide_words_only(self.cfg.platform, self.cfg.draw)
 
     def _lets_go(self, cmd: Command) -> bool:
         """A release that lets go of something: any key, or the mouse while it is held."""
@@ -813,11 +818,11 @@ class Brain:
                 self._log("background_refused", line=cmd.raw)
             self._finish_timing(timing)
             return
-        self.confirmed.append(f"{cmd.as_written} (refused: guide mode never acts)")
-        self.feedback.append(
-            f"{cmd.as_written} refused: Guide mode never acts. Show it with point, circle or arrow "
-            "and let the user do it."
-        )
+        words = guide_words_only(self.cfg.platform, self.cfg.draw)
+        why = "the user sees only your say lines" if self._shows_nothing(cmd) else "Guide mode never acts"
+        how = "Say what to use and where it is" if words else "Show it with point, circle or arrow"
+        self.confirmed.append(f"{cmd.as_written} (refused: {why[0].lower()}{why[1:]})")
+        self.feedback.append(f"{cmd.as_written} refused: {why}. {how} and let the user do it.")
         self.print(f"  REFUSED {cmd.raw}: guide mode")
         self._log("guide_refused", line=cmd.raw)
         self._finish_timing(timing)
@@ -1905,6 +1910,7 @@ class Brain:
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
+            words_only=guide_words_only(self.cfg.platform, self.cfg.draw),
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
         context = build_context(**parts)
