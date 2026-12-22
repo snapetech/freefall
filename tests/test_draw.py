@@ -385,11 +385,12 @@ def check_guide_without_draw(monkeypatch, platform):
     async def run():
         async with client(capabilities=("ax.query",), target=None, platform=platform) as (ws, s):
             await send(ws, "input.text.append", text="where is it")
-            # Windows and Linux Guide clients show words only; the drawings
-            # in the planner reply are refused inside the brain.
-            lines = await answer_all(ws, 1)
+            # macOS keeps the v1 circle; Windows and Linux Guide clients show
+            # words only, so their drawing lines are refused inside the brain.
+            expected = ["circle 40 18 12", 'say "done"'] if platform == "macos" else ['say "done"']
+            lines = await answer_all(ws, len(expected))
             await until(ws, "task.updated", state="done")
-            assert lines == ['say "done"']
+            assert lines == expected
             prompt = planner.calls[0]["messages"][0].content
             assert prompt.startswith(system_prompt(guide=True, platform=platform, draw=False))
             if platform != "macos":

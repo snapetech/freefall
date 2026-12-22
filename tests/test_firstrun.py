@@ -246,7 +246,7 @@ def test_serve_prints_a_client_url_but_binds_the_bare_host(host, monkeypatch, ca
     serve = AsyncMock()
     monkeypatch.setattr("freefall.server.serve", serve)
     assert main(["serve", "--host", host, "--port", "8799", "--provider", "fake:demo"]) == 0
-    serve.assert_awaited_once_with(host, 8799, ANY, on_listening=ANY)
+    serve.assert_awaited_once_with(host, 8799, ANY, on_listening=ANY, owner_token=None)
     serve.await_args.kwargs["on_listening"]()
     url = urlsplit(capsys.readouterr().out.split("brain listening on ")[1].split()[0])
     assert (url.scheme, url.hostname, url.port, url.path) == ("ws", host, 8799, "/v1/session")
