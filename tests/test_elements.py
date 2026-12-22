@@ -153,6 +153,14 @@ def test_prompt_lists_elements_in_the_models_space():
     assert 'statictext "result-label" = "No search yet"' in t.state_text()
 
 
+def test_unnamed_controls_do_not_crowd_out_the_result_in_app_state():
+    unnamed = [dict(n=i, role="AXButton", x=0, y=i, w=4, h=1) for i in range(5, 45)]
+    t = table(*unnamed, RESULT, SEARCH)
+    assert t.state_text(0) == ""
+    assert t.state_text(1) == 'statictext "result-label" = "No search yet"'
+    assert t.state_text() == 'statictext "result-label" = "No search yet"; button "Search"'
+
+
 def test_store_waits_for_a_table_of_the_frame():
     async def run():
         s = ElementStore()

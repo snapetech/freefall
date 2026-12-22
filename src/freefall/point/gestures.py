@@ -116,7 +116,7 @@ class Lane:
 def presses_twice(rows, threshold: float = 0.5) -> bool:
     """A double click: wait for the whole step before asking again."""
     for column in (2, 3):
-        down = [r[column] >= threshold for r in rows]
+        down = [r[column] > threshold for r in rows]
         if sum(1 for before, now in zip([False, *down[:-1]], down) if now and not before) >= 2:
             return True
     return False

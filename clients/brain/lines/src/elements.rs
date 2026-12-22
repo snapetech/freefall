@@ -154,7 +154,10 @@ impl ElementTable {
     /// `state_text`: names and values for a decision question.
     pub fn state_text(&self, limit: usize) -> String {
         let mut parts = vec![];
-        for (_, el) in self.elements.iter().take(limit) {
+        for (_, el) in &self.elements {
+            if parts.len() >= limit {
+                break;
+            }
             let name = element_name(&Value::Object(el.clone()));
             let value = el.get("value").and_then(Value::as_str).unwrap_or("");
             if name.is_empty() && value.is_empty() {
@@ -334,6 +337,21 @@ mod tests {
         );
         assert_eq!(t.lines("norm1000", 1), vec!["#1 button \"Send\" @75,67".to_string()]);
         assert_eq!(t.state_text(40), "button \"Send\"; textfield = \"a b\"");
+    }
+
+    #[test]
+    fn unnamed_controls_do_not_use_the_state_text_budget() {
+        let t = parse_table(&obj(json!({
+            "table": "t1", "frame_seq": 3, "frame": [400, 300],
+            "elements": [
+                {"n": 1, "role": "AXButton", "x": 10, "y": 10, "w": 40, "h": 20},
+                {"n": 2, "role": "AXStaticText", "value": "Saved", "x": 10, "y": 40, "w": 40, "h": 20},
+                {"n": 3, "role": "AXButton", "title": "Close", "x": 10, "y": 70, "w": 40, "h": 20},
+            ],
+        })))
+        .unwrap();
+        assert_eq!(t.state_text(0), "");
+        assert_eq!(t.state_text(1), "statictext = \"Saved\"");
     }
 
     #[test]

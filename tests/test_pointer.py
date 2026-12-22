@@ -80,6 +80,22 @@ def rows(x, y, left=(0, 0, 0, 0), right=0, scroll=0):
     return [[x, y, float(left[i]), float(right if i == 0 else 0), float(scroll if i == 0 else 0)] for i in range(4)]
 
 
+@pytest.mark.parametrize("threshold, level, double", [(0.3, 0.4, True), (0.7, 0.6, False), (0.5, 0.5, False)])
+def test_double_click_pacing_matches_the_playback_threshold(threshold, level, double):
+    from freefall.point.dexter import _Steps
+    from freefall.point.gestures import classify
+    from freefall.point.wire import Actions
+
+    step = tuple(tuple(row) for row in rows(0.5, 0.5, left=(level, 0, level, 0)))
+    assert (classify(step, False, threshold).kind == "double") is double
+    player = _Steps(stride=1, button_threshold=threshold)
+    player.requested(0)
+    player.take(Actions("session", step, 2, 0, 12.5, None), frame=1)
+    # Ordinary steps can overlap by two rows; double clicks must finish first.
+    assert player.due(3) is not double
+    assert player.due(5)
+
+
 class FakeDexter:
     """Speaks protocol 106. Answers each requested obs with the next scripted step."""
 

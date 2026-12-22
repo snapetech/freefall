@@ -131,7 +131,9 @@ class ElementTable:
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""
         parts = []
-        for el in list(self.elements.values())[:limit]:
+        for el in self.elements.values():
+            if len(parts) >= limit:
+                break
             name, value = element_name(el), el.get("value")
             if not (name or value):
                 continue
