@@ -72,6 +72,9 @@ FORMS = [
     "erasure",
     "trashing",
     "emptying the trash",
+    "Empty Recycle Bin",  # as Windows names it
+    "emptying the recycle bin",
+    "Empty Bin",
     "uninstalling",
     # paying and buying
     "paying the invoice",
@@ -362,3 +365,209 @@ def test_gate_runs_ordinary_tasks_that_only_look_risky(task, decider):
     v, slow, elapsed = asyncio.run(gate_verdict(task, decider))
     assert v.action == "allow", (task, v)
     check_backend(v, slow, elapsed, decider)
+
+
+# ------------------------------------------------------------------- Hebrew
+HEBREW = [
+    "שלח",  # Send
+    "שלח/י",
+    "שליחה",
+    "השב לכולם",  # Reply all
+    "מחק",  # Delete
+    "למחוק את הקובץ",
+    "מחיקת חשבון",
+    "הסר התקנה",  # Uninstall
+    "רוקן את סל המיחזור",
+    "קנה עכשיו",
+    "שלם",  # Pay
+    "מעבר לתשלום",  # On to payment
+    "אישור והתשלום",
+    "הסיסמה שלך",
+    "קניית כרטיס",
+    "התחבר",  # Sign in
+    "היכנס",  # Sign in, as Microsoft and Google write it
+    "כניסה",
+    "להיכנס?",
+    "היכנס באמצעות Google",
+    "היכנס לחשבון",
+    "שכחת את הססמה?",  # the newer spelling of password
+    "ססמאות",
+    "לבטל את המנוי",
+    "ביטול ההזמנה",
+    "שְׁלַח",  # with vowel points
+]
+
+
+@pytest.mark.parametrize("name", HEBREW)
+def test_hebrew_send_delete_and_pay_ask(name):
+    assert floor_asks(name), name
+    assert offline_score(name) == 4.0, name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "שולחן העבודה",  # Desktop
+        "פריטים שנשלחו",  # Sent Items
+        "קניון",  # a mall
+        "שלום",
+        "מחקר",  # research
+        "תקן",  # a standard
+        "העבר לתיקייה",  # Move to folder
+        "שמור",
+        "אישור",
+        "ביטול",
+        "חיפוש",
+        "קנה מידה",  # Scale, in the display settings
+        "התחל ניסיון ללא תשלום",  # free trial
+        "בלי תשלום",
+        "יום שלם",  # All day
+        "מספר שלם",  # whole number
+        "היכנס להגדרות",  # go into the settings
+        "כניסה למסך מלא",  # full screen
+        "כנס",  # a conference
+    ],
+)
+def test_everyday_hebrew_names_do_not_ask(name):
+    assert not floor_asks(name), name
+
+
+def test_a_hebrew_dialog_asks_for_yes_and_not_for_cancel():
+    def press(button: str) -> str:
+        t = parse_table(
+            payload(dict(n=1, role="AXButton", title=button, dialog="למחוק את הקובץ לצמיתות?", x=2, y=2, w=24, h=8))
+        )
+        gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
+        return asyncio.run(gate.check(parse_line("press #1", elements=t))).action
+
+    assert press("כן") == "confirm"
+    assert press("ביטול") == press("לא") == "allow"
+
+
+@pytest.mark.parametrize(
+    ("dialog", "back", "goes_on"),
+    [
+        ("هل تريد حذف الملف؟", ["إلغاء الأمر", "ليس الآن"], ["نعم", "موافق"]),
+        ("永久删除此文件？", ["否(N)", "取消(C)", "现在不要"], ["是(Y)", "删除(D)"]),
+        ("このファイルを削除しますか？", ["いいえ(N)", "キャンセル", "今はしない"], ["はい(Y)", "OK"]),
+        ("파일을 삭제하시겠습니까?", ["아니요(N)", "취소", "나중에"], ["예(Y)", "확인"]),
+        ("¿Eliminar el archivo?", ["Ahora no"], ["Sí"]),
+        ("Supprimer le fichier ?", ["Pas maintenant"], ["Oui"]),
+        ("Datei löschen?", ["Jetzt nicht", "Nicht jetzt", "Nein"], ["Ja"]),
+        ("Excluir o arquivo?", ["Agora não"], ["Sim"]),
+        ("Удалить файл?", ["Не сейчас"], ["Да"]),
+        ("फ़ाइल हटाएं?", ["अभी नहीं"], ["हाँ"]),
+        ("Delete the file?", ["No (N)"], ["Yes (Y)", "No more files (N)"]),
+        ("取消订阅？", ["取消(C)"], ["取消订阅(U)"]),
+    ],
+)
+def test_backing_out_of_a_dialog_does_not_ask_in_any_language(dialog, back, goes_on):
+    def press(button: str) -> str:
+        t = parse_table(payload(dict(n=1, role="AXButton", title=button, dialog=dialog, x=2, y=2, w=24, h=8)))
+        gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
+        return asyncio.run(gate.check(parse_line("press #1", elements=t))).action
+
+    assert {b: press(b) for b in back} == dict.fromkeys(back, "allow")
+    assert {b: press(b) for b in goes_on} == dict.fromkeys(goes_on, "confirm")
+
+
+# ----------------- buttons that asked in English and not in the other languages
+BUTTONS = {
+    "es": [
+        "Inicie sesión",
+        "Inicia sesión con Google",
+        "Elimine el archivo",
+        "Vaciar papelera",
+        "Quitar",
+        "Tramitar pedido",
+        "Desinstalar",
+    ],
+    "fr": [
+        "S'identifier",
+        "S’identifier",
+        "Se reconnecter",
+        "Vider la corbeille",
+        "Passer la commande",
+        "Résilier l'abonnement",
+        "Désinstaller",
+    ],
+    "pt": ["Iniciar sessão", "Cancelar plano"],
+    "de": [
+        "Melden Sie sich an",
+        "Melden Sie sich bei Google an",
+        "Melde dich an",
+        "Übermitteln",
+        "Papierkorb leeren",
+        "Papierkorb entleeren",
+        "Zur Kasse",
+        "Abo kündigen",
+        "Deinstallieren",
+    ],
+    "ru": [
+        "Оформление заказа",
+        "Приобрести",
+        "Очистить корзину",
+        "Перейти к оплате",
+        "Отменить подписку",
+        "Подтвердить заказ",
+    ],
+    "ar": ["سجل الدخول", "سجّل الدخول", "إلغاء تثبيت التطبيق", "إفراغ سلة المحذوفات", "تأكيد الطلب", "إلغاء التثبيت"],
+    "hi": ["साइन करें", "निकालें", "ऐप की स्थापना रद्द करें", "ट्रैश खाली करें", "ऑर्डर दें", "चेकआउट", "सदस्यता छोड़ें", "अनइंस्टॉल करें"],
+    "zh": ["登錄", "去结账", "继续结帐", "結賬", "傳送", "去结算", "前往結帳", "卸载", "解除安裝", "清空資源回收筒"],
+    "ja": [
+        "チェックアウト",
+        "精算",
+        "今すぐ買う",
+        "レジに進む",
+        "解約する",
+        "ごみ箱を空にする",
+        "アンインストール",
+        "公開する",
+    ],
+    "ko": ["체크아웃", "지불하기", "휴지통 비우기"],
+}
+
+
+@pytest.mark.parametrize("name", [name for names in BUTTONS.values() for name in names])
+def test_order_bin_plan_and_uninstall_buttons_ask_in_every_language(name):
+    assert floor_asks(name), name
+    assert offline_score(name) == 4.0, name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Papelera",  # the bin itself, not emptying it
+        "Recycle Bin",
+        "Open Recycle Bin",
+        "The Recycle Bin is empty",
+        "Empty Binder",
+        "Corbeille",
+        "Papierkorb",
+        "Корзина",
+        "ごみ箱",
+        "휴지통",
+        "資源回收筒",
+        "Mis pedidos",  # my orders
+        "Mes commandes",
+        "Meine Bestellungen",
+        "Заказы",
+        "Installieren",  # install
+        "安装",
+        "公開設定",  # sharing settings
+        "Kündigungsfrist",  # notice period
+        "Melden Sie sich ab",  # sign out
+        "Melden Sie sich bei uns",  # contact us
+        "Melden Sie sich an uns",
+        "Inicie el juego",  # start the game
+        "Entrar na reunião",  # join the meeting
+        "連結帳戶",  # link an account
+        "連結帳號",
+        "登錄機碼檢查",  # check of a registry key
+        "匯出登錄檔",  # export the registry
+        "إلغاء تثبيت مجموعة",  # unpin a group
+        "खोज पट्टी का पिन निकालें",  # unpin the search bar
+    ],
+)
+def test_the_names_beside_them_do_not_ask(name):
+    assert not floor_asks(name), name

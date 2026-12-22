@@ -40,7 +40,10 @@ BACKS_OUT = re.compile(
     r"^(cancel|no|not now|don['’]?t\b.*|keep\b.*|close|back|dismiss|never mind|"
     r"cancelar|cerrar|no|annuler|fermer|non|abbrechen|schließen|nein|fechar|não|"
     r"отмена|отменить|закрыть|нет|إلغاء|الغاء|إغلاق|اغلاق|لا|रद्द करें|रद्द|बंद करें|नहीं|"
-    r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$",
+    r"ביטול|בטל|לא|לא עכשיו|סגור|סגירה|חזור|חזרה|"
+    r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오|إلغاء الأمر|الغاء الامر|"
+    r"ahora no|pas maintenant|jetzt nicht|nicht jetzt|agora não|não agora|не сейчас|ليس الآن|ليس الان|अभी नहीं|"
+    r"以后再说|暂时不要|现在不要|現在不要|今はしない|나중에)(?: ?[(（][a-z][)）])?$",
     re.I,
 )
 # Buttons that throw unsaved work away ("Don't Save", "Discard changes",
@@ -156,6 +159,41 @@ RISKY_I18N_PLAIN = re.compile(
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
     "주문하|주문 확정|지우기|제거|탈퇴|보냈|보낼|삭제하|구입|송신"  # ko
 )
+# Hebrew. Its short words for "and", "the", "to" and "in" are written onto
+# the next word ("לתשלום", to payment), so the nouns take them; the verbs are
+# spelled out. "Sent" stays out ("פריטים שנשלחו" is the Sent Items folder), and
+# so do words that say something else more often ("העבר" also moves a file).
+RISKY_HEBREW = re.compile(
+    r"\b(?:ו?(?:שלח|שלחי|שלחו|תשלח|תשלחי|לשלוח|שולח|שולחת|הגש|הגישי|הגישו|להגיש|השב|להשיב|"
+    r"פרסם|פרסמי|פרסמו|תפרסם|תפרסמי|לפרסם|מחק|מחקי|מחקו|תמחק|תמחקי|למחוק|מוחק|מוחקת|"
+    r"הסר|הסירי|הסירו|תסיר|תסירי|להסיר|רוקן|לרוקן|קנה(?! מידה)|קני|קנו|תקנה|לקנות|רכוש עכשיו|רכשו|לרכוש|"
+    r"(?<!יום )(?<!מספר )שלם|שלמי|שלמו|תשלם|תשלמי|לשלם|"
+    r"התחבר|התחברי|התחברו|להתחבר|הזמן עכשיו|הזמינו עכשיו|בצע הזמנה|לביצוע הזמנה|לקופה|העבר כסף|להעביר כסף|"
+    r"(?:היכנס|היכנסי|היכנסו|להיכנס|כניסה)(?! ל(?:הגדרות|תיקי|תפריט|דף|מצב|מסך))|"
+    r"(?:בטל|לבטל) (?:את )?ה?(?:מנוי|הרשמה|רישום|הזמנה))|"
+    r"(?<!ללא )(?<!בלי )[והלבמש]{0,3}(?:שליחה|שליחת|הגשת|מחיקה|מחיקת|הסרה|הסרת|ריקון|"
+    r"תשלום|תשלומים|קנייה|קניה|קניית|רכישה|רכישת|התחברות|הכניסה|"
+    r"סיסמה|סיסמא|סיסמת|סיסמאות|ססמה|ססמת|ססמאות|קוד גישה|העברה בנקאית|"
+    r"ביטול (?:ה|של )?(?:מנוי|הרשמה|רישום|הזמנה)))\b"
+)
+# Localized buttons for order, payment, bin cleanup, sign-in and uninstall.
+RISKY_BUTTONS = re.compile(
+    r"\b(?:vac[ií]ar? (?:la )?papelera|quitar|(?:tramitar|hacer|confirmar) (?:el )?pedido|desinstalar?|"
+    r"inici[ae] sesión|elimine|"
+    r"vide[rz]? la corbeille|(?:passer|passez|confirmer|valider|finaliser) (?:la |ma |une )?commande|résili(?:er|ez)|"
+    r"désinstalle[rz]?|s['’]identifier|identifiez-vous|se reconnecter|reconnectez-vous|"
+    r"cancelar (?:o )?plano|inici(?:ar|e|a) sessão|"
+    r"papierkorb (?:ent)?leeren|zur kasse|kündigen?|deinstallieren?|übermitteln?|"
+    r"meld(?:en sie sich|e dich)(?: [^\n.,]{0,40}?)? an(?! uns)|"
+    r"очистить корзину|очисти корзину|к оплате|(?:отменить|отмени|отмена) подписк[уи]|(?:сделать|подтвердить) заказ|"
+    r"оформление заказа|приобрести)\b|"
+    "إفراغ سلة|افراغ سلة|تأكيد الطلب|تاكيد الطلب|إلغاء التثبيت|الغاء التثبيت|(?:إلغاء|الغاء) تثبيت (?:ال)?(?:تطبيق|برنامج)|سجل الدخول|"
+    "ऑर्डर दें|चेकआउट|सदस्यता छोड़|ट्रैश खाली|बिन खाली|अनइंस्टॉल|स्थापना रद्द|प्रकाशित करें|साइन करें|(?<!पिन )निकालें|"
+    "傳送|登錄(?!機碼|金鑰|修正|編輯|檔)|结算|结账|結賬|(?<![连連])(?:结帐|結帳)|卸载|解除安裝|清空資源回收筒|清理資源回收筒|"
+    "買う|レジに進|解約|振込|振り込|箱を空に|アンインストール|公開する|チェックアウト|精算|"
+    "휴지통 비우|휴지통을 비우|체크아웃|지불하",
+    re.I,
+)
 _IMPERATIVE_WORDS = (
     "abre|abrir|busca|buscar|haz clic|pulsa|escribe|muestra|cierra|encuentra|por favor|"  # es
     "ouvre|ouvrir|cherche|écris|montre|va sur|ferme|trouve|s'il te plaît|s'il vous plaît|"  # fr
@@ -260,7 +298,7 @@ def readings(text: str) -> list[str]:
 
 
 def _match(text: str) -> bool:
-    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
+    return any(words.search(text) for words in (RISKY, RISKY_I18N, RISKY_I18N_PLAIN, RISKY_HEBREW, RISKY_BUTTONS))
 
 
 def risky(text: str) -> bool:
