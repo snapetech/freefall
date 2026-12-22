@@ -604,9 +604,13 @@ def _model_fixes(
     cfg: Config,
     app: tuple[str | None, bool | None],
 ) -> None:
+    from .providers import unusable_model
+
     vendor, _ = split_spec(cfg.provider)
     usable = bool(key_vendors) or bool(local_up)
-    if not usable and sys.platform == "win32":
+    if (why := unusable_model(cfg.provider)) is not None:
+        fixes.append(f"The configured model {cfg.provider} cannot be used. {why}")
+    elif not usable and sys.platform == "win32":
         fixes.append(
             "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
             "For an offline demo run freefall run --provider fake:demo --text hi"
@@ -664,8 +668,14 @@ def _model_fixes(
 
 def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
+    from .decide import unknown_decider
+
     notes = []
-    if not _vendor_has_key(cfg, cfg.decider):
+    if (why := unknown_decider(cfg.decider)) is not None:
+        notes.append(
+            f"The safety checker {cfg.decider} cannot be used, so Freefall uses the offline 'local' one. {why}"
+        )
+    elif not _vendor_has_key(cfg, cfg.decider):
         # The variable this checker reads (GEMINI_API_KEY for gemini-decision).
         vendor = _key_vendor(cfg.decider) or "openai"
         env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
@@ -1923,8 +1933,14 @@ def _notes_json(args, cfg, store) -> int:
 
 def serve_notes(cfg: Config) -> list[str]:
     """Adjust cfg for an unattended brain and say what changed, in plain words."""
+    from .decide import unknown_decider
+    from .providers import unusable_model
+
     notes = list(cfg.kept_local)  # public #1220, applied by load_config
-    if not _vendor_has_key(cfg, cfg.decider):
+    if (why := unknown_decider(cfg.decider)) is not None:
+        notes.append(f"safety checker {cfg.decider} cannot be used, using the offline 'local' checker. {why}")
+        cfg.decider = "local"
+    elif not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"
     if (
@@ -1947,7 +1963,9 @@ def serve_notes(cfg: Config) -> list[str]:
         cfg.stt = "off"
     from_app = os.environ.get(APP_KEYS_ENV)
     key_vendor = _key_vendor(cfg.provider)
-    if not _vendor_has_key(cfg, cfg.provider):
+    if (why := unusable_model(cfg.provider)) is not None:
+        notes.append(f"model {cfg.provider}: {why} Tasks will fail until then.")
+    elif not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
         if from_app is not None:
             notes.append(

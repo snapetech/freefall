@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+from difflib import get_close_matches
 from typing import Any
 
 from ..config import Config, ConfigError, split_spec
@@ -70,3 +71,23 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
         raise ConfigError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
     extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
     return instantiate(module, "Provider", model, config, **extra)
+
+
+def unknown_vendor(vendor: str) -> str | None:
+    """Explain an unknown model provider, suggesting a close name when possible."""
+    if vendor in VENDORS:
+        return None
+    names = [name for name in VENDORS if name != "fake"]
+    close = get_close_matches(vendor, names, 1)
+    hint = f"Did you mean {close[0]}? " if close else ""
+    return f"Unknown model provider {vendor!r}. {hint}Write the model as provider:model, with one of: {', '.join(names)}."
+
+
+def unusable_model(spec: str, before: str = "") -> str | None:
+    """Explain a provider spec that has no provider or lacks a model."""
+    vendor, model = split_spec(spec)
+    if (why := unknown_vendor(vendor)) is not None:
+        return why
+    if model or vendor in ("fake", "chatgpt", "codex"):
+        return None
+    return f"The provider {vendor} needs a model too. Write {before}{vendor}:MODEL."
