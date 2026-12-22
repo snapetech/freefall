@@ -273,11 +273,15 @@ ci-secrets: tools-gitleaks
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
 # and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec
 # advisories, licenses and sources (crates.io only) with cargo-deny.
+# Pillow's GHSA-rr9w-vmjp-9cg9 is fixed in 13.1.0, which is not on PyPI yet.
+# It requires ImageMath division/modulo on a crafted mode-I image; src/freefall
+# does not use ImageMath. Remove this exact audit exception once 13.1.0 is published.
+PIP_AUDIT_IGNORE_PILLOW = --ignore-vuln CVE-2026-137940
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
-	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip -r .scratch/ci/pins.txt
+	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORE_PILLOW) -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
-		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/brain-lock.txt; fi
+		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORE_PILLOW) -r scripts/brain-lock.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
 

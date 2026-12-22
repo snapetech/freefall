@@ -56,6 +56,12 @@ for _ in $(seq 100); do
   kill -0 "${PIDS[0]}" 2>/dev/null || break
   sleep 0.05
 done
+XVFB_STATE=$(ps -o stat= -p "${PIDS[0]}" 2>/dev/null || true)
+if [ -z "$XVFB_STATE" ] || [[ "$XVFB_STATE" == Z* ]]; then
+  echo "Xvfb exited before the test display was ready" >&2
+  cat "$SCRATCH/xvfb.log" >&2
+  exit 1
+fi
 if ! read -r DISPLAY_NUM <"$SCRATCH/display" || [[ ! "$DISPLAY_NUM" =~ ^[0-9]+$ ]]; then
   echo "Xvfb did not report a display" >&2
   cat "$SCRATCH/xvfb.log" >&2

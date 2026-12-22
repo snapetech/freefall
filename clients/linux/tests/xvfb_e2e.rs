@@ -153,8 +153,8 @@ fn xvfb_end_to_end() {
     assert_eq!(ax.act(target, &el("Press me"), &AxAction::Press), Ok("ax-press"));
     wait_for("the press", || status("FREEFALL_FIXTURE_STATUS")["pressed"] == 1);
     assert_eq!(ax.act(target, &el("Name"), &AxAction::Focus), Ok("ax-focus"));
-    // GTK can acknowledge InsertText after inserting only a UTF-8 prefix.
-    // Read back the entire field, including a further insert after the emoji.
+    // InsertText's position is in characters and its length is UTF-8 bytes.
+    // Read the field back after non-ASCII text and a further insert after the emoji.
     let mut name = String::new();
     for text in ["Ada", " 李明🙂", " é!"] {
         assert_eq!(

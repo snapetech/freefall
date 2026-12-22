@@ -200,7 +200,8 @@ impl Source for DbusSource {
         } else {
             self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
         };
-        let length = text.chars().count() as i32;
+        // AT-SPI counts the insertion position in characters but length in UTF-8 bytes.
+        let length = i32::try_from(text.len()).map_err(|_| "bad_command: text is too long")?;
         let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
         if ok {
             Ok(())
