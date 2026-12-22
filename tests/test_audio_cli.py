@@ -3,10 +3,12 @@ import asyncio
 import json
 import math
 import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 
-from freefall.audio import EnergyVAD, FakeSTT, VoicePipeline, read_wav, write_wav
+from freefall.audio import EnergyVAD, FakeSTT, VoicePipeline, mic_chunks, read_wav, write_wav
 from freefall.audio.sources import resample, wav_chunks
 from freefall.cli import build_parser, main
 from freefall.decide.fake import FakeDecider
@@ -80,6 +82,46 @@ def test_wav_roundtrip_and_resample(tmp_path):
     pcm, rate = read_wav(path)
     assert rate == RATE and len(pcm) == len(tone(0.2))
     assert abs(len(resample(pcm, RATE, 24000)) / 2 - 0.2 * 24000) <= 2
+
+
+@pytest.mark.parametrize("cause", ["input overrun", "catch up"])
+def test_microphone_does_not_yield_discontinuous_or_stale_audio(monkeypatch, cause):
+    from freefall.audio import sources
+
+    stream = {}
+
+    class FakeStream:
+        def __init__(self, *, callback, **_):
+            self.callback = callback
+            stream["active"] = self
+
+        def __enter__(self):
+            self.send()
+
+        def __exit__(self, *_):
+            stream["closed"] = True
+
+        def send(self, overflow=False):
+            self.callback(b"\x00\x20", 1, None, SimpleNamespace(input_overflow=overflow))
+
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(RawInputStream=FakeStream))
+    monkeypatch.setattr(sources, "MAX_MIC_BACKLOG_MS", 30, raising=False)
+
+    async def run():
+        microphone = mic_chunks()
+        try:
+            assert await anext(microphone) == (b"\x00\x20", RATE)
+            stream["active"].send()
+            stream["active"].send(overflow=(cause == "input overrun"))
+            await asyncio.sleep(0)  # let both callbacks reach the event loop
+            expected = "microphone dropped audio" if cause == "input overrun" else "could not catch up"
+            with pytest.raises(RuntimeError, match=expected):
+                await anext(microphone)
+        finally:
+            await microphone.aclose()
+
+    asyncio.run(run())
+    assert stream["closed"]
 
 
 @pytest.fixture

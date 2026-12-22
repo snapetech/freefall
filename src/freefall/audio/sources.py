@@ -12,6 +12,7 @@ from time import monotonic
 from typing import AsyncIterator
 
 CHUNK_MS = 30
+MAX_MIC_BACKLOG_MS = 60_000
 
 
 def read_wav(path: str | Path) -> tuple[bytes, int]:
@@ -115,18 +116,38 @@ async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterat
     except ImportError as exc:  # pragma: no cover - optional
         raise RuntimeError("live mic needs the voice extra: pip install 'freefall[voice]'") from exc
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue[bytes | RuntimeError] = asyncio.Queue()
+    q: asyncio.Queue[bytes | RuntimeError] = asyncio.Queue(
+        maxsize=max(1, MAX_MIC_BACKLOG_MS // max(1, chunk_ms))
+    )
+    failed = False
+
+    def enqueue(pcm: bytes | RuntimeError) -> None:
+        nonlocal failed
+        if failed:
+            return
+        if isinstance(pcm, RuntimeError) or q.full():
+            # Don't let VAD join speech across lost audio or drain stale speech.
+            failed = True
+            while not q.empty():
+                q.get_nowait()
+            q.put_nowait(
+                pcm
+                if isinstance(pcm, RuntimeError)
+                else RuntimeError("microphone stopped (speech processing could not catch up); start voice input again")
+            )
+        else:
+            q.put_nowait(pcm)
 
     def fail(message: str) -> None:
         # Raise on the reader's side. Normal EOF would flush a cut-off phrase.
-        loop.call_soon_threadsafe(q.put_nowait, RuntimeError(message))
+        loop.call_soon_threadsafe(enqueue, RuntimeError(message))
 
     def cb(indata, frames, t, status) -> None:
         if status and status.input_overflow:
             # The device can keep recording across a gap in the request.
             fail("microphone dropped audio. Restart voice input and repeat your request.")
             return
-        loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
+        loop.call_soon_threadsafe(enqueue, bytes(indata))
 
     def finished() -> None:
         fail("microphone stream stopped unexpectedly. Check your input device and try again.")
