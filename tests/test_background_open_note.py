@@ -4,8 +4,8 @@
 In Background mode `open "Safari"` opens the app without bringing it to the
 front: that is the mode's promise to the user. A model that reads the screen
 sees the old app still in front, and nothing told it why, so it opened the
-app again until the repeat guard stopped the run. Now the next turn says the
-app is open behind the window in front and keys go to it.
+app again until the repeat guard stopped the run. The next turn says the app
+is open behind the window in front without claiming where later keys go.
 """
 
 from __future__ import annotations
@@ -23,7 +23,9 @@ from freefall.server import Hub
 from freefall.server.session import HEADER
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
-NOTE = "Keys and typing now go to it"  # the feedback after the open, not the mode hint
+NOTE = 'open "Safari" ran. In Background mode the app opens but stays behind'  # feedback after open, not the mode hint
+OLD_KEY_CLAIM = "Keys and typing now go to it"
+KEY_TARGET = "Keys go to the app you last opened or clicked in"
 
 
 class Planner:
@@ -50,11 +52,11 @@ async def send(ws, kind, **data):
     await ws.send(json.dumps(dict(type=kind, data=data)))
 
 
-async def run(mode, observed, monkeypatch):
+async def run(mode, observed, monkeypatch, *, first_turn='open "Safari"\n'):
     """One task: the model opens Safari, then says done. The client answers
     the open with `observed`. Returns what the model was told each turn."""
     as_brain_host(monkeypatch, "macos")
-    planner = Planner(['open "Safari"\n', 'done "Safari is open"\n'])
+    planner = Planner([first_turn, 'done "Safari is open"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: planner)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # never used: the stub plans
     hub = Hub(
@@ -107,14 +109,22 @@ async def run(mode, observed, monkeypatch):
     return planner.told
 
 
-def test_background_open_says_the_app_stays_behind_and_keys_go_to_it(monkeypatch):
+def test_background_open_says_the_app_stays_behind_without_claiming_key_target(monkeypatch):
     told = asyncio.run(run("background", {"via": "workspace", "open": "app"}, monkeypatch))
     assert len(told) >= 2
     assert NOTE not in told[0]
     assert 'open "Safari" ran. In Background mode the app opens but stays behind the window in front' in told[1]
-    assert NOTE in told[1] and "Do not open it again" in told[1]
+    assert NOTE in told[1] and OLD_KEY_CLAIM not in told[1] and KEY_TARGET in told[1]
     # The mode hint no longer promises that open switches apps.
     assert "never comes to the front" in told[0] and "switch apps with open" not in told[0]
+
+
+def test_open_note_does_not_claim_the_keyboard_after_a_later_click(monkeypatch):
+    observed = {"via": "workspace", "open": "app"}
+    first_turn = 'open "Safari"\nclick 30 40\n'
+    told = asyncio.run(run("background", observed, monkeypatch, first_turn=first_turn))
+    assert 'open "Safari" (ok); click 30 40 (ok)' in told[1]
+    assert NOTE in told[1] and OLD_KEY_CLAIM not in told[1] and KEY_TARGET in told[1]
 
 
 @pytest.mark.parametrize(

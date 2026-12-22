@@ -128,8 +128,8 @@ REFUSED_STUCK = "every line was refused"
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
-    "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
-    "again to bring it forward; carry on with the task, or write done if opening it was the task."
+    "may still show another app in front: that is expected. Do not open it again to bring it forward; "
+    "carry on with the task, or write done if opening it was the task."
 )
 # Drive counterpart: the app should now be in front. Without this note a
 # planner that only has "open Safari" can keep writing the same open line.
