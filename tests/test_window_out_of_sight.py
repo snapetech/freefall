@@ -122,6 +122,9 @@ def test_a_click_that_ran_after_a_refusal_is_a_plain_repeat_again():
             b = planner(s)
             b.provider.scripts = ["click 10 10\n", "click 10 10\n", 'click 10 10\ndone "ok"\n']
             b.cfg.max_turns = 3
+            # The fake app has no delayed response to wait for before the
+            # repeat guard skips the unchanged click.
+            b.cfg.app_response_timeout_s = 0.1
             work = asyncio.create_task(b.run("press the button"))
             await refuse_first(ws, "click 10 10", "off_target_window")
             await asyncio.sleep(0.1)
