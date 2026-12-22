@@ -247,8 +247,43 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
         || (!want.is_empty() && stem.eq_ignore_ascii_case(want))
 }
 
+/// Programs behind the name people use for an app when it differs from the
+/// executable name. This is an explicit list; window titles are never used.
+fn programs_called(name: &str) -> &'static [&'static str] {
+    let name = name.to_ascii_lowercase();
+    match name.strip_prefix("microsoft ").unwrap_or(&name) {
+        "word" => &["winword"],
+        "excel" => &["excel"],
+        "powerpoint" => &["powerpnt"],
+        "onenote" => &["onenote"],
+        "outlook" => &["olk", "outlook"],
+        "teams" => &["ms-teams"],
+        "edge" => &["msedge"],
+        "paint" => &["mspaint"],
+        "calculator" => &["CalculatorApp"],
+        "snipping tool" => &["SnippingTool"],
+        "settings" => &["SystemSettings"],
+        "task manager" => &["Taskmgr"],
+        "vs code" | "visual studio code" => &["Code"],
+        "whatsapp" => &["WhatsApp.Root", "WhatsApp"],
+        "google chrome" => &["chrome"],
+        "mozilla firefox" => &["firefox"],
+        "vlc media player" => &["vlc"],
+        "libreoffice"
+        | "libreoffice writer"
+        | "libreoffice calc"
+        | "libreoffice impress"
+        | "libreoffice draw"
+        | "soffice"
+        | "soffice.exe" => &["soffice.bin"],
+        _ => &[],
+    }
+}
+
 /// Pick the app instance for `--private NAME`: the process of the topmost
-/// visible window whose executable matches. `image` answers the image path
+/// visible window whose executable matches, else of a program people call by
+/// that name. A window title never counts: any program can write any name
+/// there. `image` answers the image path
 /// of a pid (QueryFullProcessImageNameW).
 pub fn find_target(
     windows: &[(isize, WindowInfo)],
@@ -259,33 +294,42 @@ pub fn find_target(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    windows
-        .iter()
-        .filter(|(_, w)| w.on_screen)
-        .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
-        .map(|(_, w)| w.owner)
-        .ok_or_else(|| {
-            let missing = format!("no visible window of an app named {name:?}; start it first");
-            // Windows Terminal draws cmd, PowerShell and every other console
-            // program it hosts, so those have no window of their own and
-            // `--private cmd` finds nothing (public #919). Binding Windows
-            // Terminal instead would share every Terminal window and every
-            // tab, other programs' included, so Private mode never does that
-            // and the hint does not suggest it.
-            let terminal = windows
-                .iter()
-                .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
-            if terminal && !exe_matches(name, TERMINAL) {
-                let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
-                format!(
-                    "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+    let topmost = |is_it: &dyn Fn(&str) -> bool| {
+        windows
+            .iter()
+            .filter(|(_, w)| w.on_screen)
+            .find(|(_, w)| image(w.owner.pid).is_some_and(|p| is_it(&p)))
+            .map(|(_, w)| w.owner)
+    };
+    let called = programs_called(name);
+    let one_of_them = |path: &str| called.iter().any(|program| exe_matches(path, program));
+    let exact = if one_of_them(name) {
+        None // A shared app name such as Outlook means the topmost matching app.
+    } else {
+        topmost(&|path| exe_matches(path, name))
+    };
+    exact.or_else(|| topmost(&one_of_them)).ok_or_else(|| {
+        let missing = format!("no visible window of an app named {name:?}; start it first");
+        // Windows Terminal draws cmd, PowerShell and every other console
+        // program it hosts, so those have no window of their own and
+        // `--private cmd` finds nothing (public #919). Binding Windows
+        // Terminal instead would share every Terminal window and every
+        // tab, other programs' included, so Private mode never does that
+        // and the hint does not suggest it.
+        let terminal = windows
+            .iter()
+            .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
+        if terminal && !exe_matches(name, TERMINAL) {
+            let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+            format!(
+                "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
                      Terminal shows it inside a window whose tabs can hold other programs. Start it in \
                      a console window of its own (conhost.exe {stem}) and try again"
-                )
-            } else {
-                missing
-            }
-        })
+            )
+        } else {
+            missing
+        }
+    })
 }
 
 /// The executable that hosts console programs on Windows 11 (public #919).
@@ -345,8 +389,13 @@ pub fn find_target_in(
         if lines.is_empty() {
             return format!("{missing}. No visible window was found at all");
         }
+        let or_else = if missing.ends_with("start it first") {
+            " If it is minimized, restore it. If its program has another name in this list, type that one."
+        } else {
+            ""
+        };
         format!(
-            "{missing}. Windows considered (titles can name your files; edit them before sharing \
+            "{missing}.{or_else} Windows considered (titles can name your files; edit them before sharing \
              this):\n{}",
             lines.join("\n")
         )
@@ -970,6 +1019,124 @@ mod tests {
             start_time: 10,
         };
         assert_eq!(paint_order(&same, shell_binding), [(2, [673.0, 0.0, 1125.0, 634.0])]);
+    }
+}
+
+#[cfg(test)]
+mod everyday_names {
+    use super::*;
+
+    fn find(name: &str, open: &[(&str, &str, u32)]) -> Result<u32, String> {
+        let windows: Vec<_> = open
+            .iter()
+            .enumerate()
+            .map(|(i, (_, _, pid))| {
+                (
+                    i as isize + 1,
+                    WindowInfo {
+                        owner: TargetBinding {
+                            pid: *pid,
+                            start_time: u64::from(*pid),
+                        },
+                        rect: [0.0, 0.0, 800.0, 600.0],
+                        on_screen: true,
+                    },
+                )
+            })
+            .collect();
+        let image = |pid: u32| {
+            open.iter()
+                .find(|(_, _, owner)| *owner == pid)
+                .map(|(_, path, _)| (*path).to_string())
+        };
+        find_target(&windows, name, &image).map(|binding| binding.pid)
+    }
+
+    #[test]
+    fn common_app_names_find_their_program_without_reading_window_titles() {
+        for (name, path) in [
+            ("Word", r"C:\Office\WINWORD.EXE"),
+            ("Excel", r"C:\Office\EXCEL.EXE"),
+            ("PowerPoint", r"C:\Office\POWERPNT.EXE"),
+            ("Microsoft OneNote", r"C:\Office\ONENOTE.EXE"),
+            ("Teams", r"C:\Apps\ms-teams.exe"),
+            ("Microsoft Edge", r"C:\Apps\msedge.exe"),
+            ("Paint", r"C:\Apps\mspaint.exe"),
+            ("Calculator", r"C:\Apps\CalculatorApp.exe"),
+            ("Snipping Tool", r"C:\Apps\SnippingTool.exe"),
+            ("Settings", r"C:\Apps\SystemSettings.exe"),
+            ("Task Manager", r"C:\Apps\Taskmgr.exe"),
+            ("VS Code", r"C:\Apps\Code.exe"),
+            ("WhatsApp", r"C:\Apps\WhatsApp.Root.exe"),
+            ("Google Chrome", r"C:\Apps\chrome.exe"),
+            ("Mozilla Firefox", r"C:\Apps\firefox.exe"),
+            ("VLC media player", r"C:\Apps\vlc.exe"),
+        ] {
+            assert_eq!(find(name, &[("untrusted title", path, 1)]), Ok(1), "{name}");
+        }
+        assert!(find("Word", &[("Budget.xlsx — Word", r"C:\Apps\chrome.exe", 1)]).is_err());
+    }
+
+    #[test]
+    fn libreoffice_names_match_the_program_that_owns_its_windows() {
+        let open = [("Report.ods — LibreOffice Calc", r"C:\Office\soffice.bin", 1)];
+        for name in [
+            "LibreOffice",
+            "LibreOffice Writer",
+            "LibreOffice Calc",
+            "soffice",
+            "soffice.exe",
+        ] {
+            assert_eq!(find(name, &open), Ok(1), "{name}");
+        }
+        assert!(find("Calc", &open).is_err(), "do not guess a shortened app name");
+    }
+
+    #[test]
+    fn outlook_uses_the_topmost_of_the_new_and_classic_programs() {
+        const NEW: (&str, &str, u32) = ("Mail — Outlook", r"C:\Apps\olk.exe", 1);
+        const CLASSIC: (&str, &str, u32) = ("Inbox — Outlook", r"C:\Office\OUTLOOK.EXE", 2);
+        assert_eq!(find("Outlook", &[NEW, CLASSIC]), Ok(1));
+        assert_eq!(find("Microsoft Outlook", &[CLASSIC, NEW]), Ok(2));
+        assert_eq!(find("OUTLOOK.EXE", &[NEW, CLASSIC]), Ok(2));
+        assert_eq!(find("olk", &[CLASSIC, NEW]), Ok(1));
+    }
+
+    #[test]
+    fn an_exact_program_name_still_wins_over_an_app_alias() {
+        let open = [
+            ("Report.docx — Word", r"C:\Office\WINWORD.EXE", 1),
+            ("Game", r"C:\Games\word.exe", 2),
+        ];
+        assert_eq!(find("word", &open), Ok(2));
+        assert_eq!(find("WINWORD.EXE", &open), Ok(1));
+    }
+
+    #[test]
+    fn no_match_explains_minimized_apps_and_shows_program_names() {
+        let raw = [RawWindow {
+            hwnd: 1,
+            pid: 9,
+            visible: true,
+            iconic: true,
+            bounds: [0, 0, 800, 600],
+            ..Default::default()
+        }];
+        let error = find_target_in(
+            &raw,
+            "Word",
+            &|_| Some(1),
+            &|_| Some(r"C:\Apps\acmelgr64.exe".to_string()),
+            &|_| "June — Acme Ledger".to_string(),
+        )
+        .unwrap_err();
+        assert!(error.contains("If it is minimized, restore it"), "{error}");
+        assert!(
+            error.contains("If its program has another name in this list, type that one"),
+            "{error}"
+        );
+        assert!(error.contains("acmelgr64.exe"), "{error}");
+        assert!(find("acmelgr64", &[("June — Acme Ledger", r"C:\Apps\acmelgr64.exe", 9)]).is_ok());
     }
 }
 

@@ -27,6 +27,9 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
+`--private` also accepts the everyday name of some common apps, such as `Word`
+for `WINWORD.EXE` and `Calculator` for `CalculatorApp.exe`.
+
 With the MSI client and a matching brain, a request that needs a missing
 planner API key stops before the screen-sharing prompt or the first capture.
 The error names the environment variable to set. Restart the brain after
