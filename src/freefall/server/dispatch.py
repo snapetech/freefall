@@ -415,6 +415,7 @@ RECOVERY_HINTS = {
     "do not need the keyboard.",
 }
 WINDOWS_REFUSALS = {
+    "background_click": "background_click",
     "bad_command: element has no press action": "element_no_press",
     "bad_command: the field is read-only": "element_read_only",
     "bad_command: could not read the current field value": "element_read_only",
@@ -443,6 +444,8 @@ def recoverable(error, mode, platform=None):
 
 RECOVERY_HINTS.update(
     {
+        "background_click": "this app does not take that click or scroll by position in Background mode, so nothing "
+        "changed. Use press #N or type #N with an element listed this turn, or say so with say.",
         "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
         "another listed element that leads to the same place, or say so with say.",
         "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "

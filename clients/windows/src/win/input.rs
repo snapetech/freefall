@@ -25,10 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_CAPTION, WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{ax, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
-use crate::winlist;
+use crate::{surface, winlist};
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
 /// skips it and `release_all` lets go of it.
@@ -44,6 +44,8 @@ pub struct WinInput {
     clicked: isize,
     /// The app's windows just before Freefall's last action, minimized ones too.
     seen: Vec<isize>,
+    /// UIA support for apps that ignore posted pointer messages.
+    at_point: Option<ax::AtPoint>,
 }
 
 /// The keyboard is in a window of the app that Freefall did not act in.
@@ -184,21 +186,27 @@ fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
     }
 }
 
+/// The target window under a point, with its screen coordinates.
+fn window_at(x: f64, y: f64, target: TargetBinding) -> Result<(HWND, POINT), String> {
+    let screen = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: a plain query; the result is checked before use.
+    let window = unsafe { WindowFromPoint(screen) };
+    if !owned_by(window, target) {
+        return Err("off_target_window".into());
+    }
+    Ok((window, screen))
+}
+
 fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: plain queries; the result is checked before use.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
+                let (h, screen) = window_at(x, y, target)?;
                 let mut client = screen;
                 // SAFETY: valid window and out pointer.
                 unsafe {
@@ -217,15 +225,7 @@ fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBindi
                 post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
             }
             Msg::Wheel { msg, x, y, delta } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: as above.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
+                let (h, screen) = window_at(x, y, target)?;
                 post(
                     h,
                     msg,
@@ -328,6 +328,27 @@ impl WinInput {
             input.used = start.map(|h| main_window(h.0 as isize)).into_iter().collect();
         }
         input
+    }
+
+    fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        if let Some(gesture) = surface::gesture(events) {
+            let (x, y) = gesture.point();
+            window_at(x, y, target)?;
+            if self.at_point.is_none() {
+                self.at_point = ax::AtPoint::new().ok();
+            }
+            if self.at_point.is_some() {
+                // Record windows before the UIA action: a button can open a
+                // dialog, and the next keyboard line must notice it.
+                self.before_action(target);
+            }
+            if let Some(at_point) = &self.at_point {
+                if let Some(via) = at_point.act(gesture, target)? {
+                    return Ok(via);
+                }
+            }
+        }
+        background(self, events, target)
     }
 
     /// The control the next keys go to. A window that opened since the last
@@ -440,7 +461,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(self, events, target.ok_or("no_target_app")?),
+            Mode::Background => self.background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }

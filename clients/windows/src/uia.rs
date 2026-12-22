@@ -323,6 +323,8 @@ pub enum UiaAct {
     Toggle,
     Select,
     Expand,
+    /// Only for a click by position on an open list or menu ([`crate::surface`]).
+    Collapse,
     /// LegacyIAccessiblePattern.DoDefaultAction: the last press fallback.
     DefaultAction,
     Focus,
@@ -334,7 +336,12 @@ impl UiaAct {
     /// `observed.via` for the result.
     pub fn via(&self) -> &'static str {
         match self {
-            UiaAct::Invoke | UiaAct::Toggle | UiaAct::Select | UiaAct::Expand | UiaAct::DefaultAction => "ax-press",
+            UiaAct::Invoke
+            | UiaAct::Toggle
+            | UiaAct::Select
+            | UiaAct::Expand
+            | UiaAct::Collapse
+            | UiaAct::DefaultAction => "ax-press",
             UiaAct::Focus => "ax-focus",
             UiaAct::SetValue(_) => "ax-value",
         }
