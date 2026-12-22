@@ -6,6 +6,7 @@ import pytest
 
 from freefall.commands import MAX_STROKE_POINTS
 from freefall.config import Config
+from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
 from freefall.types import Frame
@@ -73,6 +74,43 @@ def test_different_text_after_two_attempts_is_still_a_new_action():
     brain, _, backend, _ = _live(['type "one"\n', 'type "one"\n', 'type "two"\n'], max_turns=3)
     asyncio.run(brain.run("fill the box"))
     assert [e.text for e in backend.posted if e.kind == "unicode"] == ["one", "one", "two"]
+
+
+def test_repeated_click_and_type_pair_is_skipped_even_when_screen_changes():
+    script = [
+        'click 768 626\ntype "same"\n',
+        'click 768 626\ntype "same"\n',
+        'done "typed once"\n',
+    ]
+    brain, provider, backend, _ = _live(
+        script,
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+        max_turns=4,
+    )
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("type once"))
+    assert result.status == "done"
+    assert [e.text for e in backend.posted if e.kind == "unicode"] == ["same"]
+    assert any("already typed" in c["messages"][1].content for c in provider.calls)
+
+
+def test_same_text_in_two_different_fields_is_not_skipped():
+    script = [
+        'click 100 100\ntype "same"\n',
+        'click 200 200\ntype "same"\n',
+        'done "filled"\n',
+    ]
+    brain, _, backend, _ = _live(
+        script,
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+        max_turns=4,
+    )
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("fill both fields"))
+    assert result.status == "done"
+    assert [e.text for e in backend.posted if e.kind == "unicode"] == ["same", "same"]
 
 
 @pytest.mark.parametrize(

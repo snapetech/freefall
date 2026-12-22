@@ -588,6 +588,8 @@ class Brain:
         self._prev_actions: list[str] = []
         self._prev_repeat_keys: list[tuple[str, tuple[int, int] | None]] = []
         self._repeat_streak = 0
+        self._repeat_reason = ""
+        self._duplicate_type_note = False
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -1439,8 +1441,11 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
-            self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
-            self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
+            reason = self._repeat_reason or "the same action already ran in the last two turns"
+            self._repeat_reason = ""
+            redacted = "type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written
+            self._repeat_blocked.append(redacted)
+            self.confirmed.append(f"{redacted} (skipped: {reason})")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
@@ -2179,9 +2184,19 @@ class Brain:
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
     def _repeats(self, cmd: Command) -> bool:
-        """Record an action line; True when it should not run: the last two
-        turns ran these same actions and this turn is starting a third copy."""
+        """Record an action line; True when it should not run.
+
+        Typing the same text after the same click/focus prefix is a duplicate
+        even when the first attempt changed the screen. Other repeated actions
+        still need two unchanged turns, so a wizard can continue.
+        """
         i = len(self._turn_actions)
+        prefix = [*self._turn_actions, cmd.as_written]
+        duplicate_type = (
+            cmd.verb in ("type", "el_type")
+            and i > 0
+            and self._prev_actions[: len(prefix)] == prefix
+        )
         self._turn_actions.append(cmd.as_written)
         hold_at = self._hold_points.get(id(cmd)) if cmd.verb == "hold" and cmd.args.get("key") == "mouse" else None
         self._turn_repeat_keys.append((cmd.as_written, hold_at))
@@ -2193,6 +2208,10 @@ class Brain:
         )
         self._turn_points.append((a["x"], a["y"]) if point else None)
         self._watch_turn()
+        if duplicate_type:
+            self._repeat_reason = "the same text was already typed in this task"
+            self._duplicate_type_note = True
+            return True
         return self._repeat_streak >= 1 and self._turn_repeat_keys == self._prev_repeat_keys[: i + 1]
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
@@ -2215,6 +2234,12 @@ class Brain:
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
         self._refused_streak = 0
+        if self._duplicate_type_note:
+            self.feedback.append(
+                "Skipped an identical type line: that text was already typed in this task. "
+                "Check the screen; do not type it again. If the task is finished, write done."
+            )
+            self._duplicate_type_note = False
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
@@ -2708,6 +2733,8 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._repeat_reason = ""
+        self._duplicate_type_note = False
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
