@@ -563,9 +563,11 @@ class CodexClient:
         self.t = transport
         self._next = 0
         self._pending: dict[Any, asyncio.Future] = {}
+        self._starts: dict[int, float] = {}
         self._threads: dict[str, asyncio.Queue] = {}
         self._reader: asyncio.Task | None = None
         self.closed = False
+        self.retired = False
         self.account: dict | None = None
         self.loop = asyncio.get_running_loop()
 
@@ -594,7 +596,9 @@ class CodexClient:
                     elif "id" in msg:  # a server request for no thread we run: refuse it
                         await self._refuse(msg)
                 elif "id" in msg:
-                    fut = self._pending.pop(msg["id"], None)
+                    rid = msg["id"]
+                    self._starts.pop(rid, None)
+                    fut = self._pending.pop(rid, None)
                     if fut and not fut.done():
                         fut.set_result(msg)
         except ProviderError:
@@ -602,7 +606,8 @@ class CodexClient:
         finally:
             self.closed = True
             gone = ProviderError(
-                "the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
+                "the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else ""),
+                status=GONE if self.account else None,
             )
             for fut in self._pending.values():
                 if not fut.done():
@@ -614,26 +619,67 @@ class CodexClient:
     async def _refuse(self, msg: dict) -> None:
         await self.reply(msg, error={"code": -32601, "message": "not supported by Freefall"})
 
-    async def request(self, method: str, params: dict, timeout: float = 60) -> Any:
+    async def request(self, method: str, params: dict, timeout: float | None = None) -> Any:
         if self.closed:
-            raise ProviderError("the Codex CLI is not running")
+            raise ProviderError("the Codex CLI is not running", status=GONE if self.account else None)
+        timeout = REQUEST_TIMEOUT_S if timeout is None else timeout
         self._next += 1
         rid = self._next
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        await self.t.send({"method": method, "id": rid, "params": params})
+        starts = method in ("thread/start", "turn/start")
+        if starts:
+            self._starts[rid] = self.loop.time()
         try:
-            # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
-            # cancel that lands as the reply arrives (see stream()).
+            # One deadline covers writing and waiting for the reply. Never
+            # retry an uncertain write: a late reply is ignored by its id.
             async with asyncio.timeout(timeout):
+                try:
+                    await self.t.send({"method": method, "id": rid, "params": params})
+                except ProviderError as exc:
+                    if starts:
+                        self._starts.pop(rid, None)
+                    if self.account:
+                        retire(self)
+                        exc.status = GONE
+                    raise
                 msg = await fut
         except TimeoutError as exc:
+            if starts:
+                self._starts.pop(rid, None)
+                retire(self)
+            raise ProviderError(
+                f"the Codex CLI did not answer {method} in {timeout:.0f} s", status=SILENT if starts else None
+            ) from exc
+        finally:
             self._pending.pop(rid, None)
-            raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
+            # A cancelled start remains in _starts until its late reply (or
+            # process retirement timeout), so the next request can replace a
+            # Codex that kept the request open.
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                fut.exception()
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
             raise ProviderError(codex_error(f"Codex {method} failed", err, None))
         return msg.get("result")
+
+    def silent(self) -> bool:
+        """A thread/start or turn/start request has been open too long."""
+        now = self.loop.time()
+        return any(now - started > SILENT_AFTER_S for started in self._starts.values())
+
+    async def send_detached(self, method: str, params: dict) -> None:
+        """Send a cleanup request without retaining a pending RPC future."""
+        if self.closed:
+            return
+        self._next += 1
+        try:
+            async with asyncio.timeout(5):
+                await self.t.send({"method": method, "id": self._next, "params": params})
+        except (ProviderError, TimeoutError):
+            pass
 
     async def reply(self, request: dict, result: Any = None, error: dict | None = None) -> None:
         body: dict[str, Any] = {"id": request["id"]}
@@ -663,6 +709,11 @@ class CodexClient:
 # One app-server per command line, on the event loop that started it.
 _CLIENTS: dict[tuple[str, ...], CodexClient] = {}
 _LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+_RETIRED: dict[CodexClient, asyncio.Task] = {}
+ACCOUNT_ERRORS = ("usageLimitExceeded", "unauthorized")
+GONE, SILENT = 502, 504
+REQUEST_TIMEOUT_S = 60
+SILENT_AFTER_S = 10
 
 
 async def shared_client(
@@ -670,6 +721,9 @@ async def shared_client(
 ) -> CodexClient:
     loop = asyncio.get_running_loop()
     key = tuple(argv)
+    kept = _CLIENTS.get(key)
+    if kept is not None and kept.loop is loop and kept.silent():
+        retire(kept)
     if key not in _LOCKS or _LOCKS[key][0] is not loop:
         _LOCKS[key] = (loop, asyncio.Lock())
     async with _LOCKS[key][1]:
@@ -699,8 +753,35 @@ async def shared_client(
         return client
 
 
+def retire(client: CodexClient) -> None:
+    """Hand this app-server out no more; existing steps finish on it."""
+    client.retired = True
+    for key in [k for k, kept in _CLIENTS.items() if kept is client]:
+        del _CLIENTS[key]
+    if client not in _RETIRED:
+        _RETIRED[client] = asyncio.create_task(_close_when_idle(client))
+
+
+async def _close_when_idle(client: CodexClient) -> None:
+    loop = asyncio.get_running_loop()
+    until = loop.time() + REQUEST_TIMEOUT_S
+    idle = 0
+    while idle < 2 and not client.closed:
+        await asyncio.sleep(0.1)
+        waiting = (client._pending or client._starts) and loop.time() < until
+        idle = 0 if client._threads or waiting else idle + 1
+    await client.close()
+    _RETIRED.pop(client, None)
+
+
 async def close_all() -> None:
     """Stop every app-server this process started (tests, shutdown)."""
+    for client, task in list(_RETIRED.items()):
+        _RETIRED.pop(client, None)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await client.close()
     for key, client in list(_CLIENTS.items()):
         _CLIENTS.pop(key, None)
         await client.close()
@@ -806,6 +887,11 @@ class ChatGPTProvider:
         failure here changes nothing: the first request reports it as before."""
         await self._client()
 
+    def _failed(self, client: CodexClient, prefix: str, err: Any) -> ProviderError:
+        if isinstance(err, dict) and err.get("codexErrorInfo") in ACCOUNT_ERRORS:
+            retire(client)
+        return ProviderError(codex_error(prefix, err, self.model))
+
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
             "baseInstructions": instructions,
@@ -839,8 +925,8 @@ class ChatGPTProvider:
             raise ProviderError("Codex thread/start returned no thread id")
         queue = client.subscribe(thread_id)
         turn_id = ""
+        cancelled_start = False
         finished = False
-        messages_seen = 0
         sent_lines = 0
         text: list[str] = []
         # Each tool call runs once: Codex can deliver a call again (the same
@@ -851,34 +937,43 @@ class ChatGPTProvider:
         calls_seen: set[str] = set()
         attempt = 0
         attempt_len = 0
+        timer: asyncio.TimerHandle | None = None
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
                 turn_params["effort"] = self.effort
-            turn = await client.request("turn/start", turn_params)
+            try:
+                turn = await client.request("turn/start", turn_params)
+            except asyncio.CancelledError:
+                # The thread has one turn; Codex accepts an empty id before
+                # the turn/start reply tells us which id it assigned.
+                cancelled_start = True
+                raise
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
-            # A deadline per read, never around the yields below: those would
-            # make it cancel the brain's own task. asyncio.timeout, not
-            # wait_for: on Python 3.11, wait_for drops a cancel that lands as
-            # the message arrives, and the brain then waits forever for a
-            # turn it cancelled (an early done during the Codex turn).
-            deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.turn_timeout_s
+            # Wake this thread's queue at the deadline. A queue read has no
+            # timeout wrapper that could swallow a caller's cancellation.
+            expired = object()
+            timer = loop.call_at(deadline, queue.put_nowait, expired)
+            received = 0
             while True:
-                if deadline - asyncio.get_running_loop().time() <= 0:
-                    raise TimeoutError
-                async with asyncio.timeout_at(deadline):
-                    msg = await queue.get()
-                messages_seen += 1
-                if messages_seen % 64 == 0:
+                if received == 64:
                     # Queue.get returns synchronously while the reader has a
                     # backlog. Yield occasionally so an external cancellation
                     # can interrupt a large burst of already-buffered deltas.
                     await asyncio.sleep(0)
+                    received = 0
+                msg = await queue.get()
+                if msg is expired or loop.time() >= deadline:
+                    raise TimeoutError
+                received += 1
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
-                        + (f": {client.t.stderr_tail()}" if client.t.stderr_tail() else "")
+                        + (f": {client.t.stderr_tail()}" if client.t.stderr_tail() else ""),
+                        status=GONE,
                     )
                 method = msg.get("method")
                 params = msg.get("params") or {}
@@ -928,7 +1023,7 @@ class ChatGPTProvider:
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
-                    raise ProviderError(codex_error("Codex error", err, self.model))
+                    raise self._failed(client, "Codex error", err)
                 elif method == "error":
                     # Codex retries the request but continues the reply: a
                     # tool call it finished was saved before it ran, so the
@@ -946,7 +1041,7 @@ class ChatGPTProvider:
                     status = t.get("status")
                     if status == "failed":
                         err = t.get("error") or {}
-                        raise ProviderError(codex_error("Codex turn failed", err, self.model))
+                        raise self._failed(client, "Codex turn failed", err)
                     if status != "completed":
                         label = status[:80] if isinstance(status, str) and status else "no valid status"
                         raise ProviderError(f"Codex turn ended without success ({label})")
@@ -959,18 +1054,26 @@ class ChatGPTProvider:
         except TimeoutError as exc:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
+            if timer is not None:
+                timer.cancel()
             client.unsubscribe(thread_id)
-            if turn_id and not finished and not client.closed:
-                # Stopped (Esc twice, a new utterance, an error): stop Codex too.
-                # Fire and forget, so cancellation is never held up.
+            if not client.closed and not client.retired:
+                running_turn = turn_id if turn_id and not finished else "" if cancelled_start and not finished else None
                 try:
-                    task = asyncio.ensure_future(
-                        client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
-                    )
+                    task = asyncio.ensure_future(self._let_go(client, thread_id, running_turn))
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
                 except RuntimeError:
                     pass  # the event loop is already shutting down
             self.timing.mark_done()
+
+    @staticmethod
+    async def _let_go(client: CodexClient, thread_id: str, running_turn: str | None) -> None:
+        """Interrupt a stopped turn, then release its server-side thread."""
+        if client.retired:
+            return  # closing the old app-server releases every thread on it
+        if running_turn is not None:
+            await client.send_detached("turn/interrupt", {"threadId": thread_id, "turnId": running_turn})
+        await client.send_detached("thread/unsubscribe", {"threadId": thread_id})
 
     @staticmethod
     async def _deny(client: CodexClient, msg: dict) -> None:

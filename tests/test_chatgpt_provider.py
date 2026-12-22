@@ -546,6 +546,65 @@ def note(method, **params):
     return {"method": method, "params": {"threadId": "T", "turnId": "U", **params}}
 
 
+@pytest.mark.parametrize("block_write", [True, False])
+def test_codex_rpc_deadline_covers_write_and_reply(block_write):
+    class SlowTransport(MemoryTransport):
+        async def send(self, msg):
+            await super().send(msg)
+            if block_write and msg["method"] == "first":
+                await asyncio.Event().wait()  # stdin.drain() never becomes writable
+
+    async def run():
+        t = SlowTransport()
+        client = chatgpt.CodexClient(t)
+        reader = asyncio.create_task(client._read_loop())
+        try:
+            with pytest.raises(ProviderError, match="did not answer first"):
+                await client.request("first", {}, timeout=0.01)
+            first = await t.to_codex.get()
+            assert not client._pending
+            # The first write may have reached the peer before drain() stalled.
+            # Its late reply cannot resolve the next request or trigger a retry.
+            second = asyncio.create_task(client.request("second", {}))
+            request = await t.to_codex.get()
+            assert request["method"] == "second"
+            await t.from_codex.put({"id": first["id"], "result": "late"})
+            await t.from_codex.put({"id": request["id"], "result": "ok"})
+            assert await second == "ok"
+        finally:
+            await t.close()
+            await reader
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
+@pytest.mark.parametrize("stage", ["write", "reply", "send_error"])
+def test_codex_rpc_releases_pending_entry_on_cancel_or_send_failure(stage):
+    class Transport(MemoryTransport):
+        async def send(self, msg):
+            await super().send(msg)
+            if stage == "write":
+                await asyncio.Event().wait()
+            if stage == "send_error":
+                raise ProviderError("write failed")
+
+    async def run():
+        t = Transport()
+        client = chatgpt.CodexClient(t)
+        request = asyncio.create_task(client.request("first", {}))
+        await t.to_codex.get()
+        if stage == "send_error":
+            with pytest.raises(ProviderError, match="write failed"):
+                await request
+        else:
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        assert not client._pending
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
 def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     async def turn(t):
         await t.from_codex.put(note("item/started", item={"type": "reasoning", "id": "r"}))
@@ -842,7 +901,9 @@ def test_any_other_tool_stops_the_step_and_interrupts_codex(item):
         await asyncio.sleep(0.05)  # let the fire-and-forget interrupt go out
 
     _, t = run_memory(turn, consume)
-    assert {"method": "turn/interrupt", "id": t.sent[-1]["id"], "params": {"threadId": "T", "turnId": "U"}} in t.sent
+    assert any(
+        m.get("method") == "turn/interrupt" and m.get("params") == {"threadId": "T", "turnId": "U"} for m in t.sent
+    )
 
 
 def test_approval_requests_are_cancelled():
@@ -911,6 +972,29 @@ def test_codex_error_keeps_plain_messages_and_cut_json():
     # A body cut short is not JSON: the raw text stays, and the hint still comes.
     cut = chatgpt.codex_error("Codex error", {"message": PLAN_MODEL_ERROR[:200]}, None)
     assert cut.startswith('Codex error: {"type":"error"') and 'Set the model to "default"' in cut
+
+
+def test_stop_before_the_turn_id_arrives_interrupts_startup():
+    reader = None
+    interrupted = asyncio.Event()
+
+    async def turn(t):
+        # fake_codex queued the turn/start reply, but the reader has not resumed.
+        reader.cancel()
+        request = await t.to_codex.get()
+        await t.from_codex.put({"id": request["id"], "result": {}})
+        interrupted.set()
+
+    async def consume(p):
+        nonlocal reader
+        reader = asyncio.ensure_future(anext(p.stream(MSGS)))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(reader, 2)
+        await asyncio.wait_for(interrupted.wait(), 2)
+
+    _, t = run_memory(turn, consume)
+    interrupts = [m["params"] for m in t.sent if m.get("method") == "turn/interrupt"]
+    assert interrupts == [{"threadId": "T", "turnId": ""}]
 
 
 def test_stopping_mid_turn_interrupts_codex():
