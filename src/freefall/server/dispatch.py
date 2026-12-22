@@ -160,7 +160,9 @@ class WireGate(SafetyGate):
         and cmd, so each name goes through normalize_key and loses its side
         (rightctrl is control). A report the gate cannot read counts as every
         modifier held."""
-        names = self.s.state.get("held") or []
+        if "held" not in self.s.state:
+            return set()
+        names = self.s.state["held"]
         if not isinstance(names, list) or not all(isinstance(k, str) for k in names):
             return set(MODIFIER_KEYS)
         return {_reported_name(k) for k in names}

@@ -366,6 +366,11 @@ def wire_gate_verdicts(reported, lines, gate_held=()):
         (["a"], ()),  # any key, not only modifiers
         (["mouse_left"], ()),
         ("cmd", ()),  # an unreadable report counts as every modifier held
+        (False, ()),  # falsy non-list values must also fail closed, not read as []
+        (0, ()),
+        ("", ()),
+        ({}, ()),
+        (None, ()),
         ([], ("option",)),  # a key the gate itself approved
         ([], ("mouse",)),
     ],
