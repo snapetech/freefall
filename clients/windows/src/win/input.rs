@@ -155,18 +155,30 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+fn post_key(h: HWND, msg: u32, vk: u16) -> Result<(), String> {
+    // SAFETY: a pure mapping call.
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+    if msg == background::WM_KEYDOWN
+        && background::acts_on_the_key(&probe::class_name(h))
+        && let Some(msgs) = background::key_down_once(vk, scan)
+    {
+        return msgs.into_iter().try_for_each(|(msg, w, l)| post(h, msg, w, l));
+    }
+    let extended = keys::EXTENDED_VKS.contains(&vk);
+    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))
+}
+
 /// Post one key or character to `h`.
 fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
-    // SAFETY: a pure mapping call.
-    let scan = |vk: u16| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
     match *m {
-        Msg::Key { msg, vk } => {
-            let extended = keys::EXTENDED_VKS.contains(&vk);
-            post(h, msg, vk as usize, background::key_lparam(msg, scan(vk), extended))
+        Msg::Key { msg, vk } => post_key(h, msg, vk),
+        Msg::TypedKey { vk } => {
+            // SAFETY: a pure mapping call.
+            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+            background::typed_key(vk, scan)
+                .into_iter()
+                .try_for_each(|(msg, w, l)| post(h, msg, w, l))
         }
-        Msg::TypedKey { vk } => background::typed_key(vk, scan(vk))
-            .into_iter()
-            .try_for_each(|(msg, w, l)| post(h, msg, w, l)),
         Msg::Char { unit } => post(h, background::WM_CHAR, unit as usize, 1),
         _ => Ok(()),
     }
@@ -488,8 +500,9 @@ mod tests {
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GetMessageW, IsWindowVisible,
-        MSG, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
+        GetMessageW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SendMessageW, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXT, WNDCLASSW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -557,5 +570,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: default handling of a window on this test thread.
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    /// The queued and translated messages for one Return and one Space.
+    fn keys_in(class: PCWSTR) -> [Vec<u32>; 2] {
+        // SAFETY: this is an invisible test window whose class name is static.
+        unsafe {
+            let made = WNDCLASSW {
+                lpfnWndProc: Some(window),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&made), 0);
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                9,
+                9,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let got = [keys::VK_RETURN, 0x20].map(|vk| {
+                for msg in [background::WM_KEYDOWN, background::WM_KEYUP] {
+                    post_typed(h, &Msg::Key { msg, vk }).unwrap();
+                }
+                let (mut m, mut got) = (MSG::default(), Vec::new());
+                while PeekMessageW(&mut m, Some(h), background::WM_KEYDOWN, background::WM_CHAR, PM_REMOVE).as_bool() {
+                    got.push(m.message);
+                    let _ = TranslateMessage(&m);
+                }
+                got
+            });
+            DestroyWindow(h).unwrap();
+            got
+        }
+    }
+
+    #[test]
+    fn one_return_is_one_key_and_no_character_in_firefox() {
+        use background::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+        let firefox = [vec![WM_KEYDOWN, WM_KEYUP], vec![WM_KEYDOWN, WM_CHAR, WM_KEYUP]];
+        assert_eq!(keys_in(w!("MozillaWindowClass")), firefox);
+        let other = [WM_KEYDOWN, WM_KEYUP, WM_CHAR];
+        assert_eq!(keys_in(w!("SomeOtherApp")), [other, other]);
     }
 }
