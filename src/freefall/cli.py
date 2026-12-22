@@ -1957,8 +1957,8 @@ def serve_notes(cfg: Config) -> list[str]:
         elif sys.platform == "win32":
             notes.append(
                 f"model {cfg.provider} needs {env}, which is not set. Tasks will fail until you add "
-                f"{env} to your user environment variables and restart both the brain and Freefall, "
-                "or pick another model."
+                f"{env} to your user environment variables, close every terminal window (an open "
+                "one does not see it) and restart both the brain and Freefall, or pick another model."
             )
         else:
             note = (

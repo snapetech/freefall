@@ -169,6 +169,8 @@ def test_missing_key_advice_matches_preview_platform(monkeypatch, platform):
     assert "needs OPENROUTER_API_KEY" in note and "Freefall.app" not in note
     if platform == "win32":
         assert "user environment variables" in note and "export " not in note
+        # An open terminal does not see the new variable, so a restart in it changes nothing.
+        assert "close every terminal window" in note
         assert "restart" in note
     else:
         assert "export OPENROUTER_API_KEY=" in note

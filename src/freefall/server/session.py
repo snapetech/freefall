@@ -29,7 +29,7 @@ from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
-from ..capture.ring import FrameRing
+from ..capture.ring import FrameRing, shows_after
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -1443,6 +1443,9 @@ class Session:
         "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
+    TEXT_NOT_SEEN = (
+        "typed, but the screen shows no change. If the text is not there, click in the text field and say it again."
+    )
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
@@ -1496,11 +1499,13 @@ class Session:
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     moved = await b.screen_moved()
+                elif ran and intent.kind == "type" and not b.cfg.dry_run:
+                    moved = await self.text_shows(b)
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
-                why = self.SCROLL_NOT_SEEN[status]
+                why = self.TEXT_NOT_SEEN if intent.kind == "type" else self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
@@ -1547,6 +1552,14 @@ class Session:
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
+
+    async def text_shows(self, b) -> bool:
+        """False only when the client said when it typed and a later picture
+        shows no change. Wait twice as long as a scroll for busy apps."""
+        if await b.screen_moved() is not False or await b.screen_moved() is not False:
+            return True
+        posted, newest = b._last_posted_client_t, self.ring.newest()
+        return posted is None or newest is None or not shows_after(newest, b._last_dispatch_t, posted)
 
     def _log_instant(self, kind, status, timings):
         # Omit arguments, client errors and the placeholder model timestamps from raw().

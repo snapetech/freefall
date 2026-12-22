@@ -10,6 +10,10 @@ import httpx
 from ._http import _http_error_text, _safe_error_text, stated_wait
 from .base import Frame, Message, ProviderError, StreamTiming
 
+# OpenAI counts reasoning tokens against max_output_tokens. Leave room for a
+# longer thought before Freefall's planned command lines are written.
+THINKING_HEADROOM = 8192
+
 
 def image_part(frame: Frame):
     data = base64.b64encode(frame.jpeg).decode("ascii")
@@ -44,7 +48,7 @@ class OpenAIResponses:
             "input": inputs(messages, images),
             "stream": True,
             "store": False,
-            "max_output_tokens": max_tokens,
+            "max_output_tokens": max_tokens + THINKING_HEADROOM,
         }
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
