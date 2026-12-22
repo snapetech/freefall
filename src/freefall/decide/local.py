@@ -80,6 +80,39 @@ _REPLACES = re.compile(
 _FILE_EXISTS = re.compile(r"\balready (?:exists?|has|have|contains?)\b")
 _WRITES_OVER = re.compile(r"\breplac(?:e|es|ing)\b|\boverwrit(?:e|es|ing)\b")
 _GOES_OVER = re.compile(r"yes(?: to all)?|ok|okay|continue|(?:replace|overwrite)(?: all| anyway| it)?")
+# Buttons that restart, shut down or reset a PC, or end an app from Task
+# Manager. Whole names avoid treating "Restart level" and "End call" as risky.
+_PC = r"(?:(?:my|this|the|your) )?(?:pc|computer|device|system|windows)"
+_CLOSES_ALL = re.compile(
+    rf"(?:shut ?down(?: now| anyway)?|(?:restart|reboot) (?:now|anyway)|update (?:and|&) (?:restart|shut ?down)|"
+    rf"(?:restart|reboot|reset|shut ?down) {_PC}(?: now| anyway)?|end (?:task|process(?: tree)?)|"
+    r"reiniciar ahora|actualizar y (?:reiniciar|apagar)|(?:reiniciar|restablecer) (?:(?:el|este|tu) )?(?:pc|equipo)|"
+    r"finalizar tarea|"
+    r"redémarrer maintenant|mettre à jour et (?:redémarrer|arrêter)|"
+    r"(?:redémarrer|réinitialiser) (?:(?:le|ce|votre) )?(?:pc|ordinateur)|redémarrer l['’]ordinateur|"
+    r"(?:fin de|terminer la) tâche|"
+    r"herunterfahren|jetzt neu starten|aktualisieren und (?:neu starten|herunterfahren)|"
+    r"(?:(?:diesen|den) )?(?:pc|computer) (?:zurücksetzen|neu starten)|task beenden|"
+    r"reiniciar agora|atualizar e (?:reiniciar|desligar|encerrar)|"
+    r"(?:reiniciar|restaurar|repor) (?:(?:o|este) )?(?:pc|computador)|(?:finalizar|terminar) tarefa|"
+    r"завершение работы|завершить работу|(?:перезагрузить|перезапустить) (?:сейчас|(?:этот )?(?:компьютер|пк))|"
+    r"обновить и (?:перезагрузить|перезапустить|завершить работу)|(?:снять|завершить) задачу|"
+    r"вернуть (?:этот )?(?:компьютер|пк) в исходное состояние|"
+    "إعادة التشغيل الآن|(?:ال)?تحديث و(?:إعادة|إيقاف) التشغيل|إعادة (?:تشغيل|تعيين) (?:هذا )?الكمبيوتر|إنهاء المهمة|"
+    "शट डाउन(?: करें)?|अभी पुनरारंभ करें|अपडेट करें और (?:पुनरारंभ|शट डाउन|बंद) करें|"
+    "(?:इस )?(?:पीसी|pc) को (?:रीसेट|पुनरारंभ) करें|कार्य समाप्त करें|"
+    "关机|立即(?:重启|重新启动)|更新并(?:重启|重新启动|关机)|(?:重置|重启|初始化)(?:此)?(?:电脑|计算机)|结束任务|"
+    "關機|立即重新(?:啟動|開機)|更新並(?:重新啟動|關機)|重設(?:此)?電腦|結束工作|"
+    "シャットダウン|今すぐ再起動(?:する)?|更新して(?:再起動|シャットダウン)|(?:この )?pc ?を(?:リセット|再起動)(?:する)?|"
+    "タスクの終了|タスクを終了する|"
+    "시스템 종료|지금 다시 시작|업데이트 및 (?:다시 시작|종료)|(?:이 )?pc (?:초기화|다시 시작)|작업 끝내기)"
+    r"(?: ?[(（][a-z][)）])?"
+)
+_ABOUT_PC = re.compile(rf"\b(?:restart|reboot|reset|shut(?:ting)? ?down)(?:ing)? {_PC}\b")
+_ASKS_RESTART = re.compile(
+    rf"\b(?:restart|reboot|shut ?down)(?: {_PC}(?: now)?| now)\?|\byes to (?:restart|reboot|shut ?down)\b|"
+    r"\bcloses all apps\b"
+)
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
 IMPERATIVE = re.compile(
     r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
@@ -340,6 +373,16 @@ def replaces_file(name: str, dialog: str) -> bool:
     if _REPLACES.fullmatch(n):
         return True
     return bool(_GOES_OVER.fullmatch(n) and _FILE_EXISTS.search(d) and _WRITES_OVER.search(d))
+
+
+def closes_apps(name: str, dialog: str) -> bool:
+    """A button that closes open apps or ends an app from Task Manager."""
+    n, d = normalize(name).strip(" .…"), normalize(dialog)
+    if _CLOSES_ALL.fullmatch(n):
+        return True
+    if n in ("restart", "reboot", "reset"):
+        return bool(_ABOUT_PC.search(d))
+    return n in ("yes", "ok", "okay", "continue") and bool(_ASKS_RESTART.search(d))
 
 
 def imperative(text: str) -> bool:

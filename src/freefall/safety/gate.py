@@ -74,7 +74,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, loses_work, normalize, readings, replaces_file, risky
+from ..decide.local import BACKS_OUT, LocalDecider, closes_apps, loses_work, normalize, readings, replaces_file, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -2520,7 +2520,8 @@ class SafetyGate:
         title or text is risky (OK under "Delete Report 12?"), unless the
         button backs out (Cancel, No); or a button that throws unsaved work
         away (Don't Save, or No under "Save changes to Report 12?") or writes
-        over a file (Yes under "Report 12 already exists. Replace it?")."""
+        over a file (Yes under "Report 12 already exists. Replace it?"); or
+        one that restarts the PC or ends an app (Restart now, End task)."""
         if under and risky(under):
             return f"target is {under}"
         for el in SafetyGate._elements(cmd, targets):
@@ -2534,6 +2535,8 @@ class SafetyGate:
             loses = "loses unsaved work" if loses_work(name, dialog) else ""
             if not loses and replaces_file(name, dialog):
                 loses = "replaces an existing file"
+            if not loses and closes_apps(name, dialog):
+                loses = "can close unsaved work"
             if loses:
                 where = f" in dialog {quote(dialog[:80])}" if dialog else ""
                 return f"target is {element_describe(el)}{where}, which {loses}"
