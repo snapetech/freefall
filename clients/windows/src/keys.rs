@@ -395,6 +395,12 @@ pub fn drive(
 ) -> Result<(), String> {
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
+    // A punctuation key in a Ctrl/Win shortcut means a key code, not the
+    // character it prints on this layout. Keep a punctuation key already held
+    // with the layout it went down with so its eventual release still matches.
+    let stays = held.keys().to_vec();
+    let shortcut = shortcut_layout(layout, &stays);
+    let layout = if in_shortcut(events, held) { &shortcut } else { layout };
     let per_event: Vec<Vec<Record>> = events
         .iter()
         .map(|e| records_with(std::slice::from_ref(e), screen, layout))
@@ -553,6 +559,44 @@ pub fn layout_vk(c: char, scan: i16) -> Result<u16, String> {
     Ok(vk as u16)
 }
 
+/// Punctuation keys with one code on every keyboard. In a Ctrl or Win
+/// shortcut these identify keys rather than the character printed on them.
+fn same_on_every_layout(c: char) -> Option<i16> {
+    match c {
+        '=' | '+' => Some(0x00BB),
+        ',' => Some(0x00BC),
+        '-' => Some(0x00BD),
+        '.' => Some(0x00BE),
+        _ => None,
+    }
+}
+
+fn shortcut_layout<'a>(
+    layout: &'a dyn Fn(char) -> Option<i16>,
+    held: &'a [String],
+) -> impl Fn(char) -> Option<i16> + 'a {
+    move |c| {
+        let scan = layout(c)?;
+        let already_held = held.iter().any(|key| key.chars().eq([c]));
+        Some(same_on_every_layout(c).filter(|_| !already_held).unwrap_or(scan))
+    }
+}
+
+/// True for a line that presses a key and releases it while Ctrl or Win is
+/// down. `hold` and `release` are excluded because their key-up must match the
+/// key-down even if the current layout changes.
+fn in_shortcut(events: &[PlannedEvent], held: &Held) -> bool {
+    let pressed = events.iter().filter_map(|event| match event {
+        PlannedEvent::KeyDown { key } => virtual_key(key).ok(),
+        _ => None,
+    });
+    let down = held_vks(held).into_iter().map(Vk::Code);
+    events.iter().any(|event| matches!(event, PlannedEvent::KeyUp { .. }))
+        && down
+            .chain(pressed)
+            .any(|key| matches!(key, Vk::Code(0xA2 | 0xA3 | 0x5B | 0x5C)))
+}
+
 /// Planned events to SendInput records. Keys that need the target's layout
 /// are refused here; the real backend resolves them first.
 pub fn records(events: &[PlannedEvent], screen: VirtualScreen) -> Result<Vec<Record>, String> {
@@ -648,6 +692,247 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    /// VkKeyScanExW's answer for the punctuation keys on five keyboards, as Windows' own layout files have them
+    /// (KBDUS, KBDGR, KBDFR, KBDSW, KBDCZ): the low byte is the key, 0x01.. means with Shift.
+    fn keyboard(name: &'static str) -> impl Fn(char) -> Option<i16> {
+        move |c| {
+            Some(match (name, c) {
+                ("Czech", '+') => 0x0031,
+                ("German" | "Swedish", '+') => 0x00BB,
+                (_, '+') => 0x01BB,
+                ("German" | "Swedish", '=') => 0x0130,
+                (_, '=') => 0x00BB,
+                ("French", '-') => 0x0036,
+                (_, '-') => 0x00BD,
+                (_, ',') => 0x00BC,
+                ("French", '.') => 0x01BE,
+                (_, '.') => 0x00BE,
+                ("US", '/') => 0x00BF,
+                ("German" | "Swedish", '/') => 0x0137,
+                _ => -1,
+            })
+        }
+    }
+
+    const KEYBOARDS: [&str; 5] = ["US", "German", "French", "Swedish", "Czech"];
+
+    /// What `line` sends in Drive on that keyboard: key codes, down then up, or the characters typed.
+    fn sent(line: &str, on: &'static str) -> Result<Vec<String>, String> {
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        let mut out = Vec::new();
+        let mut held = Held::default();
+        drive(
+            &plan(&parse(line)?, &map)?,
+            SCREEN,
+            &keyboard(on),
+            &mut held,
+            &mut |records| {
+                for r in records {
+                    let Record::Key { vk, scan, flags } = r else { continue };
+                    let up = if flags & KEYEVENTF_KEYUP != 0 { " up" } else { "" };
+                    out.push(if flags & KEYEVENTF_UNICODE != 0 {
+                        format!("typed {}{up}", char::from_u32(*scan as u32).unwrap())
+                    } else {
+                        format!("{vk:02X}{up}")
+                    });
+                }
+                records.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )?;
+        assert!(
+            held.is_empty(),
+            "{line} on a {on} keyboard leaves {:?} down",
+            held.names()
+        );
+        Ok(out)
+    }
+
+    #[test]
+    fn zoom_in_and_zoom_out_are_the_same_keys_on_every_keyboard() {
+        // "zoom in" and "zoom out" are Freefall's own instant commands: press control+= and press control+-.
+        // Chrome, Edge and Office listen for the key 0xBB or 0xBD with Ctrl. Ctrl and 6 or 1 changes the tab.
+        for on in KEYBOARDS {
+            for (line, key) in [
+                ("press control+=", "BB"),
+                ("press control++", "BB"),
+                ("press control+-", "BD"),
+            ] {
+                let keys = ["A2".into(), key.into(), format!("{key} up"), "A2 up".into()];
+                assert_eq!(sent(line, on), Ok(keys.to_vec()), "{line} on a {on} keyboard");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shortcut_that_names_shift_itself_goes_out() {
+        // Excel's own list: Ctrl+Shift+Plus sign inserts cells.
+        for on in KEYBOARDS {
+            assert_eq!(
+                sent("press ctrl+shift++", on),
+                Ok(["A2", "A0", "BB", "BB up", "A0 up", "A2 up"].map(String::from).to_vec()),
+                "on a {on} keyboard"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_that_worked_before_stay_the_same() {
+        let pair = |k: &str| Ok(vec![k.to_string(), format!("{k} up")]);
+        assert_eq!(sent("press =", "US"), pair("BB"));
+        assert_eq!(sent("press -", "German"), pair("BD"));
+        assert_eq!(sent("press -", "French"), pair("36"));
+        assert_eq!(sent("press /", "US"), pair("BF"));
+        assert_eq!(
+            sent("press ctrl+/", "US"),
+            Ok(["A2", "BF", "BF up", "A2 up"].map(String::from).to_vec())
+        );
+        assert_eq!(
+            sent("press shift+=", "US"),
+            Ok(["A0", "BB", "BB up", "A0 up"].map(String::from).to_vec())
+        );
+    }
+
+    #[test]
+    fn other_signs_that_need_shift_are_still_refused() {
+        for line in ["press ctrl+/", "press alt+=", "press shift+=", "press ="] {
+            let refused = sent(line, "German").unwrap_err();
+            assert!(refused.contains("needs a modifier"), "{line}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_cut_short_lets_its_sign_go_too() {
+        // Windows takes Ctrl and "=" down and nothing more: both go up again, on a keyboard where "=" needs Shift.
+        let events = ["control", "="]
+            .map(|key| PlannedEvent::KeyDown { key: key.into() })
+            .into_iter()
+            .chain(["=", "control"].map(|key| PlannedEvent::KeyUp { key: key.into() }))
+            .collect::<Vec<_>>();
+        let (mut held, mut calls) = (Held::default(), Vec::new());
+        let result = drive(
+            &events,
+            SCREEN,
+            &keyboard("German"),
+            &mut held,
+            &mut |records| {
+                calls.push(records.to_vec());
+                if calls.len() == 1 { 2 } else { records.len() }
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        );
+        assert!(result.unwrap_err().contains("blocked part way"));
+        let up = |vk| Record::Key {
+            vk,
+            scan: 0,
+            flags: KEYEVENTF_KEYUP,
+        };
+        assert_eq!(calls[1], [up(0xBB), up(0xA2)]);
+    }
+
+    #[test]
+    fn a_sign_that_stays_down_keeps_the_key_it_is_let_go_with() {
+        // `hold =` under a held Ctrl: a stop lets go by the plain layout, so the key must be that one.
+        let key = |key: &str| PlannedEvent::KeyDown { key: key.into() };
+        let hold = |on| {
+            let (mut held, mut out) = (Held::default(), Vec::new());
+            for down in ["control", "="] {
+                drive(
+                    &[key(down)],
+                    SCREEN,
+                    &keyboard(on),
+                    &mut held,
+                    &mut |r| {
+                        out.extend_from_slice(r);
+                        r.len()
+                    },
+                    &mut |_| {},
+                    &mut |_, _| Ok(()),
+                )?;
+            }
+            let up = release_records(&held, SCREEN, &keyboard(on));
+            Ok::<_, String>((out, up))
+        };
+        assert!(hold("German").unwrap_err().contains("needs a modifier"));
+        let (down, up) = hold("US").unwrap();
+        assert_eq!((down.len(), up.len()), (2, 2));
+    }
+
+    /// The key codes still down once `lines` ran and everything held was let go; the last line is cut after `cut`
+    /// records.
+    fn left_down(lines: &[&str], on: &'static str, cut: usize) -> BTreeSet<u16> {
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        let note = |down: &mut BTreeSet<u16>, records: &[Record]| {
+            for r in records {
+                match r {
+                    Record::Key { vk, flags, .. } if flags & KEYEVENTF_KEYUP != 0 => down.remove(vk),
+                    Record::Key { vk, .. } => down.insert(*vk),
+                    _ => false,
+                };
+            }
+        };
+        let (mut held, mut down) = (Held::default(), BTreeSet::new());
+        for (i, line) in lines.iter().enumerate() {
+            let mut left = if i + 1 == lines.len() { cut } else { usize::MAX };
+            let _ = drive(
+                &plan(&parse(line).unwrap(), &map).unwrap(),
+                SCREEN,
+                &keyboard(on),
+                &mut held,
+                &mut |r| {
+                    let n = std::mem::replace(&mut left, usize::MAX).min(r.len());
+                    note(&mut down, &r[..n]);
+                    n
+                },
+                &mut |_| {},
+                &mut |_, _| Ok(()),
+            );
+        }
+        note(&mut down, &release_records(&held, SCREEN, &keyboard(on)));
+        down
+    }
+
+    #[test]
+    fn no_run_of_lines_leaves_a_key_down() {
+        // French has "-" on the 6 key and Czech "+" on the 1 key: `hold -`, then `release -` under Ctrl.
+        const LINES: [&str; 10] = [
+            "hold ctrl",
+            "release ctrl",
+            "hold -",
+            "release -",
+            "hold +",
+            "release +",
+            "press -",
+            "press ctrl+-",
+            "press ctrl++",
+            "press win+.",
+        ];
+        for on in KEYBOARDS {
+            for run in (0..1000).map(|n| [n / 100, n / 10 % 10, n % 10].map(|i| LINES[i])) {
+                for cut in [0, 1, 2, 3, usize::MAX] {
+                    let down = left_down(&run, on, cut);
+                    assert!(
+                        down.is_empty(),
+                        "{run:?} cut at {cut} on a {on} keyboard leaves {down:02X?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {
