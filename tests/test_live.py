@@ -443,6 +443,14 @@ def local_session():
     return s, seen
 
 
+async def start_from_client(s, **data):
+    """A client start returns before the model connects; wait when a test needs it."""
+    await s.receive(json.dumps({"type": "live.start", "data": data}))
+    connecting = s.live_connecting
+    if connecting is not None:
+        await asyncio.wait([connecting])
+
+
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_live_wakes_on_a_matching_table_but_uses_fresh_coordinates(monkeypatch, in_flight):
     # Make polling too late to pass, without relying on sub-250 ms scheduling.
@@ -767,7 +775,7 @@ def test_live_protocol_events_route_audio_and_stop():
     async def run():
         s, _ = local_session()
         s.ws, s.local = WS(), False
-        await s.receive(json.dumps({"type": "live.start", "data": {}}))
+        await start_from_client(s)
         s.media(bytes([2]) + b"\0" * 12 + tone(0.04))
         await asyncio.sleep(0.05)
         heard = s.live.metrics.audio_s
@@ -800,7 +808,7 @@ def test_live_start_requests_audio_only_on_opt_in(monkeypatch, provider, field, 
     async def run():
         s, _ = local_session()
         s.cfg.live_provider = provider
-        await s.receive(json.dumps({"type": "live.start", "data": data}))
+        await start_from_client(s, **data)
         await s.live_stop()
 
     asyncio.run(run())
@@ -825,7 +833,7 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
     async def run():
         s, _ = local_session()
         s.ws, s.local = WS(), False
-        await s.receive(json.dumps({"type": "live.start", "data": data}))
+        await start_from_client(s, **data)
         try:
             await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
             await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
@@ -870,7 +878,7 @@ def test_live_start_configures_spoken_output_modalities_on_backend(monkeypatch, 
         s = Session(cfg, ws=AsyncMock())
         s.owner = True
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {"speak": speak}}))
+            await start_from_client(s, speak=speak)
             assert s.live is not None
             backend = s.live.backend
             return backend.speak, backend.session_update("sys", [])["session"][field]
@@ -1661,14 +1669,14 @@ def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys,
         s.owner = True  # the app that started the brain names the user's Live choice
         s.emit = AsyncMock()
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {"provider": spec}}))
+            await start_from_client(s, provider=spec)
             assert s.live is None
             event = s.emit.await_args
             assert event.args == ("live.state",) and event.kwargs["on"] is False
             assert event.kwargs["provider"] == spec
             assert "Settings > Models > API keys" in event.kwargs["error"]
             assert key_account in event.kwargs["error"]
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s)
             assert s.live is not None
         finally:
             await s.close()
@@ -1693,7 +1701,7 @@ def test_live_connection_failure_closes_backend_and_redacts_error(monkeypatch, c
         s, _ = local_session()
         s.emit = AsyncMock()
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s)
             close.assert_awaited_once()
             assert s.live is None
             error = s.emit.await_args.kwargs["error"]
@@ -1721,7 +1729,7 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
         s, _ = local_session()
         s.emit = AsyncMock()
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s)
             assert s.live is None
             return s.emit.await_args.kwargs["error"]
         finally:
