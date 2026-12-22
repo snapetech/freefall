@@ -1467,3 +1467,103 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+/// Hands out `events` once, as soon as `read` says the slow read ran.
+fn after(read: impl Fn() -> bool + 'static, events: Vec<UserEvent>) -> Box<dyn FnMut() -> Vec<UserEvent>> {
+    let mut events = Some(events);
+    Box::new(move || {
+        if read() {
+            events.take().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+fn esc_after(read: impl Fn() -> bool + 'static) -> Box<dyn FnMut() -> Vec<UserEvent>> {
+    after(read, vec![esc(1.0), esc(1.2)])
+}
+
+#[test]
+fn a_stop_during_a_screen_read_sends_nothing_of_it() {
+    // Esc twice while the frame is grabbed: the frame stays here.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+    let grabs = h.grabs.clone();
+    c.set_user_monitor(esc_after(move || *grabs.borrow() == 1));
+    assert!(!c.capture_once().unwrap(), "no frame was sent");
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(brain.idle(), "neither the frame nor the controls");
+    assert!(h.ax_reads.borrow().is_empty(), "the controls are not read any more");
+    c.send_text("open the menu").unwrap();
+    assert!(brain.idle(), "a request after the stop would start a task");
+
+    // While the controls are read: they stay here.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+    let reads = h.ax_reads.clone();
+    c.set_user_monitor(esc_after(move || reads.borrow().len() == 1));
+    c.capture_once().unwrap();
+    assert!(c.stopped());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(brain.idle(), "no controls after the stop");
+
+    // While the brain's own question about the controls is answered.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+    assert!(c.capture_once().unwrap());
+    for kind in ["media", "media.frame.meta", "ax.elements"] {
+        brain.expect(kind);
+    }
+    let reads = h.ax_reads.clone();
+    c.set_user_monitor(esc_after(move || reads.borrow().len() == 2));
+    brain.say("ax.query", json!({"query_id": "q1", "query": "elements"}));
+    c.pump(T).unwrap();
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(brain.idle(), "no answer after the stop");
+}
+
+#[test]
+fn a_takeover_during_the_grab_drops_the_frame_from_before_it() {
+    // The brain takes a frame that follows the notice as a newer screen.
+    let (mut c, mut brain, h) = drive_session();
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "wait 5000"), cmd("c2", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    let before = *h.grabs.borrow();
+    let grabs = h.grabs.clone();
+    c.set_user_monitor(after(move || *grabs.borrow() > before, vec![CLICK]));
+    assert!(!c.capture_once().unwrap(), "the frame from before the click is dropped");
+    assert!(!c.stopped());
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(
+        (&nack["scope"], &nack["cmd_ids"]),
+        (&json!("user-input"), &json!(["c1", "c2"]))
+    );
+    brain.expect("computer.command.results");
+    assert!(brain.idle(), "no frame follows the notice");
+    assert!(c.capture_once().unwrap(), "the next frame is sent");
+    brain.expect("media");
+}
+
+#[test]
+fn other_input_during_a_screen_read_still_sends_it() {
+    // One Esc, or a click while nothing runs, is not a stop.
+    for event in [esc(1.0), CLICK] {
+        let (mut c, mut brain, h) = session(Mode::DryRun, true);
+        h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+        c.set_user_monitor(monitor(vec![vec![event], vec![]]));
+        assert!(c.capture_once().unwrap());
+        assert!(!c.stopped());
+        for kind in ["media", "media.frame.meta", "ax.elements"] {
+            brain.expect(kind);
+        }
+        assert!(brain.idle());
+    }
+}
