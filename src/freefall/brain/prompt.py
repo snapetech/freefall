@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
 from ..platforms import PLATFORM_NAMES, local_platform, resolve_platform
@@ -338,6 +339,15 @@ def system_prompt(
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 
+# Not strftime's %A: that follows the PC's language once something sets a locale.
+_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def local_now() -> datetime:
+    """The date and time on the computer that runs the brain."""
+    return datetime.now()
+
+
 def build_context(
     *,
     task: str,
@@ -359,10 +369,16 @@ def build_context(
     guide: bool = False,
     words_only: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
+    now: datetime | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
     lines = [f"{'User asks' if guide else 'Task'}: {task}"]
+    now = now or local_now()
+    lines.append(
+        f"Now: {_DAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}, "
+        "local time on the computer that runs Freefall's brain"
+    )
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":
