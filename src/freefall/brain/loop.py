@@ -39,6 +39,7 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_describe,
+    element_text,
     parse_line,
     quote,
 )
@@ -568,6 +569,8 @@ class Brain:
         self.ax_chain = ax_chain
         self.user_idle = user_idle
         self.confirmed: list[str] = []
+        # `confirmed` lines on an element, with its name: index -> line, for the model only.
+        self._confirmed_named: dict[int, str] = {}
         self.feedback: list[str] = []
         self.transcript: list[str] = []
         self.hints: list[str] = []
@@ -1429,6 +1432,16 @@ class Brain:
         self.print(f"  REFUSED {cmd.verb} line: {TARGET_NOT_IN_FRONT}")
         return TARGET_NOT_IN_FRONT
 
+    def _confirm_line(self, cmd: Command, status: str) -> None:
+        """Add a line to `confirmed`. An element's number is only good for the
+        list it came from: a chat app moves the chat just written in to the
+        top, and `press #2 (ok)` then reads as the wrong person. The model gets
+        the name too. The gate's context keeps the plain line: with "Send" in
+        the past lines it asks about harmless ones."""
+        self.confirmed.append(f"{cmd.as_written} ({status})")
+        if what := element_text(cmd):
+            self._confirmed_named[len(self.confirmed) - 1] = f"{cmd.as_written} ({what}) ({status})"
+
     async def _retarget(self, cmd: Command) -> None:
         """Issue #236: an approved line that may bring another app forward (a
         click, `open`) ran after a prompt and before any keyboard line. Wait
@@ -1588,7 +1601,7 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)
             timing.dispatched_t = self.clock.now()
-            self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
+            self._confirm_line(cmd, f"denied: {verdict.reason}")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             lets_go = cmd.verb == "release" and (
@@ -1694,7 +1707,7 @@ class Brain:
             status = "ok, simulated"
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
-        self.confirmed.append(f"{cmd.as_written} ({status})")
+        self._confirm_line(cmd, status)
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
@@ -2019,7 +2032,7 @@ class Brain:
             turn=turn,
             max_turns=self.cfg.max_turns,
             held=self.executor.held.describe(),
-            confirmed=self.confirmed,
+            confirmed=[self._confirmed_named.get(i, line) for i, line in enumerate(self.confirmed)],
             feedback=self.feedback,
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
