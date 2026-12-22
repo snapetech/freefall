@@ -14,7 +14,7 @@ def connection(monkeypatch, platform, reader, writer):
     if platform == "win32":
         monkeypatch.setattr(mcp.Bridge, "_open_windows", AsyncMock(return_value=(reader, writer, "run-token")))
     else:
-        monkeypatch.setattr(asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer)))
+        monkeypatch.setattr(asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer)), raising=False)
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
