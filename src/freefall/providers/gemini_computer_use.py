@@ -316,6 +316,9 @@ def action_to_lines(
         return [f"scroll {pt[0]} {pt[1]} {dx} {dy}"]
 
     if action in {"type", "type_text_at"}:
+        for flag in ("clear_before_typing", "press_enter"):
+            if flag in data and not isinstance(data[flag], bool):
+                return [_unsupported_say(action, data, f"{flag} must be a boolean")]
         lines: list[str] = []
         if "x" in data and "y" in data:
             pt = _extract_xy(data, width, height)

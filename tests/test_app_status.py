@@ -113,6 +113,17 @@ def test_age_words(ago, words):
     assert app_status._age("2027-01-15T08:00:00Z", NOW + ago) == words
 
 
+def test_clock_rollback_does_not_make_an_old_permission_check_look_fresh():
+    saved = status(checked_at="2027-01-15T08:00:00Z", accessibility=False)
+    current, fixes = app_status.report(saved, None, now=NOW)
+    assert "just now" in current[0]
+
+    rolled_back, same_fixes = app_status.report(saved, None, now=NOW - 3600)
+    assert "future timestamp" in rolled_back[0] and "just now" not in rolled_back[0]
+    assert rolled_back[1:] == current[1:]
+    assert same_fixes == fixes
+
+
 def test_doctor_fixes_leave_the_terminal_out_when_the_app_is_installed(monkeypatch):
     for k in ("OPENROUTER_API_KEY", "OPENAI_API_KEY"):
         monkeypatch.setenv(k, "x")

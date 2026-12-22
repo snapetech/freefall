@@ -55,7 +55,9 @@ def _age(checked_at: str, now: float) -> str:
         then = datetime.fromisoformat(checked_at.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return "at an unknown time"
-    s = max(0, int(now - then))
+    if then > now:
+        return "with a future timestamp; check the system clock"
+    s = int(now - then)
     if s < 90:
         return "just now"
     if s < 90 * 60:
