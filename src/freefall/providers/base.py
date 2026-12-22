@@ -27,6 +27,8 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import AsyncIterator, Protocol, Sequence, runtime_checkable
 
 from ..types import Frame, Message, ToolSpec
@@ -77,18 +79,29 @@ class ProviderError(RuntimeError):
 # the same turn once more usually works (fix for "a single network error ends
 # the task"). Anything else (a refused key, a bad request, a missing model) is
 # not retried.
-BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
+BLIP_STATUS = frozenset({500, 502, 503, 504})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
+LIMIT_MAX_WAIT_S = 60.0
+LIMIT_TOTAL_WAIT_S = 120.0
+LIMIT_WAITS_S = (1.0, 5.0, 15.0, 30.0)
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
 
 
 def parse_retry_after(value: str | None) -> float | None:
-    """Retry-After in seconds (the delta form; an HTTP date is ignored)."""
+    """Retry-After in seconds, accepting a delay or an HTTP date."""
+    raw = (value or "").strip()
     try:
-        s = float((value or "").strip())
+        s = float(raw)
     except ValueError:
-        return None
+        try:
+            date = parsedate_to_datetime(raw)
+            # Obsolete asctime HTTP dates have no explicit zone, but mean UTC.
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(0.0, date.timestamp() - time.time())
+        except (ValueError, OverflowError, OSError):
+            return None
     return s if s >= 0 and math.isfinite(s) else None
 
 
@@ -136,6 +149,38 @@ def _network(e: BaseException) -> bool:
     return isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
 
 
+def _limit(e: BaseException) -> bool:
+    """The service takes no more requests from this account for now."""
+    status = _status(e)
+    return status == 429 or (status == 402 and getattr(e, "retry_after", None) is not None)
+
+
+def limited(exc: BaseException) -> bool:
+    return any(_limit(e) for e in _chain(exc))
+
+
+def limit_delay(exc: BaseException, tries: int = 0, waited: float = 0.0) -> float | None:
+    """Seconds until the service takes the turn, or None when it will not help."""
+    for e in _chain(exc):
+        if not _limit(e):
+            continue
+        stated = getattr(e, "retry_after", None) or 0.0
+        if tries >= len(LIMIT_WAITS_S) or stated > LIMIT_MAX_WAIT_S:
+            return None
+        wait = max(LIMIT_WAITS_S[tries], stated + 1 if stated else 0.0)
+        return wait if waited + wait <= LIMIT_TOTAL_WAIT_S else None
+    return None
+
+
+def _limit_step(wait: float) -> str:
+    if wait <= LIMIT_MAX_WAIT_S:
+        return "Wait a minute or pick another model."
+    if not math.isfinite(wait):
+        return "The limit of this model is used up. Pick another model, add credit or try again tomorrow."
+    left = f"{math.ceil(wait / 60)} minutes" if wait < 5400 else f"{round(wait / 3600)} hours"
+    return f"The limit of this model is used up for about {left}. Pick another model or try again then."
+
+
 def blip_delay(exc: BaseException) -> float | None:
     """Seconds to wait before planning the turn once more, or None when the
     failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
@@ -151,14 +196,85 @@ def blip_delay(exc: BaseException) -> float | None:
     return None
 
 
+# What `_http._safe_error_text` says for an error body that is a web page.
+WEB_PAGE = "a web page, not a model's reply"
+_ANSWERED_BY = re.compile(r"HTTP \d{3} from (\S+?)(?::\s|$)|(\S+) sent no stream events")
+
+
+def _blocked_on_the_way(e: BaseException, status: int | None) -> str | None:
+    """The network answered in the model's place: a sign-in page, a company
+    filter or a proxy. The key and the model are not the cause."""
+    from urllib.request import getproxies
+
+    import httpx
+
+    from ..config import _is_loopback
+
+    look = "Open any website in your browser: this network may want you to sign in"
+    if isinstance(e, ProviderError):
+        redirected = status is not None and 300 <= status < 400
+        page = status in (401, 403, 451, 511) and WEB_PAGE in str(e)
+        page = page or (status is None and "(reply type text/html)" in str(e))
+        host = _ANSWERED_BY.match(str(e))
+        here = host and _is_loopback(host[1] or host[2])  # a model server on this computer
+        if (redirected or page) and not here:
+            return f"A web page answered instead of the model. {look}, or it may block this service."
+    if isinstance(e, httpx.ProxyError):
+        if "407" in str(e):
+            return (
+                "Your network's proxy wants a name and password. Set HTTPS_PROXY to "
+                "http://NAME:PASSWORD@HOST:PORT and start Freefall again, or use another network."
+            )
+        return "Check your connection or proxy, then try again."
+    if isinstance(e, httpx.InvalidURL) and "Invalid port" in str(e) and getproxies():
+        return (
+            "The address of your proxy cannot be read. In its password in HTTPS_PROXY write # as %23, / as %2F "
+            "and ? as %3F, then start Freefall again."
+        )
+    if isinstance(e, httpx.ConnectError) and "CERTIFICATE_VERIFY_FAILED" in str(e):
+        try:
+            if _is_loopback(e.request.url.host):
+                return "Check your connection or proxy, then try again."
+        except RuntimeError:  # raised without a request
+            pass
+        return f"The secure connection could not be checked. {look}. Also check this computer's date."
+    return None
+
+
+# How `_http._safe_error_text` starts when only a field of the reply, or the end of a long message, says which limit it is.
+DAILY = "daily limit"  # Gemini
+NOT_IN_PLAN = "not in this plan"  # Gemini
+SPENT = "spending limit"  # OpenRouter: one set for the key, the member or the workspace
+IN_FLIGHT = "requests still running"  # OpenRouter: over in a moment
+_NO_CREDIT = re.compile(r"credit balance is too low|insufficient_quota", re.I)  # Anthropic (400), OpenAI (429)
+_BAD_KEY = re.compile(r"API key (?:not valid|expired)", re.I)  # Gemini (400)
+_FOR_TODAY = re.compile(DAILY + r"|\bper-day\b", re.I)  # Gemini, OpenRouter's free models
+
+
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     for e in _chain(exc):
         status = _status(e)
-        if status in (401, 403):
-            return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
-        if status == 429:
+        if step := _blocked_on_the_way(e, status):
+            return step
+        if status == 402 and IN_FLIGHT in str(e):
             return "Wait a minute or pick another model."
+        if status in (402, 403) and SPENT in str(e):
+            return (
+                "The spending limit of this key is used up. Raise it on the provider's website or pick another model."
+            )
+        if status == 402 and getattr(e, "retry_after", None) is not None:
+            return _limit_step(getattr(e, "retry_after", None) or 0.0)
+        if status == 402 or (status in (400, 429) and _NO_CREDIT.search(str(e))):
+            return "Your account with this provider does not have enough credit. Add credit on its website or pick another model."
+        if status in (401, 403) or (status == 400 and _BAD_KEY.search(str(e))):
+            return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
+        if status == 429 and NOT_IN_PLAN in str(e):
+            return "Your plan with this provider does not include this model. Pick another model or check the plan on its website."
+        if status == 429 and _FOR_TODAY.search(str(e)):
+            return "Today's limit for this model is used up. Pick another model or try again tomorrow."
+        if _limit(e):
+            return _limit_step(getattr(e, "retry_after", None) or 0.0)
         if status in BLIP_STATUS:
             return "Try again in a minute or pick another model."
         if _refused_on_this_computer(e):

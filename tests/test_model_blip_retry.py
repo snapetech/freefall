@@ -1,9 +1,7 @@
-"""One retry for a model blip, only before any line of the turn ran.
+"""Retries for model blips and request limits, only before a turn's lines run.
 
-A single 429, 5xx, timeout or dropped stream used to end the task with "That
-did not work". The brain now plans the same turn once more after a short wait
-(1 s, or the server's Retry-After up to 5 s) when nothing of the turn went to
-the dispatcher, and a failure that ends the task says what to do next.
+A model blip gets one short retry. A request limit waits for the service or a
+bounded backoff. Neither retries a turn after one of its lines has run.
 Offline: a fake provider, a recording input backend, no model or real input.
 """
 
@@ -45,7 +43,6 @@ def run(*replies, max_turns=4, stop_during_wait=False):
     "exc",
     [
         ProviderError("HTTP 503 from api.example.com: overloaded", status=503),
-        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
         ProviderError("HTTP 502 from api.example.com: bad gateway"),  # an adapter that sets no status
         httpx.ReadTimeout("timed out", request=REQ),
         httpx.ConnectError("refused", request=REQ),
@@ -62,26 +59,35 @@ def test_a_blip_before_any_line_is_planned_once_more(exc):
 
 
 def test_retry_after_is_honoured_up_to_five_seconds():
-    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=3)) == 3
-    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=120)) == 5
+    assert blip_delay(ProviderError("HTTP 503 from x", status=503, retry_after=3)) == 3
+    assert blip_delay(ProviderError("HTTP 503 from x", status=503, retry_after=120)) == 5
     _, _, _, waits = run(ProviderError("HTTP 503 from x", status=503, retry_after=2.5), "click 1 1\n", max_turns=1)
     assert waits == [2.5]
     assert parse_retry_after("7") == 7 and parse_retry_after(" 1.5 ") == 1.5
-    assert parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT") is None and parse_retry_after("-1") is None
+    assert parse_retry_after("not a date") is None and parse_retry_after("-1") is None
     assert parse_retry_after(None) is None
 
 
 def test_two_blips_in_a_row_stop_with_a_next_step():
     result, provider, backend, waits = run(
-        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
-        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
+        ProviderError("HTTP 503 from api.example.com: overloaded", status=503),
+        ProviderError("HTTP 503 from api.example.com: overloaded", status=503),
         'click 1 1\ndone "never"\n',
     )
     assert len(provider.calls) == 2, "one retry, never a second"
     assert _clicks(backend) == 0
     assert result.status == "error"
+    assert result.error.startswith("Try again in a minute or pick another model.")
+    assert "after one retry" in result.error and "HTTP 503" in result.error
+
+
+def test_a_request_limit_waits_through_four_retries():
+    limited = ProviderError("HTTP 429 from api.example.com: rate limited", status=429)
+    result, provider, _, waits = run(*([limited] * 9))
+    assert len(provider.calls) == 5 and waits == [1, 5, 15, 30]
+    assert result.status == "error"
     assert result.error.startswith("Wait a minute or pick another model.")
-    assert "after one retry" in result.error and "HTTP 429" in result.error
+    assert "after 4 retries" in result.error and "HTTP 429" in result.error
 
 
 @pytest.mark.parametrize(
@@ -183,7 +189,7 @@ def test_an_earlier_refusal_does_not_hide_the_current_failure(status):
     current.__context__ = ProviderError("earlier refusal", status=403)
     result, provider, _, waits = run(current, 'done "recovered"\n')
     assert result.status == "done" and len(provider.calls) == 2
-    assert waits == [2 if status else 1]
+    assert waits == [3 if status == 429 else 2 if status else 1]
 
 
 def test_quoted_refusal_keeps_parser_recovery():

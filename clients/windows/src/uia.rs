@@ -3,7 +3,7 @@
 //! a cache request scoped to the target's top-level windows) and hands them
 //! here, so the mapping and the privacy rules are tested on any OS.
 
-use freefall_client_core::backend::AxAction;
+use freefall_client_core::backend::{AxAction, Focus};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
@@ -107,6 +107,31 @@ pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -
     !is_password && !under_password && matches!(control_type, control::EDIT | control::COMBO_BOX)
 }
 
+/// One column of a file in File Explorer: an edit field inside the file's list
+/// item, UISmartProperty for the name in the Content view (search results). It
+/// is not a text box: typing into the name renames the file, and the box for
+/// that has a class of its own beside the files.
+fn is_file_column(row: &UiaElement, e: &UiaElement) -> bool {
+    row.control_type == control::LIST_ITEM
+        && e.control_type == control::EDIT
+        && matches!(e.class_name.as_str(), "UIProperty" | "UISmartProperty")
+        && e.process_id == row.process_id
+}
+
+/// What the columns of a file say beside its name: "12/22/2026 3:05 AM, Text
+/// Document, 1 KB". None: no such columns.
+fn file_columns(row: &UiaElement) -> Option<String> {
+    let columns = row.children.iter().filter(|c| is_file_column(row, c));
+    let says: Vec<String> = columns
+        .filter(|c| c.automation_id != "System.ItemNameDisplay" && !c.is_password)
+        .filter_map(|c| c.value.as_deref())
+        // Explorer puts marks for the writing direction into its dates.
+        .map(|v| v.replace(['\u{200e}', '\u{200f}'], ""))
+        .filter(|v| !v.trim().is_empty())
+        .collect();
+    (!says.is_empty()).then(|| clip_value(&says.join(", ")))
+}
+
 /// A field value as the table holds it: at most MAX_VALUE_CHARS characters.
 pub fn clip_value(v: &str) -> String {
     v.chars().take(MAX_VALUE_CHARS).collect()
@@ -141,6 +166,8 @@ pub struct UiaElement {
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
     pub process_id: u32,
+    /// The top-level window it was read from (HWND), 0 when unknown.
+    pub top_window: isize,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
     /// UIA_ClassNamePropertyId.
@@ -166,7 +193,11 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         label: non_empty(&e.help_text).map(str::to_owned),
         placeholder: None,
         id: non_empty(&e.automation_id).map(str::to_owned),
-        value: if e.is_password { None } else { e.value.clone() },
+        value: if e.is_password {
+            None
+        } else {
+            e.value.clone().or_else(|| file_columns(e))
+        },
         enabled: e.is_enabled,
         secure: e.is_password,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
@@ -175,10 +206,12 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         }),
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
+        window: (e.top_window != 0).then_some(e.top_window as i64),
         children: if e.is_password {
             Vec::new()
         } else {
-            e.children.iter().map(|c| to_ax(c, start_time)).collect()
+            let listed = e.children.iter().filter(|c| !is_file_column(e, c));
+            listed.map(|c| to_ax(c, start_time)).collect()
         },
     }
 }
@@ -199,7 +232,8 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
 
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names, same top-level window, rect within a pixel. None when it
+/// is gone.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
@@ -218,6 +252,7 @@ pub fn locate<'a>(
         // Borrow the same fields as to_ax. Cloning a candidate also copies its entire subtree.
         let close = |a: i64, b: i64| a.abs_diff(b) <= 1;
         if role(e.control_type) == el.role
+            && (e.top_window != 0).then_some(e.top_window as i64) == el.window
             && non_empty(&e.name) == el.title.as_deref()
             && non_empty(&e.help_text) == el.label.as_deref()
             && non_empty(&e.automation_id) == el.id.as_deref()
@@ -301,10 +336,200 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
     })
 }
 
+/// UIA_IsTextPatternAvailablePropertyId.
+pub const IS_TEXT_PATTERN_AVAILABLE: i32 = 30040;
+/// Limits of a focus report, as on macOS (ElementContext.swift).
+pub const NAME_LIMIT: usize = 120;
+pub const DIALOG_LIMIT: usize = 200;
+pub const DIALOG_NODES: usize = 80;
+/// How far up from the focused element the backend walks.
+pub const FOCUS_DEPTH: usize = 12;
+
+/// The focused element, or one element above it, as the backend read it
+/// live. Never a value.
+#[derive(Debug, Clone, Default)]
+pub struct FocusNode {
+    pub control_type: i32,
+    pub name: String,
+    pub help_text: String,
+    pub class_name: String,
+    pub is_password: bool,
+    /// UIA_IsDialogPropertyId.
+    pub is_dialog: bool,
+    /// UIA_IsTextPatternAvailablePropertyId: the element holds text a
+    /// caret moves through, whatever its control type says.
+    pub has_text_pattern: bool,
+}
+
+/// The dialog around the focused element: the nearest window above it that
+/// says it is a dialog or is a classic dialog box. `ancestors` is nearest
+/// first. A titled pane or group is not one (a settings page titled
+/// "Notifications for sent mail" must not make every switch in it ask).
+pub fn dialog_around(ancestors: &[FocusNode]) -> Option<usize> {
+    ancestors
+        .iter()
+        .position(|a| a.control_type == control::WINDOW && (a.is_dialog || a.class_name == DIALOG_CLASS))
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A dialog's title and the text in it, each once, as one line of at most
+/// DIALOG_LIMIT characters: "Delete report 12? This cannot be undone."
+pub fn dialog_text(title: &str, texts: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for t in std::iter::once(title).chain(texts.iter().map(String::as_str)) {
+        let t = one_line(t);
+        if !t.is_empty() && !parts.contains(&t) {
+            parts.push(t);
+        }
+    }
+    parts.join(" ").chars().take(DIALOG_LIMIT).collect()
+}
+
+/// `client.state` `ax_focus` for the focused element: what Space or Return
+/// would press, for the brain's safety gate. The same rules as the macOS
+/// client (AXSearch.focus):
+/// - role: the table's role, "securefield" for a password field, and
+///   "document" for a focused Text control with a TextPattern. A Text
+///   control is a label in the table, but one that takes the keyboard
+///   focus and has a TextPattern is a text area: Windows Terminal's
+///   is one, and Return in it runs a command. macOS reports a
+///   terminal as a text area, which the gate asks about;
+/// - title: its name, else its help text, else the name of the nearest named
+///   element above it that is not a window;
+/// - context: the title and text of the dialog around it (`dialog_around`,
+///   whose texts the backend read into `dialog_texts`), else "".
+pub fn focus_report(focused: &FocusNode, ancestors: &[FocusNode], dialog_texts: &[String]) -> Focus {
+    let title = [&focused.name, &focused.help_text]
+        .into_iter()
+        .chain(
+            ancestors
+                .iter()
+                .filter(|a| a.control_type != control::WINDOW)
+                .map(|a| &a.name),
+        )
+        .find(|n| !n.trim().is_empty())
+        .map(|n| n.chars().take(NAME_LIMIT).collect::<String>())
+        .unwrap_or_default();
+    Focus {
+        role: if focused.is_password {
+            "securefield".into()
+        } else if focused.control_type == control::TEXT && focused.has_text_pattern {
+            "document".into()
+        } else {
+            role(focused.control_type).into()
+        },
+        title,
+        context: dialog_around(ancestors)
+            .map(|i| dialog_text(&ancestors[i].name, dialog_texts))
+            .unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    fn node(control_type: i32, name: &str) -> FocusNode {
+        FocusNode {
+            control_type,
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn focus_report_names_the_element_and_the_dialog_around_it() {
+        let dialog = FocusNode {
+            is_dialog: true,
+            ..node(control::WINDOW, "Notepad")
+        };
+        let above = [node(0, ""), dialog, node(control::WINDOW, "notes.txt - Notepad")];
+        let texts = ["Do you want to save\n changes?".to_string(), "Notepad".to_string()];
+        let f = focus_report(&node(control::BUTTON, "Don't save"), &above, &texts);
+        assert_eq!(
+            (f.role.as_str(), f.title.as_str(), f.context.as_str()),
+            ("button", "Don't save", "Notepad Do you want to save changes?")
+        );
+    }
+
+    #[test]
+    fn focus_report_without_a_dialog_has_no_context() {
+        // The app's own window and a titled pane are not dialogs.
+        let above = [
+            node(0, "Notifications for sent mail"),
+            node(control::WINDOW, "Settings"),
+        ];
+        let f = focus_report(&node(control::CHECK_BOX, "Play a sound"), &above, &[]);
+        assert_eq!((f.title.as_str(), f.context.as_str()), ("Play a sound", ""));
+        assert_eq!(dialog_around(&above), None);
+    }
+
+    #[test]
+    fn a_classic_dialog_box_is_a_dialog_by_its_class() {
+        let boxed = FocusNode {
+            class_name: DIALOG_CLASS.into(),
+            ..node(control::WINDOW, "Confirm delete")
+        };
+        let f = focus_report(&node(control::BUTTON, "Yes"), &[boxed], &["Delete 3 files?".into()]);
+        assert_eq!(f.context, "Confirm delete Delete 3 files?");
+    }
+
+    #[test]
+    fn an_unnamed_focus_takes_help_text_then_the_nearest_named_parent_never_a_window() {
+        let help = FocusNode {
+            help_text: "Search the web".into(),
+            ..node(control::EDIT, " ")
+        };
+        assert_eq!(focus_report(&help, &[], &[]).title, "Search the web");
+        let above = [node(0, ""), node(0, "Address bar"), node(control::WINDOW, "Browser")];
+        assert_eq!(focus_report(&node(control::EDIT, ""), &above, &[]).title, "Address bar");
+        let window_only = [node(control::WINDOW, "Browser")];
+        assert_eq!(focus_report(&node(control::EDIT, ""), &window_only, &[]).title, "");
+    }
+
+    #[test]
+    fn a_password_field_is_reported_as_secure_and_long_text_is_cut() {
+        let secret = FocusNode {
+            is_password: true,
+            ..node(control::EDIT, "Password")
+        };
+        assert_eq!(focus_report(&secret, &[], &[]).role, "securefield");
+        let long = "x".repeat(500);
+        assert_eq!(
+            focus_report(&node(control::BUTTON, &long), &[], &[]).title.len(),
+            NAME_LIMIT
+        );
+        assert_eq!(dialog_text(&long, &[]).len(), DIALOG_LIMIT);
+    }
+
+    #[test]
+    fn a_focused_text_control_with_a_text_pattern_is_a_document() {
+        // Windows Terminal's text area: control type Text, TextPattern.
+        let terminal = FocusNode {
+            has_text_pattern: true,
+            ..node(control::TEXT, "PowerShell")
+        };
+        assert_eq!(focus_report(&terminal, &[], &[]).role, "document");
+        // A plain label that somehow has the focus stays a label, and the
+        // pattern changes no other control's role.
+        assert_eq!(focus_report(&node(control::TEXT, "Ready"), &[], &[]).role, "text");
+        let button = FocusNode {
+            has_text_pattern: true,
+            ..node(control::BUTTON, "Send")
+        };
+        assert_eq!(focus_report(&button, &[], &[]).role, "button");
+        // A password field is secret whatever else it is.
+        let secret = FocusNode {
+            has_text_pattern: true,
+            is_password: true,
+            ..node(control::TEXT, "PIN")
+        };
+        assert_eq!(focus_report(&secret, &[], &[]).role, "securefield");
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {
@@ -556,6 +781,32 @@ mod tests {
     }
 
     #[test]
+    fn locate_stays_in_the_window_the_element_was_read_from() {
+        let (window, me) = fixture();
+        let start = |_: u32| Some(me.start_time);
+        // The same window layout twice, under two window handles.
+        fn read_from(e: &UiaElement, top_window: isize, handles: usize) -> UiaElement {
+            UiaElement {
+                handle: e.handle + handles,
+                top_window,
+                children: e.children.iter().map(|c| read_from(c, top_window, handles)).collect(),
+                ..e.clone()
+            }
+        }
+        let (a, b) = (read_from(&window, 0xA0, 0), read_from(&window, 0xB0, 100));
+        let (table, _) = element_table(&[to_ax(&a, &start)], me, [400, 300]);
+        let button = table.iter().find(|e| e.role == "button").unwrap();
+        assert_eq!(button.window, Some(0xA0));
+        let found = |roots: &[UiaElement]| locate(roots, button, &start, me).map(|e| e.handle);
+        let own = found(std::slice::from_ref(&a));
+        assert!(own.is_some());
+        assert_eq!(found(&[a.clone(), b.clone()]), own);
+        assert_eq!(found(&[b.clone(), a]), own, "the other window came in front");
+        assert_eq!(found(&[b]), None, "only the other window is left");
+        assert_eq!(found(&[window]), None, "a read without a window handle");
+    }
+
+    #[test]
     fn locate_keeps_the_one_pixel_tolerance_without_signed_overflow() {
         let (mut window, me) = fixture();
         let start = |_: u32| Some(me.start_time);
@@ -639,6 +890,86 @@ mod tests {
         };
         other.patterns.default_action = true;
         assert!(plan_act(&other, &AxAction::Insert("x".into()), None, false).is_err());
+    }
+
+    #[test]
+    fn a_file_in_explorer_is_one_entry_with_its_columns() {
+        let el = |control_type, name: &str, class: &str, value: Option<&str>, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            class_name: class.into(),
+            value: value.map(Into::into),
+            is_enabled: true,
+            process_id: 42,
+            rect,
+            ..Default::default()
+        };
+        let columns = [
+            ("System.ItemNameDisplay", "Name", "report 01"),
+            (
+                "System.DateModified",
+                "Date modified",
+                "\u{200e}12/\u{200e}22/\u{200e}2026 \u{200f}\u{200e}3:05 AM",
+            ),
+            ("System.ItemTypeText", "Type", "Text Document"),
+            ("System.Size", "Size", "1 KB"),
+        ];
+        // As measured in the Details view: 31 files on the screen, each with
+        // four such fields.
+        let files = (0..31).map(|i| UiaElement {
+            children: columns
+                .iter()
+                .map(|(id, name, value)| UiaElement {
+                    automation_id: id.to_string(),
+                    ..el(control::EDIT, name, "UIProperty", Some(value), [196, 28 * i, 200, 19])
+                })
+                .collect(),
+            ..el(
+                control::LIST_ITEM,
+                &format!("report {i:02}"),
+                "UIItem",
+                None,
+                [174, 28 * i, 598, 24],
+            )
+        });
+        let mut list = el(control::WINDOW, "Items View", "UIItemsView", None, [170, 0, 600, 900]);
+        list.children = files.collect();
+        // The Content view: its name column has another class.
+        let mut found = el(control::LIST_ITEM, "found", "UIItem", None, [174, 930, 598, 24]);
+        found.children = vec![
+            UiaElement {
+                automation_id: "System.ItemNameDisplay".into(),
+                ..el(
+                    control::EDIT,
+                    "Name",
+                    "UISmartProperty",
+                    Some("found"),
+                    [196, 930, 200, 19],
+                )
+            },
+            el(control::EDIT, "Size", "UIProperty", Some("2 KB"), [400, 930, 200, 19]),
+        ];
+        // A real text box in a row, and such a field outside a file, stay fields.
+        let mut row = el(control::LIST_ITEM, "Task", "ListBoxItem", None, [174, 900, 598, 24]);
+        row.children = vec![el(control::EDIT, "Note", "TextBox", Some("call"), [196, 900, 200, 19])];
+        let loose = el(control::EDIT, "Tags", "UIProperty", Some("work"), [800, 0, 100, 19]);
+        let start = |_| Some(1000);
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 1000,
+        };
+        let roots = [&list, &row, &found, &loose].map(|e| to_ax(e, &start));
+        let (table, truncated) = element_table(&roots, target, [1920, 1080]);
+        let has = |role: &str| -> Vec<_> {
+            let of = table.iter().filter(|e| e.role == role);
+            of.map(|e| (e.title.as_deref().unwrap(), e.value.as_deref())).collect()
+        };
+        let rows = has("row");
+        assert_eq!((rows.len(), truncated), (33, false), "{rows:?}");
+        let says = Some("12/22/2026 3:05 AM, Text Document, 1 KB");
+        assert_eq!((rows[0], rows[30]), (("report 00", says), ("report 30", says)));
+        assert_eq!(rows[31..], [("Task", None), ("found", Some("2 KB"))]);
+        assert_eq!(has("field"), [("Tags", Some("work")), ("Note", Some("call"))]);
     }
 
     #[test]

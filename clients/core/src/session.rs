@@ -96,6 +96,8 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 // model saw, and a thinking model can take longer than 16 s, so keep a
 // minute's worth like the macOS app (64). A mapping is a few numbers.
 const KEEP_FRAMES: usize = 64;
+pub const STATE_LAG: Duration = Duration::from_millis(1200);
+const POINTER_STEP: f64 = 50.0;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -161,6 +163,9 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    last_ran: Option<(String, Instant)>,
+    last_state: Option<ClientState>,
+    pub state_lag: Duration,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -192,6 +197,9 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            last_ran: None,
+            last_state: None,
+            state_lag: STATE_LAG,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -307,6 +315,11 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    pub fn send_request(&mut self, text: &str) -> Result<(), String> {
+        self.publish_state()?;
+        self.send_text(text)
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -498,7 +511,11 @@ impl<T: Transport> Client<T> {
         };
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                self.run_queue()?;
+                self.publish_state()?;
+                return Ok(None);
+            }
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
@@ -591,6 +608,7 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            self.last_ran = Some((c.cmd_id.clone(), Instant::now()));
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -769,12 +787,14 @@ impl<T: Transport> Client<T> {
             .find(|e| e.element.n == Some(n))
             .ok_or("stale_target")?;
         let el = &planned.element;
-        // Re-read: the element must still be there with the same role, name and frame.
+        // Re-read: the element must still be there with the same role, name
+        // and frame, in the same window. Two windows of one app can look alike.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
         let (now, _) = privacy::table_entries(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
+                && e.window == el.window
                 && (
                     e.title.as_ref(),
                     e.label.as_ref(),
@@ -833,7 +853,13 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        self.b.input.before_action(target);
         let via = self.b.ax.act(target, &current, &action)?;
+        if let Some(window) = current.window
+            && let Ok(at) = m.to_global(current.x + current.w / 2, current.y + current.h / 2)
+        {
+            self.b.input.acted_in(window, at);
+        }
         Ok(json!({ "via": via, "element": read_back }))
     }
 
@@ -885,12 +911,61 @@ impl<T: Transport> Client<T> {
         pointer: Point,
         frontmost: Option<TargetBinding>,
     ) -> Result<(), String> {
-        let state = ClientState {
+        let state = self.state(held, pointer, frontmost, None);
+        self.send(ev::CLIENT_STATE, &state)
+    }
+
+    fn state(
+        &self,
+        held: Vec<String>,
+        pointer: Point,
+        frontmost: Option<TargetBinding>,
+        ax_focus: Option<AxFocus>,
+    ) -> ClientState {
+        ClientState {
             held,
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
+            ax_focus,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+        }
+    }
+
+    pub fn publish_state(&mut self) -> Result<(), String> {
+        if self.session.is_none() || self.stopped || !self.queue.is_empty() {
+            return Ok(());
+        }
+        if self
+            .last_ran
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < self.state_lag)
+        {
+            return Ok(());
+        }
+        let Some(pointer) = self.b.input.pointer() else {
+            return Ok(());
         };
+        let after_cmd = self.last_ran.as_ref().map(|(id, _)| id.clone());
+        let ax_focus = self
+            .binding()
+            .and_then(|target| self.b.ax.focus(target))
+            .filter(|f| !f.role.is_empty())
+            .map(|f| AxFocus {
+                role: f.role,
+                title: f.title,
+                context: (!f.context.trim().is_empty()).then_some(f.context),
+                after_cmd,
+            });
+        let state = self.state(self.b.input.held(), pointer, self.b.probe.frontmost(), ax_focus);
+        let mut coarse = state.clone();
+        coarse.pointer = Point {
+            x: (pointer.x / POINTER_STEP).round() * POINTER_STEP,
+            y: (pointer.y / POINTER_STEP).round() * POINTER_STEP,
+        };
+        if self.last_state.as_ref() == Some(&coarse) {
+            return Ok(());
+        }
+        self.last_state = Some(coarse);
         self.send(ev::CLIENT_STATE, &state)
     }
 
@@ -910,6 +985,8 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fakes::{self, FakeHandles};
+    use crate::transport::{MemTransport, mem_pair};
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {
@@ -927,6 +1004,98 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    const APP: TargetBinding = TargetBinding { pid: 7, start_time: 1 };
+
+    /// The Save button of one of the app's windows. All of them look alike.
+    fn save(window: Option<i64>) -> privacy::AxNode {
+        privacy::AxNode {
+            role: "button".into(),
+            title: Some("Save".into()),
+            enabled: true,
+            owner: Some(APP),
+            rect: [600, 300, 80, 30],
+            window,
+            ..Default::default()
+        }
+    }
+
+    fn press(table: &str) -> WireCommand {
+        serde_json::from_value(json!({
+            "cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+            "element": {"table": table, "n": 1}
+        }))
+        .unwrap()
+    }
+
+    fn background() -> (Client<MemTransport>, MemTransport, FakeHandles) {
+        let (end, brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(APP));
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        (Client::new(cfg, end, backends), brain, h)
+    }
+
+    #[test]
+    fn a_numbered_press_stays_in_the_window_it_was_planned_for() {
+        const A: Option<i64> = Some(0xA0);
+        const B: Option<i64> = Some(0xB0);
+        for (planned, now, pressed) in [
+            (A, vec![A], true),
+            // The window closed or was minimized; another one is behind it.
+            (A, vec![B], false),
+            (A, vec![], false),
+            // Both are open, whichever is in front.
+            (A, vec![A, B], true),
+            (A, vec![B, A], true),
+            // A backend that does not know the window works as before.
+            (None, vec![None], true),
+        ] {
+            let (mut c, _brain, h) = background();
+            h.tree.borrow_mut().push(save(planned));
+            assert!(c.capture_once().unwrap());
+            *h.tree.borrow_mut() = now.iter().copied().map(save).collect();
+            let r = c.run(&press("t1")).map(|v| v["via"].clone());
+            let want = if pressed {
+                Ok(json!("ax-press"))
+            } else {
+                Err("stale_target".to_string())
+            };
+            assert_eq!(r, want, "{planned:?} -> {now:?}");
+            assert_eq!(h.acted.borrow().len(), usize::from(pressed));
+            // The next keys belong to the window that was acted in.
+            let told: Vec<i64> = planned.filter(|_| pressed).into_iter().collect();
+            assert_eq!(*h.acted_in.borrow(), told);
+        }
+    }
+
+    #[test]
+    fn a_lookalike_window_gets_its_own_table_and_its_handle_stays_local() {
+        let (mut c, mut brain, h) = background();
+        let mut tables = Vec::new();
+        for window in [0xA0, 0xA0, 0xB0] {
+            *h.tree.borrow_mut() = vec![save(Some(window))];
+            assert!(c.capture_once().unwrap());
+            while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
+                let Incoming::Text(text) = message else { continue };
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["type"] == ev::AX_ELEMENTS {
+                    tables.push(event["data"].clone());
+                }
+            }
+        }
+        // Reusing the first table would refuse every press in the window now shown.
+        assert_eq!([0, 1, 2].map(|i| tables[i]["table"].clone()), ["t1", "t1", "t2"]);
+        assert_eq!(tables[1]["unchanged"], true);
+        assert!(c.run(&press("t2")).is_ok());
+        assert_eq!(tables[0]["elements"], tables[2]["elements"]);
+        assert_eq!(tables[0]["elements"][0].get("window"), None, "never sent");
     }
 
     #[test]

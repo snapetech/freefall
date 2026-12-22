@@ -238,6 +238,8 @@ final class UpdateController: NSObject {
         state.brain.stop()
         do {
             try installer.install(s, runningApp: appURL)
+        } catch let warning as UpdateInstall.InstalledWithoutRollback {
+            alert("Freefall " + s.version + " is installed", warning.description, buttons: ["Restart"])
         } catch {
             phase = .idle
             installer.cleanDownloads(runningApp: appURL)

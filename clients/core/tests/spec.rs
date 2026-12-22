@@ -159,6 +159,12 @@ fn client_payloads_fit_the_spec() {
             held: vec![],
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
+            ax_focus: Some(AxFocus {
+                role: "button".into(),
+                title: "OK".into(),
+                context: Some("Delete report?".into()),
+                after_cmd: Some("c_1".into()),
+            }),
             drive_consent: Some(false),
         },
     );

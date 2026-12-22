@@ -183,10 +183,47 @@ pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> V
         .collect()
 }
 
-/// The first non-null window of `candidates` (focus, caret, active), else
-/// `fallback` (the target's topmost window). Background keys go there.
-pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
-    candidates.iter().copied().find(|h| *h != 0).unwrap_or(fallback)
+/// The app's window that Background keys belong to. `windows`: its windows on
+/// screen, bottom first, each with the main window it belongs to (a dialog
+/// belongs to the window that opened it). `used`: the main windows Freefall
+/// acted in, the latest last; that one or, once it is closed, the one before.
+/// The person may be using another window of the same app, so one Freefall
+/// never acted in is taken only when it is the app's only one and none of
+/// `used` is `open` any more (a minimized one is).
+pub fn window_for_keys(windows: &[(isize, isize)], used: &[isize], open: &dyn Fn(isize) -> bool) -> Option<isize> {
+    let of = |main: &isize| windows.iter().rev().find(|(_, m)| m == main).map(|(h, _)| *h);
+    let (top, main) = windows.last()?;
+    let only = || (windows.iter().all(|(_, m)| m == main) && !used.iter().any(|m| open(*m))).then_some(*top);
+    used.iter().rev().find_map(of).or_else(only)
+}
+
+/// The main windows of `windows` that opened after Freefall last looked. They
+/// answer what it did, such as a message box or a new mail. `titled`: the
+/// app's active windows with a title bar, as in `window_for_keys`; menus and
+/// tooltips have none. `seen`: all its windows then. A new dialog of a
+/// window that was there says nothing: the person may have opened it.
+pub fn opened(titled: &[(isize, isize)], seen: &[isize]) -> Vec<isize> {
+    let new = titled
+        .iter()
+        .filter(|(h, main)| !seen.contains(h) && !seen.contains(main));
+    new.map(|(_, main)| *main).collect()
+}
+
+/// The control of `window` that Background keys go to: the one with the
+/// focus; when Windows reports none (the app is in the background), the
+/// caret's, then `clicked` (where Freefall last clicked or typed), then the
+/// window itself. None when the keyboard is in another window of the app.
+pub fn control_for_keys(
+    [focus, caret, active]: [isize; 3],
+    clicked: isize,
+    window: isize,
+    belongs: &dyn Fn(isize) -> bool,
+) -> Option<isize> {
+    if [focus, active].into_iter().any(|h| h != 0 && !belongs(h)) {
+        return None;
+    }
+    let known = [focus, caret, clicked, active].into_iter();
+    Some(known.filter(|h| *h != 0).find(|h| belongs(*h)).unwrap_or(window))
 }
 
 /// Return the 0.2.0 stem and the case-insensitive stem. A mixed-case
@@ -683,15 +720,61 @@ mod tests {
     }
 
     #[test]
-    fn keys_go_to_the_focus_then_caret_then_active_window() {
-        assert_eq!(first_window(&[7, 8, 9], 1), 7);
+    fn keys_go_to_the_window_freefall_works_in() {
+        const TASK: isize = 1;
+        const DIALOG: isize = 2; // opened by TASK
+        const MINE: isize = 3; // the person's
+        let (task, dialog, mine) = ((TASK, TASK), (DIALOG, TASK), (MINE, MINE));
+        for (windows, used, want) in [
+            (&[task][..], &[TASK][..], Some(TASK)),
+            (&[task, mine], &[TASK], Some(TASK)),
+            (&[mine, task], &[TASK], Some(TASK)),
+            (&[task, dialog, mine], &[TASK], Some(DIALOG)),
+            // The later one, then the one before it once that is closed.
+            (&[mine, task], &[TASK, MINE], Some(MINE)),
+            (&[mine], &[MINE, TASK], Some(MINE)),
+            // Not one of ours: only when the app has no other window.
+            (&[mine], &[TASK], Some(MINE)),
+            (&[mine], &[], Some(MINE)),
+            (&[mine, (4, 4)], &[TASK], None),
+            (&[], &[TASK], None),
+        ] {
+            assert_eq!(window_for_keys(windows, used, &|_| false), want, "{windows:?} {used:?}");
+        }
+        let minimized = |main| main == TASK;
+        assert_eq!(window_for_keys(&[mine], &[TASK], &minimized), None);
+        assert_eq!(window_for_keys(&[mine], &[MINE, TASK], &minimized), Some(MINE));
+    }
+
+    #[test]
+    fn a_window_that_opened_since_belongs_to_the_task() {
+        const HELPER: isize = 9; // never on screen
+        let seen = [1, 3];
+        let new = |titled: &[(isize, isize)]| opened(titled, &seen);
+        let none: [isize; 0] = [];
+        assert_eq!(new(&[(1, 1), (3, 3)]), none);
+        assert_eq!(new(&[(3, 3), (5, 5), (1, 1)]), [5], "a message box or a new mail");
+        assert_eq!(new(&[(1, 1), (6, HELPER)]), [HELPER], "Save As of Windows Forms");
         assert_eq!(
-            first_window(&[0, 8, 9], 1),
-            8,
-            "no focus (app in the background): the caret's window"
+            new(&[(1, 1), (3, 3), (7, 3)]),
+            none,
+            "a dialog of a window that was there"
         );
-        assert_eq!(first_window(&[0, 0, 9], 1), 9);
-        assert_eq!(first_window(&[0, 0, 0], 1), 1, "the topmost window last");
+    }
+
+    #[test]
+    fn keys_go_to_the_focus_then_caret_then_where_freefall_clicked() {
+        const WINDOW: isize = 1;
+        const THEIRS: isize = 20;
+        let to = |gui, clicked| control_for_keys(gui, clicked, WINDOW, &|h| h != THEIRS);
+        assert_eq!(to([7, 8, 9], 6), Some(7));
+        assert_eq!(to([0, 8, 9], 6), Some(8), "no focus (app in the background)");
+        assert_eq!(to([0, 0, 9], 6), Some(6));
+        assert_eq!(to([0, 0, 9], 0), Some(9));
+        assert_eq!(to([0, 0, 0], 0), Some(WINDOW), "the window itself last");
+        assert_eq!(to([THEIRS, 8, 9], 6), None, "the person types in another window");
+        assert_eq!(to([0, 8, THEIRS], 6), None);
+        assert_eq!(to([0, THEIRS, 0], 6), Some(6), "a caret left there says nothing");
     }
 
     #[test]

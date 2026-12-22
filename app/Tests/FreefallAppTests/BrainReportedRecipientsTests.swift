@@ -30,6 +30,21 @@ struct BrainReportedRecipientsTests {
         return (state, s, { disclosed })
     }
 
+    @Test func voiceSettingsFollowTheBrainReport() {
+        let state = onboardingState()
+        state.speechModel = "whisper:small"
+        let section = SpeechRecognitionSection(state: state)
+        for report in [nil, false] as [Bool?] {
+            state.brainReportsVoiceLocal = report
+            #expect(!section.note.contains("Your voice stays on this Mac"))
+            #expect(section.note.contains("may leave this Mac"))
+        }
+        state.speechModel = ""
+        state.brainReportsVoiceLocal = true
+        #expect(section.note.contains("Your voice stays on this Mac"))
+        #expect(!section.note.contains("cloud service"))
+    }
+
     @Test func aBrainUsingOpenAIClosesAndAsks() {
         let (state, _, disclosed) = connected(SessionCreated(
             session: "s-hand", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",

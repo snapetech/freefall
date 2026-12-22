@@ -270,8 +270,24 @@ pub struct ClientState {
     /// The target's name when it is frontmost, else null: never another app's name.
     pub frontmost_app: Option<String>,
     pub pointer: Point,
+    /// What Space or Return would press, for the brain's safety gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_focus: Option<AxFocus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+}
+
+/// The element with keyboard focus in the target app. `context` is the title
+/// and text of the dialog around it. Never a field's value.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AxFocus {
+    pub role: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// cmd_id of the last command the client had run when it read this focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_cmd: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -297,6 +313,10 @@ pub struct AxElement {
     /// safety gate; omitted outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The top-level window the element was read from, when the backend knows
+    /// it. For the client's own check before it acts: never on the wire.
+    #[serde(skip)]
+    pub window: Option<i64>,
     pub x: i64,
     pub y: i64,
     pub w: i64,

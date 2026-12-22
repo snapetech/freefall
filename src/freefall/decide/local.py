@@ -25,7 +25,7 @@ from .base import Answer, Question
 RISKY = re.compile(
     r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
     r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
-    r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?trash|permanently|"
+    r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?(?:trash|(?:recycl(?:e|ing)\s+)?bin)|permanently|"
     r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
     r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
@@ -43,6 +43,40 @@ BACKS_OUT = re.compile(
     r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$",
     re.I,
 )
+# Buttons that throw unsaved work away ("Don't Save", "Discard changes",
+# "Close without saving"), read after `normalize`.
+_DISCARDS = re.compile(
+    r"(?:(?:don['’]?t|do not) save(?: (?:the |my |your |these |any )?(?:changes?|file|document))?|"
+    r"discard(?: (?:all|my|the|your|these|unsaved))*(?: (?:changes?|edits?|drafts?|file|document|message|post))?|"
+    r"(?:close|exit|quit|leave|continue|proceed) without saving)"
+)
+# A dialog that offers to save ("Do you want to save changes to Report?"):
+# there No loses the work. "If you don't save" is not an offer.
+_OFFERS_SAVE = re.compile(
+    r"(?<!n't )(?<!n’t )(?<!not )\bsave\b[^.?!]{0,80}?"
+    r"\b(?:changes?|edits?|file|document|drawing|project|work|workbook|presentation|before (?:clos|exit|quit)ing)\b"
+)
+_NO = re.compile(r"no|don['’]?t")
+# A dialog that says going on loses work ("Changes you made may not be saved").
+# One that only reports a failed save ("The file could not be saved because it
+# is open", "File not saved. The disk is full.") loses nothing by its OK.
+_LOSES_WORK = re.compile(
+    r"\bunsaved\b|\bdiscard\b|\bwithout saving\b|\bnot (?:been )?saved\b[^?]{0,200}\?|"
+    r"\b(?:changes?|edits?|work|progress|information|data)\b[^.?!]{0,60}?"
+    r"\b(?:(?:(?:may|might|will|would) not|won['’]t) be saved|(?<!not )(?<!n['’]t )be lost)\b|"
+    r"\blose (?:\w+ ){0,3}(?:changes|edits|work|progress)\b"
+)
+_GOES_ON = re.compile(
+    r"yes|ok|okay|continue|proceed|reload|leave(?: (?:page|site|anyway))?|(?:close|exit|quit)(?: anyway)|exit|quit"
+)
+# Writing over a file that is already there: it does not go to the trash.
+# "Replace All" alone is also a button of every find-and-replace window.
+_REPLACES = re.compile(
+    r"(?:replace|overwrite) (?:(?:the|this|existing|all) )*(?:files?|folders?)(?: in the destination)?"
+)
+_FILE_EXISTS = re.compile(r"\balready (?:exists?|has|have|contains?)\b")
+_WRITES_OVER = re.compile(r"\breplac(?:e|es|ing)\b|\boverwrit(?:e|es|ing)\b")
+_GOES_OVER = re.compile(r"yes(?: to all)?|ok|okay|continue|(?:replace|overwrite)(?: all| anyway| it)?")
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
 IMPERATIVE = re.compile(
     r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
@@ -244,6 +278,30 @@ def risky(text: str) -> bool:
         if _match(t) or _match(t.translate(_LOOKALIKES)):
             return True
     return False
+
+
+def loses_work(name: str, dialog: str) -> bool:
+    """A button that throws unsaved work away: by its own name, or No, Yes,
+    OK or Leave where the dialog's text says that this is what it does."""
+    n, d = normalize(name).strip(" .…"), normalize(dialog)
+    offers = bool(_OFFERS_SAVE.search(d))
+    loses = bool(_LOSES_WORK.search(d))
+    if _DISCARDS.fullmatch(n):
+        # "Don't Save" in a dialog about something else (a password, a
+        # delete) backs out of that.
+        return offers or loses or not risky(dialog)
+    if offers:
+        return bool(_NO.fullmatch(n))
+    return loses and bool(_GOES_ON.fullmatch(n))
+
+
+def replaces_file(name: str, dialog: str) -> bool:
+    """A button that writes over an existing file: by its own name, or Yes,
+    OK or Replace where the dialog says the file is already there."""
+    n, d = normalize(name).strip(" .…"), normalize(dialog)
+    if _REPLACES.fullmatch(n):
+        return True
+    return bool(_GOES_OVER.fullmatch(n) and _FILE_EXISTS.search(d) and _WRITES_OVER.search(d))
 
 
 def imperative(text: str) -> bool:

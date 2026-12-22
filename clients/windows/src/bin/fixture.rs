@@ -2,7 +2,9 @@
 //! (no title bar, so its accessibility tree holds only these controls) with
 //! a Name field, a Password field holding a known secret, and a button.
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
-//! the button, and exits by itself after two minutes.
+//! the button, `return in N of TITLE` when a Return reaches its control N,
+//! and exits by itself after two minutes. With `--second` it opens a second
+//! window like it at the right, which gets the keyboard.
 
 #[cfg(not(windows))]
 fn main() {
@@ -25,11 +27,13 @@ mod app {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
-        GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        GA_ROOT, GetAncestor, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer,
+        LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow, SetTimer, ShowWindow,
+        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_TIMER, WNDCLASSW,
+        WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -106,8 +110,8 @@ mod app {
         }
     }
 
-    pub fn run() -> windows::core::Result<()> {
-        // SAFETY: a plain Win32 window on this thread with its message loop.
+    fn window(title: PCWSTR, x: i32) -> windows::core::Result<HWND> {
+        // SAFETY: a plain Win32 window of this thread.
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = w!("FreefallFixture");
@@ -119,13 +123,13 @@ mod app {
                 hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
                 ..Default::default()
             };
-            RegisterClassW(&wc);
+            RegisterClassW(&wc); // the second time it is there already
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
-                w!("Freefall Fixture"),
+                title,
                 WS_POPUP | WS_BORDER | WS_VISIBLE,
-                120,
+                x,
                 120,
                 440,
                 200,
@@ -162,6 +166,22 @@ mod app {
                 [100, 110, 140, 34],
             )?;
             let _ = ShowWindow(hwnd, SW_SHOW);
+            Ok(hwnd)
+        }
+    }
+
+    pub fn run() -> windows::core::Result<()> {
+        let hwnd = window(w!("Freefall Fixture"), 120)?;
+        if std::env::args().any(|a| a == "--second") {
+            let second = window(w!("Freefall Fixture 2"), 600)?;
+            // SAFETY: our own windows.
+            unsafe {
+                let _ = SetForegroundWindow(second);
+                let _ = SetFocus(Some(GetDlgItem(Some(second), NAME_ID)?));
+            }
+        }
+        // SAFETY: a timer of our own window and this thread's message loop.
+        unsafe {
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();
@@ -170,6 +190,13 @@ mod app {
             while freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
                 == freefall_windows::hooks::Pumped::Message
             {
+                if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize {
+                    let mut title = [0u16; 64];
+                    let n = GetWindowTextW(GetAncestor(msg.hwnd, GA_ROOT), &mut title);
+                    let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
+                    println!("return in {} of {title}", GetDlgCtrlID(msg.hwnd));
+                    let _ = std::io::stdout().flush();
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

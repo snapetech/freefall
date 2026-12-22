@@ -13,8 +13,8 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
-import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -47,6 +47,31 @@ ROLE_WORDS: dict[str, set[str]] = {
     "checkbox": {"AXCheckBox"},
     "tab": {"AXTab", "AXRadioButton"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "menuitem": {"AXMenuItem"},
+    "cell": {"AXCell"},
+    "row": {"AXRow"},
+    "radio": {"AXRadioButton"},
+    "combobox": {"AXComboBox"},
+    "slider": {"AXSlider"},
+    "text": {"AXStaticText"},
+    "image": {"AXImage"},
+}
+# The Windows and Linux clients use these short role names where macOS uses
+# AX names. Keep document and terminal out: neither is a control to click.
+SHORT_ROLES = {
+    "button": "AXButton",
+    "field": "AXTextField",
+    "link": "AXLink",
+    "tab": "AXTab",
+    "menuitem": "AXMenuItem",
+    "cell": "AXCell",
+    "row": "AXRow",
+    "checkbox": "AXCheckBox",
+    "radio": "AXRadioButton",
+    "combobox": "AXComboBox",
+    "slider": "AXSlider",
+    "text": "AXStaticText",
+    "image": "AXImage",
 }
 ORDINALS = {
     "first": 1,
@@ -115,9 +140,17 @@ INTERACTIVE = (
 
 
 def words(text: str) -> list[str]:
+    text = unicodedata.normalize("NFC", text.casefold())
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
-        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    start = 0
+    for i, char in enumerate(text + " "):
+        # Combining marks can continue a word, but cannot start one.
+        if char.isalnum() or (not char.isascii() and i > start and unicodedata.category(char).startswith("M")):
+            continue
+        if i > start:
+            word = text[start:i]
+            out.append(word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word)
+        start = i + 1
     return out
 
 
@@ -141,6 +174,39 @@ def candidate_name_text(c: dict) -> str:
 
 def candidate_text(c: dict) -> str:
     return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
+
+
+def role_of(c: dict) -> str:
+    role = c.get("role", "")
+    return SHORT_ROLES.get(role, role)
+
+
+def named_in(target: str, c: dict) -> int:
+    """Rank how closely a request names a control, ignoring surrounding spaces."""
+    name = next((str(c.get(k)) for k in ("title", "label", "placeholder") if c.get(k)), "")
+    said = " ".join(unicodedata.normalize("NFC", name.casefold()).split())
+    asked = " ".join(unicodedata.normalize("NFC", target.casefold()).split()).removeprefix("the ")
+    if said and said == asked:
+        return 3
+    if said and f" {said} " in f" {asked} ":
+        return 2
+    return int(bool(words(name)) and set(words(name)) <= set(words(target)))
+
+
+def fits(toks: list[str], c: dict) -> bool:
+    """Require each word of a short-role control request to fit that control."""
+    kind = c.get("role", "")
+    if kind not in SHORT_ROLES:
+        return True
+    name = words(candidate_text(c))
+    return all(
+        w in STOP
+        or w in ORDINALS
+        or SHORT_ROLES[kind] in ROLE_WORDS.get(w, ())
+        or (len(w) > 2 and kind.startswith(w))
+        or any(x.startswith(w) for x in name)
+        for w in toks
+    )
 
 
 def describe(c: dict) -> str:
@@ -174,7 +240,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
                 return 0.0
             hit += _word_hit(w, name_words, value_words)
         s = hit / len(target_words)
-    role = c.get("role", "")
+    role = role_of(c)
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
     if role == "AXStaticText":
@@ -229,7 +295,7 @@ def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dic
         y = c.get("y", 0)
         if not isinstance(y, (int, float)) or (top is not None and y >= top):
             continue  # A later tie can win only if it's higher on the screen.
-        role = c.get("role")
+        role = role_of(c)
         if role not in (roles or INTERACTIVE) or role == "AXStaticText":
             continue
         label = c.get("title") or c.get("label") or c.get("placeholder")
@@ -243,15 +309,13 @@ def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dic
 
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
     """Best AX candidate for a description, with ordinals ("second result")."""
-    toks = words(target)
+    toks = words(target.replace("check box", "checkbox"))
+    candidates = [c for c in candidates if fits(toks, c)]
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
     for t in toks:
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
-    if ordinal is None and len(candidates) > 1:
-        # "Save As" can score just as highly as "Save". Prefer the full label before breaking ties by height.
-        candidates = _full_name_matches(target, roles, candidates) or candidates
     raw_content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
     hints = {t for t in raw_content if t in SPATIAL_HINTS}
     core_content = [t for t in raw_content if t not in SPATIAL_HINTS]
@@ -275,16 +339,27 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if best < threshold:
         return None
     if ordinal is None:
-        # Open overlays win first, then tighter names and requested screen position.
-        s, c = max(
-            scored,
-            key=lambda sc: (
-                round(sc[0], 4),
-                bool(sc[1].get("layer")),
-                round(_name_tightness(content, sc[1]), 4),
-                _spatial_rank(hints, sc[1]),
-            ),
-        )
+        # Prefer a control named by the request, then its match score. Preserve
+        # overlay and spatial hints to resolve the remaining candidates.
+        def primary_rank(sc: tuple[float, dict]) -> tuple:
+            s, c = sc
+            named = named_in(target, c)
+            called = named == 3 and s >= threshold and role_of(c) != "AXStaticText"
+            return (
+                called,
+                round(s, 4),
+                named,
+                bool(c.get("layer")),
+                round(_name_tightness(content, c), 4),
+            )
+
+        rank = max(primary_rank(sc) for sc in scored)
+        top = [sc for sc in scored if primary_rank(sc) == rank]
+        if roles and len(top) > 1 and top[0][1].get("role") in SHORT_ROLES:
+            return None  # Two same-kind controls (often a page button and a window button).
+        if not content and top[0][1].get("role") in SHORT_ROLES and not named_in(target, top[0][1]):
+            return None  # A role alone must not choose an unnamed window control.
+        s, c = max(top, key=lambda sc: (_spatial_rank(hints, sc[1]), -sc[1].get("y", 0)))
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count
@@ -292,15 +367,15 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     group = [(s, c) for s, c in scored if s >= best - 0.15]
     counts: dict[str, int] = {}
     for _, c in group:
-        counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
+        counts[role_of(c)] = counts.get(role_of(c), 0) + 1
     role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
     group = sorted(
-        (c for _, c in group if c.get("role", "") == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
+        (c for _, c in group if role_of(c) == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
     )
     if not group:
         return None
     i = len(group) - 1 if ordinal == -1 else ordinal - 1
-    if i >= len(group):
+    if i >= len(group) or (not content and group[i].get("role") == "button"):
         return None
     return group[i], best
 

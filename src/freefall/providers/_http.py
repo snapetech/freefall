@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 from urllib.request import getproxies
@@ -12,7 +15,7 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming, parse_retry_after
+from .base import DAILY, IN_FLIGHT, NOT_IN_PLAN, SPENT, WEB_PAGE, ProviderError, StreamTiming, parse_retry_after
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -33,6 +36,9 @@ def timeout_for(url: str) -> httpx.Timeout:
 
 
 USER_AGENT = "freefall/0.1"
+
+_USED_UP = re.compile(rb"insufficient_quota|PerDay|, limit: 0,", re.I)
+_AGAIN_IN = re.compile(rb"try again in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)(m?)s)?", re.I)
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
 # the loop that first used it (its pool holds loop-owned sockets and locks),
@@ -199,10 +205,28 @@ async def _http_error_text(resp: httpx.Response, limit: int = 400) -> str:
     return _safe_error_text(body, limit)
 
 
+def _kind_of_limit(err: dict, text: str) -> str | None:
+    """Which limit refused the call, when the message does not say it plainly or
+    says it too late: next_step reads this from the front of the cut text."""
+    if ", limit: 0," in text:  # Gemini
+        return NOT_IN_PLAN
+    if "PerDay" in json.dumps(err.get("details")):  # Gemini: the quota id says so
+        return DAILY
+    metadata = err.get("metadata")  # OpenRouter
+    source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+    if source == "openrouter_in_flight_budget":
+        return IN_FLIGHT
+    if source in ("openrouter_key_limit", "openrouter_guardrail_budget", "openrouter_workspace_budget"):
+        return SPENT
+    return None
+
+
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
-    text = body.decode("utf-8", "replace")
+    text, tail = body.decode("utf-8", "replace"), ""
+    if text.lstrip("\ufeff \t\r\n").lower().startswith(("<!doctype html", "<html")):
+        return WEB_PAGE
     try:
         data = json.loads(text)
         err = data.get("error", data) if isinstance(data, dict) else data
@@ -214,13 +238,40 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
             if isinstance(code, (str, int)) and str(code) not in text:
                 # After the message, not before: "invalid_api_key: Incorrect..."
                 # reads to redact() as "api_key: <value>" and loses a word.
-                text = f"{text} ({code})"
+                tail = f" ({redact_provider_text(str(code))[:60]})"
+            if kind := _kind_of_limit(err, text):
+                text = f"{kind}: {text}"
         else:
             text = str(err)
     except (ValueError, AttributeError):
         pass
     # Scrub before cutting, so a key is never left half-visible at the limit.
-    return redact_provider_text(text)[:limit]
+    text = redact_provider_text(text + tail)
+    if len(text) > limit and tail and text.endswith(tail):
+        return text[: limit - len(tail)] + tail
+    return text[:limit]
+
+
+def stated_wait(resp: httpx.Response, body: bytes) -> float | None:
+    """Read Retry-After, OpenRouter reset time, Gemini delay, or model text."""
+    wait = parse_retry_after(resp.headers.get("retry-after"))
+    if resp.status_code != 429:
+        return wait
+    if _USED_UP.search(body):
+        return math.inf
+    if wait is not None:
+        return wait
+    reset = parse_retry_after(resp.headers.get("x-ratelimit-reset"))
+    if reset is not None and reset > 1e12:
+        return max(0.0, reset / 1000 - time.time())
+    delay = re.search(rb'"retryDelay"\s*:\s*"([\d.]+)s"', body)
+    if delay:
+        return parse_retry_after(delay[1].decode())
+    if said := _AGAIN_IN.search(body):
+        if any(said.groups()):
+            hours, minutes, seconds = (float(n or 0) for n in said.groups()[:3])
+            return hours * 3600 + minutes * 60 + seconds / (1000 if said[4] else 1)
+    return math.inf if b"per-day" in body.lower() else None
 
 
 async def _sse_data(resp: httpx.Response, timing: StreamTiming | None = None) -> AsyncIterator[str | None]:
@@ -277,13 +328,17 @@ async def sse_json(
             timing.mark_headers()
         if resp.status_code >= 400:
             reason = await _http_error_text(resp)
+            try:
+                body = resp.content
+            except RuntimeError:
+                body = b""
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {reason}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)
             raise ProviderError(
                 text,
                 status=resp.status_code,
-                retry_after=parse_retry_after(resp.headers.get("retry-after")),
+                retry_after=stated_wait(resp, body),
             )
         pending: list[str] = []
         async for data in _sse_data(resp, timing):
@@ -318,6 +373,6 @@ async def post_json(
         raise ProviderError(
             f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}",
             status=resp.status_code,
-            retry_after=parse_retry_after(resp.headers.get("retry-after")),
+            retry_after=stated_wait(resp, resp.content),
         )
     return resp.json()

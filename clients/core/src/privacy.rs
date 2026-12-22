@@ -148,6 +148,11 @@ pub fn plan_capture(
 /// Answers whether a pid is still the same process.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;
+    /// The app instance whose window is in front. None when the backend
+    /// cannot tell.
+    fn frontmost(&self) -> Option<TargetBinding> {
+        None
+    }
 }
 
 /// Checks every frame before it is sent. In Private mode the first frame from
@@ -211,6 +216,8 @@ pub struct AxNode {
     /// `dialog` of every element under it, as on macOS: the gate reads an OK
     /// button under "Delete Report 12? This cannot be undone." as a delete.
     pub dialog: bool,
+    /// The top-level window this node was read from; None when unknown.
+    pub window: Option<i64>,
     pub children: Vec<AxNode>,
 }
 
@@ -341,6 +348,7 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
                 value: n.value.clone(),
                 enabled: (!n.enabled).then_some(false),
                 dialog,
+                window: n.window,
                 x: n.rect[0],
                 y: n.rect[1],
                 w: n.rect[2],

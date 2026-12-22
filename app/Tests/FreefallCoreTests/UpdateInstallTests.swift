@@ -106,6 +106,27 @@ import Testing
 
     // MARK: swap and rollback
 
+    @Test func stateWriteFailureReportsAnInstalledUpdate() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid adhoc")
+        let i = installer()
+        let staged = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid adhoc"), runningApp: running,
+                                 expectedVersion: "0.3.0", manifestTeamID: nil)
+        // A directory cannot be replaced by the atomic state file.
+        try FileManager.default.createDirectory(at: i.stateURL, withIntermediateDirectories: true)
+        do {
+            try i.install(staged, runningApp: running)
+            Issue.record("Expected a warning about unavailable rollback")
+        } catch let warning as UpdateInstall.InstalledWithoutRollback {
+            #expect(warning.backup == i.previousApp)
+            #expect(warning.description.contains("Automatic rollback is unavailable"))
+            #expect(warning.description.contains(i.previousApp.path))
+        }
+        #expect(version(running) == "0.3.0")
+        #expect(version(i.previousApp) == "0.2.0")
+        #expect(i.load() == nil)
+    }
+
     @Test func swapThenRollback() throws {
         defer { cleanup() }
         try Self.makeApp(at: running, version: "0.2.0", sig: "valid adhoc")

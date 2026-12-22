@@ -19,6 +19,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
+from ..providers.base import BLIP_MAX_WAIT_S
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
@@ -38,6 +39,7 @@ def target(cmd, frame):
 
 
 CLIPBOARD_NOTICE = "I copied a picture to your clipboard. It replaced what you had copied before."
+LIMIT_NOTICE = "The model takes no more requests for now, so I wait {:.0f} seconds."
 
 # Windows Drive types one character per SendInput call with a 15 ms pause
 # (keys.rs TYPE_GAP_MS, public #939, #1129): 1,000 characters take about 15 s,
@@ -394,6 +396,9 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "other_window": "the keyboard is in another window of this app, which the user may be typing in, so nothing "
+    "was typed. If that window is the one you need, click in it first. Otherwise use type #N and press #N, which "
+    "do not need the keyboard.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -434,6 +439,13 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    async def _waits_for_model(self, seconds):
+        session = self.executor.s
+        if session.time_limit is not None:
+            session.time_limit.reschedule(session.time_limit.when() + seconds)
+        if seconds > BLIP_MAX_WAIT_S:
+            await session.emit("say", text=LIMIT_NOTICE.format(seconds))
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when

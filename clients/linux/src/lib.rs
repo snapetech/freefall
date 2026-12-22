@@ -67,15 +67,26 @@ pub const CLIENT_NAME: &str = concat!(
     env!("CARGO_PKG_VERSION_MINOR")
 );
 
-/// Shown before the first frame: what is shared, with whom, and how to stop.
-pub fn disclosure(a: &Args) -> String {
-    let what = match &a.private {
-        Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+/// Shown after consent, before the first frame is sent.
+pub fn disclosure(a: &Args, server: crate::display::DisplayServer, monitored: bool) -> String {
+    let wayland = server == crate::display::DisplayServer::Wayland;
+    let what = match (&a.private, wayland) {
+        (Some(name), true) => {
+            format!("the window you picked (Private mode, the app cannot be verified as {name})")
+        }
+        (Some(name), false) => format!("only the windows of {name} (Private mode)"),
+        (None, true) => "the display you picked".into(),
+        (None, false) => "your full screen (display 1)".into(),
+    };
+    let stop = if !monitored {
+        "No stop shortcut is available. Press Ctrl+C in this terminal to exit."
+    } else if wayland {
+        "Use the stop shortcut you confirmed to stop everything."
+    } else {
+        "Press Esc twice to stop everything."
     };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends. \
-         Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
+        "Freefall is sharing {what} with the brain at {} until this run ends. {stop}",
         a.brain
     )
 }
@@ -83,6 +94,7 @@ pub fn disclosure(a: &Args) -> String {
 /// The real backends for one run, with the app instance `--private` resolved
 /// to and the user-input monitor (None when none could start).
 pub struct Real {
+    pub server: crate::display::DisplayServer,
     pub backends: Backends,
     pub target: Option<TargetBinding>,
     pub monitor: Option<ChannelMonitor>,
@@ -198,13 +210,14 @@ pub fn forget_grants() -> Result<String, String> {
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, flags: &LinuxFlags, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref(), flags.remember_drive)?;
+    let sharing = disclosure(a, real.server, real.monitor.is_some());
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        consent: Some(Gate::terminal(a.yes).sharing(sharing)),
         is_instant: None,
         owner_token: None,
     };
@@ -357,6 +370,7 @@ mod linux {
                     Err(err) => (None, Some(err)),
                 };
                 Ok(Real {
+                    server,
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
@@ -397,6 +411,7 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 Ok(Real {
+                    server,
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
@@ -523,11 +538,31 @@ mod tests {
     }
 
     #[test]
+    fn wayland_sharing_names_the_pick_and_handles_a_missing_shortcut() {
+        let a = runner::parse_args(&["--private".into(), "gedit".into()]).unwrap();
+        let line = disclosure(&a, crate::display::DisplayServer::Wayland, false);
+        assert!(line.contains("cannot be verified"));
+        let full = runner::parse_args(&[]).unwrap();
+        let shared = disclosure(&full, crate::display::DisplayServer::Wayland, true);
+        assert!(shared.contains("display you picked"));
+        assert!(shared.contains("shortcut you confirmed"));
+        assert!(!shared.contains("Esc twice"));
+        assert!(disclosure(&full, crate::display::DisplayServer::X11, false).contains("Ctrl+C"));
+        assert!(line.contains("window you picked"));
+        assert!(line.contains("gedit"));
+        assert!(line.contains("Ctrl+C"));
+        assert!(!line.contains("Esc twice"));
+    }
+
+    #[test]
     fn disclosure_platform_and_the_stop_monitor_rule() {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
-        assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
+        assert!(
+            disclosure(&full, crate::display::DisplayServer::X11, true).contains("full screen")
+                && disclosure(&full, crate::display::DisplayServer::X11, true).contains("Esc twice")
+        );
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
-        assert!(disclosure(&private).contains("only the windows of gedit"));
+        assert!(disclosure(&private, crate::display::DisplayServer::X11, true).contains("only the windows of gedit"));
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
         assert!(require_monitor(Mode::DryRun, None).is_ok());
         assert!(require_monitor(Mode::Guide, None).is_ok());

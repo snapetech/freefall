@@ -74,7 +74,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, LocalDecider, loses_work, normalize, readings, replaces_file, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -2486,7 +2486,9 @@ class SafetyGate:
         names are a risky word (button "Delete selected", an icon button with
         help "Move to Trash", a Submit button); or a button in a dialog whose
         title or text is risky (OK under "Delete Report 12?"), unless the
-        button backs out (Cancel, No)."""
+        button backs out (Cancel, No); or a button that throws unsaved work
+        away (Don't Save, or No under "Save changes to Report 12?") or writes
+        over a file (Yes under "Report 12 already exists. Replace it?")."""
         if under and risky(under):
             return f"target is {under}"
         for el in SafetyGate._elements(cmd, targets):
@@ -2496,6 +2498,13 @@ class SafetyGate:
             dialog = element_dialog(el)
             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
+            name = element_name(el)
+            loses = "loses unsaved work" if loses_work(name, dialog) else ""
+            if not loses and replaces_file(name, dialog):
+                loses = "replaces an existing file"
+            if loses:
+                where = f" in dialog {quote(dialog[:80])}" if dialog else ""
+                return f"target is {element_describe(el)}{where}, which {loses}"
         return ""
 
     @staticmethod

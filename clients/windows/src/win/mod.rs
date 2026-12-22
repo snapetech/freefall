@@ -49,7 +49,7 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        input: Box::new(input::WinInput::new(target)),
         probe: Box::new(probe::WinProbe),
     })
 }

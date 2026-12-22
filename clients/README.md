@@ -122,7 +122,7 @@ What has run where:
 - macOS: every pure part (pixels and JPEG, window ownership, paint tracking,
   the AT-SPI walk over a scripted bus, key maps, XInput2 mapping, portal
   parsing, target resolution, the stop-monitor rule) is unit-tested;
-  `make check-linux` type-checks and clippy-checks all Linux code except the
+  `make check-linux` type-checks the Linux backends except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
   passes, and `pw.rs` type-checks against libpipewire. The Wayland portals
@@ -160,7 +160,7 @@ the screen, text or audio to, from its `session.created`; a job an older brain
 does not report is printed as "an unknown service". `Freefall.AppImage brain`
 and `freefall-brain.cmd` run by hand do not add the flag.
 
-Consent before the first frame: a run without `--text` connects, prints
+Consent before sending the first frame: a run without `--text` connects, prints
 "connected, no screen sent" and exits. It sends no frame, and the client
 builds no screen or input backend for it (on Wayland no screen-share dialog).
 A real run with `--text` names those hosted services, and the brain itself
@@ -171,6 +171,11 @@ kept per recipient in `~/.freefall/client-consent.json`
 (`%USERPROFILE%\.freefall` on Windows), and a run that names a service not
 accepted yet asks again, as the Mac app's disclosure does. `--fake` runs send
 the fixture frame and do not ask.
+
+On Wayland, the system picker starts local capture before the terminal asks
+about services. In Private mode, pick a window of the requested app. The
+portal does not identify its owner. If no stop shortcut is available in
+dry-run or guide mode, press Ctrl+C in the terminal to exit.
 
 Owner proof: a launcher that starts the brain (AppRun, `freefall.cmd`, the
 Windows client's own start) gives it a fresh 32-byte token in

@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -26,6 +27,7 @@ use freefall_client_core::safety::{Decision, InputArbiter};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 use freefall_windows::{CLIENT_NAME, win};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const SECRET: &str = "fixture-secret-7f3a";
 
@@ -109,7 +111,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(&[])
+}
+
+fn fixture_with(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_freefall-fixture"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -348,6 +355,62 @@ fn full_screen_capture_sends_the_primary_display() {
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
 }
 
+/// `client.state` `ax_focus` on a real desktop: the focused element of the
+/// fixture is reported by role and name, and nothing is reported for an app
+/// that does not have the focus.
+#[test]
+fn the_focused_element_of_the_target_is_reported_and_no_other_apps() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fx = fixture();
+    let target = TargetBinding {
+        pid: fx.pid,
+        start_time: win::probe::start_time(fx.pid).expect("fixture start time"),
+    };
+    let mut b = win::backends(Some(target), false).unwrap();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let frame = [bounds[2] as u32, bounds[3] as u32];
+    // Focus the fixture's text field through UI Automation, then read it back.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let field = loop {
+        let tree = b.ax.tree(target, bounds, frame).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, frame);
+        if let Some(f) = table.into_iter().find(|e| e.role == "field") {
+            break f;
+        }
+        assert!(Instant::now() < deadline, "the fixture's text field never showed");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    b.ax.act(target, &field, &AxAction::Focus).unwrap();
+    let focus = loop {
+        if let Some(f) = b.ax.focus(target).filter(|f| f.role == "field") {
+            break f;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "focus never reached the field: {:?}",
+            b.ax.focus(target)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("focus e2e: {focus:?}");
+    assert_eq!(Some(focus.title.clone()), field.title.or(field.label));
+    assert_eq!(focus.context, "");
+    assert!(!focus.title.contains(SECRET) && !focus.context.contains(SECRET));
+    // The pointer and the app in front, as `client.state` sends them.
+    assert!(b.input.pointer().is_some());
+    assert_eq!(b.probe.frontmost(), Some(target));
+    // This test process has no focus: nothing is read for it.
+    let me = std::process::id();
+    let this = TargetBinding {
+        pid: me,
+        start_time: win::probe::start_time(me).unwrap(),
+    };
+    assert_eq!(b.ax.focus(this), None);
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
@@ -389,6 +452,207 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     std::thread::sleep(Duration::from_millis(200));
     let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
+}
+
+/// The person types in one window of an app while a Background task works in
+/// another window of it, or in another app altogether.
+#[test]
+fn background_keys_stay_in_the_window_the_task_works_in() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetDlgItem, GetForegroundWindow, SendMessageW, SetCursorPos, WM_GETTEXT,
+    };
+    use windows::core::{PCWSTR, w};
+
+    win::init().unwrap();
+    let fx = fixture_with(&["--second"]);
+    std::thread::sleep(Duration::from_millis(500));
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    // SAFETY: looks up the fixture's windows and their Name fields.
+    let window = |title: PCWSTR| unsafe { FindWindowW(w!("FreefallFixture"), title) }.unwrap();
+    let name = |h: HWND| unsafe { GetDlgItem(Some(h), 1) }.unwrap();
+    let (task, mine) = (window(w!("Freefall Fixture")), window(w!("Freefall Fixture 2")));
+    let text = |h: HWND| {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut b = [0u16; 256];
+        // SAFETY: the buffer outlives the call and its length is passed.
+        let n = unsafe {
+            SendMessageW(
+                name(h),
+                WM_GETTEXT,
+                Some(WPARAM(256)),
+                Some(LPARAM(b.as_mut_ptr() as isize)),
+            )
+        };
+        String::from_utf16_lossy(&b[..n.0 as usize])
+    };
+    // The person's own click, not Freefall's.
+    let person_clicks = |x: i32, y: i32| {
+        let mouse = |flags: MOUSE_EVENT_FLAGS| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: two initialized mouse records on the runner's desktop.
+        unsafe {
+            SetCursorPos(x, y).unwrap();
+            SendInput(
+                &[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)],
+                size_of::<INPUT>() as i32,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let types = |t: &str| [PlannedEvent::Unicode { text: t.into() }];
+    let enter = [
+        PlannedEvent::KeyDown { key: "return".into() },
+        PlannedEvent::KeyUp { key: "return".into() },
+    ];
+    // The Name fields are at 100,12 in windows at 120,120 and 600,120.
+    let (task_at, mine_at) = ((300.0, 145.0), (780, 145));
+
+    person_clicks(mine_at.0, mine_at.1);
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        mine,
+        "the person's window is in front"
+    );
+    let mut b = win::backends(Some(target), true).unwrap();
+    let post = |b: &mut freefall_client_core::backend::Backends, e: &[PlannedEvent]| {
+        b.input.post(e, Mode::Background, Some(target))
+    };
+
+    // One window works as before: the task is in the window that was in front.
+    post(&mut b, &types("a")).unwrap();
+    assert_eq!((text(task), text(mine)), (String::new(), "a".into()));
+
+    // A numbered line acted in the first one, then the person goes on typing.
+    let click = [
+        PlannedEvent::MouseMove {
+            x: task_at.0,
+            y: task_at.1,
+        },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    for by_click in [false, true] {
+        if by_click {
+            post(&mut b, &click).unwrap();
+        } else {
+            b.input.acted_in(task.0 as i64, task_at);
+        }
+        person_clicks(mine_at.0, mine_at.1);
+        let b_text = types("b");
+        for line in [&b_text[..], &enter] {
+            assert_eq!(post(&mut b, line).unwrap_err(), "other_window", "by click: {by_click}");
+        }
+        assert_eq!((text(task), text(mine)), (String::new(), "a".into()));
+    }
+
+    // Another app in front: the keys still reach the field typed in last.
+    let other = fixture();
+    person_clicks(300, 145);
+    let front = unsafe { GetForegroundWindow() };
+    assert!(front != task && front != mine, "another app is in front");
+    post(&mut b, &types("c")).unwrap();
+    post(&mut b, &enter).unwrap();
+    assert_eq!((text(task), text(mine)), ("c".into(), "a".into()));
+    let got = fx.out.recv_timeout(Duration::from_secs(5)).expect("no Return arrived");
+    assert_eq!(got, "return in 1 of Freefall Fixture");
+    assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
+    assert!(other.out.try_recv().is_err());
+}
+
+/// A window that opens because of what the task did gets the next keys, with
+/// another app in front and the person's own window of the same program open.
+/// One that opens without taking the keyboard does not.
+#[test]
+fn background_keys_reach_a_window_the_task_opened() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::PlannedEvent;
+    win::init().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("opens_windows.ps1");
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .expect("start Windows PowerShell");
+    let out = lines(&mut child);
+    let app = Proc(child);
+    let ready = out
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the window did not open");
+    assert_eq!(ready, format!("ready pid={}", app.0.id()));
+    std::thread::sleep(Duration::from_millis(500));
+    let _front = fixture();
+    std::thread::sleep(Duration::from_millis(500));
+    let target = win::find_target("powershell").unwrap();
+    assert_eq!(target.pid, app.0.id());
+    let mut b = win::backends(Some(target), true).unwrap();
+    let key = |k: &str| {
+        vec![
+            PlannedEvent::KeyDown { key: k.into() },
+            PlannedEvent::KeyUp { key: k.into() },
+        ]
+    };
+    let shown = || -> Vec<isize> {
+        let windows = win::probe::windows().into_iter();
+        let ours = windows.filter(|(_, w)| w.owner == target && w.on_screen);
+        ours.map(|(h, _)| h).collect()
+    };
+    let text = || vec![PlannedEvent::Unicode { text: "x".into() }];
+    for (button, line, got) in [
+        ("Quiet", text(), "Task x"),
+        ("Box", key("return"), "Box OK"),
+        ("Save", key("escape"), "Save Cancel"),
+        ("New", text(), "New x"),
+    ] {
+        let tree = b.ax.tree(target, [600.0, 100.0, 400.0, 260.0], [400, 260]).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, [400, 260]);
+        let element = table
+            .iter()
+            .find(|e| e.role == "button" && e.title.as_deref() == Some(button))
+            .unwrap_or_else(|| panic!("no {button} in {table:?}"));
+        let at = |x: i64, w: i64| (x + w / 2) as f64;
+        let (x, y) = (600.0 + at(element.x, element.w), 100.0 + at(element.y, element.h));
+        let before = shown();
+        b.input.before_action(target);
+        b.ax.act(target, element, &AxAction::Press).unwrap();
+        b.input.acted_in(element.window.expect("its window"), (x, y));
+        // The first Save As of a program can take many seconds.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while shown().iter().all(|h| before.contains(h)) {
+            assert!(Instant::now() < deadline, "{button} opened nothing");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        b.input.post(&line, Mode::Background, Some(target)).expect(button);
+        assert_eq!(
+            out.recv_timeout(Duration::from_secs(15)).as_deref(),
+            Ok(got),
+            "{button}"
+        );
+    }
 }
 
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);

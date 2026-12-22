@@ -155,6 +155,17 @@ public enum UpdateInstall {
         public var description: String { message }
     }
 
+    /// The swap succeeded. The caller must launch the new build even if
+    /// the backup or its state could not be saved.
+    public struct InstalledWithoutRollback: Error, CustomStringConvertible {
+        public let backup: URL?
+        public var description: String {
+            let warning = "Automatic rollback is unavailable."
+            guard let backup else { return warning }
+            return warning + " The previous app is at " + backup.path
+        }
+    }
+
     // MARK: - State kept across the restart
 
     /// profile/update-state.json: what was installed over what, and how
@@ -325,11 +336,19 @@ public final class UpdateInstaller {
         } catch {
             throw UpdateInstall.Failure("Could not replace Freefall (\(error.localizedDescription)). Nothing was changed.")
         }
-        if fm.fileExists(atPath: backup.path) { try fm.moveItem(at: backup, to: previousApp) }
-        let state = UpdateInstall.State(fromVersion: fromVersion, toVersion: staged.version, appPath: runningApp.path,
-                                        previousPath: previousApp.path)
-        try save(state)
-        return state
+        // From here the bundle on disk is the new app. A failed move
+        // leaves the backup beside it, a failed save leaves it in the profile.
+        var location = backup
+        do {
+            try fm.moveItem(at: backup, to: previousApp)
+            location = previousApp
+            let state = UpdateInstall.State(fromVersion: fromVersion, toVersion: staged.version,
+                                            appPath: runningApp.path, previousPath: previousApp.path)
+            try save(state)
+            return state
+        } catch {
+            throw UpdateInstall.InstalledWithoutRollback(backup: fm.fileExists(atPath: location.path) ? location : nil)
+        }
     }
 
     public func load() -> UpdateInstall.State? {

@@ -352,7 +352,9 @@ def test_a_release_still_runs_after_a_background_refusal(monkeypatch):
     assert not brain.executor.held.keys
 
 
-def test_send_input_failure_surfaces_uipi(monkeypatch):
+def test_input_windows_does_not_take_names_the_prompt_in_front(monkeypatch):
+    # On a permission prompt or the lock screen SendInput takes nothing. It never
+    # says so for an administrator window (checked before), so that is not named.
     from freefall.act.windows import WindowsBackend
     from freefall.act.events import OSEvent
 
@@ -360,7 +362,7 @@ def test_send_input_failure_surfaces_uipi(monkeypatch):
     b = WindowsBackend.__new__(WindowsBackend)
     b._virtual_screen = lambda: (0, 0, 1920, 1080)
     b._user32 = SimpleNamespace(SendInput=lambda *a: 0)
-    with pytest.raises(OSError, match="elevated"):
+    with pytest.raises(OSError, match="took 0 of 1 input events. A permission prompt or the lock screen"):
         b.post(OSEvent("mouse_move", 1, 2))
     with pytest.raises(ValueError, match="unknown event kind"):
         b._dispatch = lambda inputs: None
@@ -399,3 +401,83 @@ def test_unicode_newlines_and_tabs_use_virtual_keys(monkeypatch):
     assert dispatched[7].ki.wVk == W.VK_NAMES["tab"] and dispatched[7].ki.dwFlags == W.KEYEVENTF_KEYUP
     assert dispatched[8].ki.wScan == ord("c") and dispatched[8].ki.dwFlags == W.KEYEVENTF_UNICODE
     assert [d.ki.wScan for d in dispatched[10:]] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
+
+
+# ------------------------------------------- a window that runs as administrator
+# Windows drops input for it from a program that does not, and SendInput still
+# counts every event as sent: the run went on as if its clicks had worked.
+ADMIN = 900
+
+
+def _desktop(backend, front: int, under: int, ours: bool | None = False, theirs: bool | None = True):
+    b, sent = backend
+
+    def owner(window, pid):
+        pid._obj.value = window
+        return 1
+
+    b._user32.GetForegroundWindow = lambda: front
+    b._user32.WindowFromPoint = lambda point: under if (point.x, point.y) == (10, 20) else 7
+    b._user32.GetCursorPos = lambda point: setattr(point._obj, "x", 10) or setattr(point._obj, "y", 20) or 1
+    b._user32.GetWindowThreadProcessId = owner
+    b._runs_as_admin = lambda pid=None: ours if pid is None else theirs if pid == ADMIN else False
+    return b, sent
+
+
+def _events():
+    from freefall.act.events import OSEvent
+
+    keys = [OSEvent("key_down", key="a"), OSEvent("unicode", text="a")]
+    pointer = [OSEvent("mouse_down", 10, 20), OSEvent("mouse_down"), OSEvent("scroll", 10, 20, dy=-3)]
+    never = [OSEvent("mouse_move", 10, 20), OSEvent("mouse_up", 10, 20), OSEvent("key_up", key="a")]
+    return keys, pointer, never
+
+
+def _refused(b, events, why):
+    for event in events:
+        with pytest.raises(OSError, match=why):
+            b.post(event)
+
+
+@pytest.mark.parametrize("under", [ADMIN, 7])
+def test_an_administrator_window_in_front_stops_the_run_in_plain_words(backend, under):
+    # Windows then drops the clicks and scrolls for every other window too.
+    keys, pointer, never = _events()
+    b, sent = _desktop(backend, front=ADMIN, under=under)
+    _refused(b, keys + pointer, "while a window that runs as administrator is in front")
+    assert sent == [], "nothing was sent that Windows would have dropped"
+    for event in never:
+        b.post(event)  # letting go and moving are never held back
+    assert len(sent) == len(never)
+
+
+def test_behind_another_window_only_a_click_on_it_is_dropped(backend):
+    keys, pointer, never = _events()
+    presses = [e for e in pointer if e.kind == "mouse_down"]
+    b, sent = _desktop(backend, front=7, under=ADMIN)
+    _refused(b, presses, "in a window that runs as administrator")
+    assert sent == []
+    arrives = keys + [e for e in pointer if e.kind == "scroll"] + never
+    for event in arrives:
+        b.post(event)
+    assert len(sent) == len(arrives)
+
+
+@pytest.mark.parametrize(("ours", "theirs"), [(True, True), (False, False), (False, None), (None, True)])
+def test_input_goes_out_when_windows_takes_it_or_does_not_say(backend, ours, theirs):
+    keys, pointer, _ = _events()
+    b, sent = _desktop(backend, ADMIN, ADMIN, ours, theirs)
+    for event in keys + pointer:
+        b.post(event)
+    assert len(sent) == len(keys + pointer)
+
+
+@windows_only
+def test_windows_says_whether_a_process_runs_as_administrator():
+    import os
+
+    from freefall._win32 import runs_as_admin
+
+    assert runs_as_admin() is bool(ctypes.windll.shell32.IsUserAnAdmin())
+    assert runs_as_admin(os.getpid()) is runs_as_admin()
+    assert runs_as_admin(0) is None  # the idle process: nobody may open it
