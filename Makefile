@@ -159,7 +159,7 @@ check-linux:
 e2e-linux: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e.sh
 
-# Linux x86_64 only: builds .scratch/appimage/Freefall-x86_64.AppImage. Never publishes.
+# Linux x86_64 or aarch64: builds .scratch/appimage/Freefall-<arch>.AppImage. Never publishes.
 appimage-linux:
 	clients/linux/packaging/build-appimage.sh
 

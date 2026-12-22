@@ -19,7 +19,7 @@ from ..providers.gemini_live import (
     ProviderError,
 )
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage, resample_pcm16
+from .base import LiveEvent, MissingLiveKey, Usage, resample_pcm16
 
 
 def usage_from(meta: dict[str, Any]) -> Usage:
@@ -69,7 +69,7 @@ class GeminiLiveBackend:
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
     ):
         if not api_key:
-            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+            raise MissingLiveKey("Gemini", "GEMINI_API_KEY")
         self.model = model.removeprefix("models/")
         self.name = f"gemini-live:{self.model}"
         self._key = api_key

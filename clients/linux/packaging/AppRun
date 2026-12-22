@@ -3,6 +3,7 @@
 #
 #   Freefall.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
 #                                      none is running, then the client
+#   Freefall.AppImage --version        print the client version only
 #   Freefall.AppImage brain [flags]    run only the brain (loopback)
 #   Freefall.AppImage client [flags]   run only the client
 #
@@ -52,12 +53,30 @@ need_pipewire() {
   exit 1
 }
 
+if [ "${1:-}" = "--version" ] && [ "$#" -eq 1 ]; then
+  exec "$CLIENT" --version
+fi
 case "${1:-}" in
   brain) shift; brain "$@" ;;
-  client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
+  client)
+    shift
+    if [ "${1:-}" = "--version" ] && [ "$#" -eq 1 ]; then exec "$CLIENT" --version; fi
+    need_pipewire
+    exec "$CLIENT" "$@"
+    ;;
 esac
 
 need_pipewire
+
+# An installed AppImage can be opened from a file manager with no arguments;
+# show the suggested first run there. Running AppRun directly (for example in
+# packaging tests or a local checkout) still starts the client and brain.
+if [ "$#" -eq 0 ] && [ -n "${APPIMAGE:-}" ]; then
+  image=${APPIMAGE##*/}
+  echo "Freefall has no window yet. Start a dry run with:"
+  echo "./$image --text 'describe your screen'"
+  exit 0
+fi
 
 # Only the token made below proves a brain; never one from the environment.
 unset FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
@@ -112,6 +131,9 @@ until listening; do
 done
 # Wait in the shell so it can run a signal trap without waiting for a foreground client.
 # Save stdin before the shell gives the asynchronous command /dev/null.
+if ! ( : 3<&0 ) 2>/dev/null; then
+  exec </dev/null  # A launcher may have closed stdin entirely.
+fi
 {
   "$CLIENT" "$@" <&3 3<&- &
   CLIENT_PID=$!

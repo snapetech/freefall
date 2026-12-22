@@ -23,7 +23,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 """
-CLIENT = '#!/bin/sh\ntouch "$TEST_DIR/client.started"\n'
+CLIENT = '#!/bin/sh\nprintf "%s\\n" "$@" > "$TEST_DIR/client.args"\ntouch "$TEST_DIR/client.started"\n'
 
 
 @pytest.fixture
@@ -86,6 +86,15 @@ def test_a_client_built_without_pipewire_is_not_checked(appdir):
 def test_the_brain_alone_does_not_need_libpipewire(appdir):
     done = run(appdir, "brain")
     assert done.returncode == 0 and (appdir / "brain.started").exists()
+
+
+@pytest.mark.parametrize("args", [("--version",), ("client", "--version")])
+def test_version_does_not_need_libpipewire_or_start_the_brain(appdir, args):
+    done = run(appdir, *args)
+    assert done.returncode == 0, done.stderr
+    assert "PipeWire" not in done.stderr
+    assert (appdir / "client.args").read_text().splitlines() == ["--version"]
+    assert not (appdir / "brain.started").exists()
 
 
 def test_the_build_marks_a_pipewire_client():

@@ -197,6 +197,26 @@ public enum AXPermission {
 
 /// Finding running apps by name or bundle id.
 public enum Apps {
+    static func uniqueOwner(_ owners: [pid_t], matches: (pid_t) -> Bool) -> pid_t? {
+        let ids = Set(owners).filter { $0 > 0 && matches($0) }
+        return ids.count == 1 ? ids.first : nil
+    }
+
+    /// AppKit can expose -1 for a live app, including when looked up by PID.
+    /// Only accept a window owner that AppKit identifies as this exact instance.
+    public static func pid(of app: NSRunningApplication?) -> pid_t? {
+        guard let app, !app.isTerminated else { return nil }
+        let pid = app.processIdentifier
+        if pid > 0 { return pid }
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                     kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let owners = windows.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }
+        return uniqueOwner(owners) { id in
+            guard let owner = NSRunningApplication(processIdentifier: id) else { return false }
+            return owner == app && !owner.isTerminated && owner.bundleURL == app.bundleURL
+        }
+    }
+
     public static func find(_ nameOrBundle: String) -> NSRunningApplication? {
         let q = nameOrBundle.lowercased()
         let apps = NSWorkspace.shared.runningApplications

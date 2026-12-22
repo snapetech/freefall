@@ -9,8 +9,13 @@ enum Probe {
         return a
     }
 
+    static func requiredPID(_ app: NSRunningApplication) -> pid_t {
+        guard let pid = Apps.pid(of: app) else { fail("unable to identify target process") }
+        return pid
+    }
+
     static func node(app name: String, id: String) -> AXNode {
-        let root = AXNode.application(pid: app(name).processIdentifier)
+        let root = AXNode.application(pid: requiredPID(app(name)))
         let match: (AXNode) -> Bool = { $0.identifier == id || ($0.title == id && !$0.title.isEmpty) }
         // An app can take a moment to answer AX after launch: retry for 3 s.
         for _ in 0..<15 {
@@ -24,7 +29,7 @@ enum Probe {
     static func windows(of root: AXNode) -> [AXNode] { root.allWindows }
 
     static func dump(app name: String, depth: Int) {
-        let root = AXNode.application(pid: app(name).processIdentifier)
+        let root = AXNode.application(pid: requiredPID(app(name)))
         func walk(_ n: AXNode, _ d: Int) {
             let f = n.frame.map { String(format: " @%.0f,%.0f %.0fx%.0f", $0.minX, $0.minY, $0.width, $0.height) } ?? ""
             let id = n.identifier.isEmpty ? "" : " #\(n.identifier)"
@@ -46,7 +51,7 @@ enum Probe {
         guard let f = n.frame else { fail("element '\(id)' has no frame") }
         let center = CGPoint(x: f.midX, y: f.midY)
         var d = Displays.containing(center) ?? Displays.main
-        if appFrame, let r = ScreenCapturer.appRegion(pid: app(name).processIdentifier, in: d) { d = r }
+        if appFrame, let r = ScreenCapturer.appRegion(pid: requiredPID(app(name)), in: d) { d = r }
         let m = Displays.mapping(for: d)
         guard let s = m.toShot(center.x, center.y) else { fail("element is off screen") }
         return (s.x, s.y, m)
@@ -58,7 +63,7 @@ enum Probe {
         let n = node(app: name, id: id)
         guard let f = n.frame else { fail("element '\(id)' has no frame") }
         var d = Displays.containing(CGPoint(x: f.midX, y: f.midY)) ?? Displays.main
-        if appFrame, let r = ScreenCapturer.appRegion(pid: app(name).processIdentifier, in: d) { d = r }
+        if appFrame, let r = ScreenCapturer.appRegion(pid: requiredPID(app(name)), in: d) { d = r }
         let m = Displays.mapping(for: d)
         guard let a = m.toShot(f.minX, f.minY), let b = m.toShot(f.maxX, f.maxY) else { fail("element is off screen") }
         return (a.x, a.y, b.x - a.x, b.y - a.y)
@@ -75,7 +80,7 @@ enum Probe {
         let exec = Executor(mode: mode, targetApp: name)
         exec.preferAX = preferAX
         var display = Displays.main
-        if let name, let a = Apps.find(name), let w = AXNode.application(pid: a.processIdentifier).windows.first?.frame {
+        if let name, let a = Apps.find(name), let w = AXNode.application(pid: requiredPID(a)).windows.first?.frame {
             display = Displays.containing(CGPoint(x: w.midX, y: w.midY)) ?? display
         }
         let mapping = Displays.mapping(for: display)
@@ -111,10 +116,10 @@ enum Probe {
     static func elements(app name: String, lines: [String], mode: InputMode) {
         let a = app(name)
         var d = Displays.main
-        if let w = AXNode.application(pid: a.processIdentifier).allWindows.first?.frame {
+        if let w = AXNode.application(pid: requiredPID(a)).allWindows.first?.frame {
             d = Displays.containing(CGPoint(x: w.midX, y: w.midY)) ?? d
         }
-        if let r = ScreenCapturer.appRegion(pid: a.processIdentifier, in: d) { d = r }
+        if let r = ScreenCapturer.appRegion(pid: requiredPID(a), in: d) { d = r }
         let m = Displays.mapping(for: d)
         let t0 = Date()
         var (entries, truncated) = ElementReader.table(of: a, mapping: m)

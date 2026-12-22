@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from urllib.parse import unquote, urlsplit
+
+import idna
 
 from .tlds import TLDS
 
@@ -14,6 +17,45 @@ _DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.I | re.ASCII)
 REFUSED = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft"
 INVALID = "open_invalid_url: check the address and encode spaces as %20"
+# A name spelled in another script that ends in one of these is a file the
+# person named, not a host. Keep the existing ASCII suffix rules unchanged.
+_SCRIPTED_FILE_SUFFIXES = (
+    ".zip",
+    ".mov",
+    ".mp4",
+    ".mkv",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".tar",
+    ".gz",
+    ".rar",
+    ".7z",
+    ".wav",
+    ".mp3",
+    ".csv",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".log",
+    ".txt",
+    ".pdf",
+    ".docx",
+    ".xlsx",
+)
+
+
+def _loopback_host(host: str) -> bool:
+    """Whether a hostname is localhost or a valid IP loopback literal."""
+    name = host.strip("[]").lower().rstrip(".")
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
 
 
 def instant_link(name: str) -> str | None:
@@ -24,13 +66,32 @@ def instant_link(name: str) -> str | None:
     names for the client to resolve as an app or folder.
     """
     host = re.split(r"[/#?]", name, maxsplit=1)[0]
-    domain, _, port = host.partition(":")
+    if host.startswith("[") and "]" in host:
+        # An IPv6 literal keeps its colons inside the brackets: [::1]:8000.
+        close = host.index("]")
+        domain, port = host[: close + 1], host[close + 1 :].removeprefix(":")
+    else:
+        domain, _, port = host.partition(":")
+    ascii_domain = domain
+    if not domain.isascii():
+        try:
+            ascii_domain = idna.encode(domain, uts46=True, transitional=False).decode("ascii")
+        except (idna.IDNAError, UnicodeError):
+            ascii_domain = ""
+        if ascii_domain and domain.lower().endswith(_SCRIPTED_FILE_SUFFIXES):
+            ascii_domain = ""
+    rest = name[len(host) :]
+    # Preserve an empty port so link_error refuses it instead of silently
+    # opening the host with the delimiter dropped.
+    ascii_host = ascii_domain + (f":{port}" if port or host.endswith(":") else "")
+    if ascii_domain and _loopback_host(ascii_domain) and (not port or port.isdecimal()):
+        return "http://" + name
     # Preserve bundle identifiers and common local names such as Notes.app.
     local = domain.lower().startswith(("com.", "org.", "net.", "io.")) and domain.count(".") >= 2
     local |= domain.lower().endswith((".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx"))
-    real = domain.rpartition(".")[2].lower() in TLDS
-    if not local and real and _DOMAIN.fullmatch(domain) and (not port or port.isdecimal()):
-        return "https://" + name
+    real = ascii_domain.rpartition(".")[2].lower() in TLDS
+    if not local and real and _DOMAIN.fullmatch(ascii_domain) and (not port or port.isdecimal()):
+        return "https://" + ascii_host + rest
     if SCHEME.match(name):
         return name
     return None

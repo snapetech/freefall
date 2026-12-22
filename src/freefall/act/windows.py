@@ -39,6 +39,7 @@ SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
+SM_SWAPBUTTON = 23
 
 ULONG_PTR = ctypes.c_size_t
 
@@ -245,14 +246,20 @@ class WindowsBackend:
             # the event carries coordinates, matching QuartzBackend's placement.
             if e.x is not None and e.y is not None:
                 inputs += self._move_inputs(e.x, e.y)
+            button = e.button
+            # SendInput buttons are physical; honor the user's primary-button
+            # setting at both press and release so held clicks stay balanced.
+            pressed = e.kind in {"mouse_down", "mouse_up"}
+            if pressed and button in {"left", "right"} and self._user32.GetSystemMetrics(SM_SWAPBUTTON):
+                button = "right" if button == "left" else "left"
             if e.kind == "mouse_down":
                 if e.button not in BUTTON_DOWN:
                     raise ValueError(f"unknown mouse button {e.button!r}")
-                inputs.append(_mouse_input(BUTTON_DOWN[e.button]))
+                inputs.append(_mouse_input(BUTTON_DOWN[button]))
             elif e.kind == "mouse_up":
                 if e.button not in BUTTON_UP:
                     raise ValueError(f"unknown mouse button {e.button!r}")
-                inputs.append(_mouse_input(BUTTON_UP[e.button]))
+                inputs.append(_mouse_input(BUTTON_UP[button]))
             elif e.kind == "scroll":
                 # OSEvent scroll deltas are CGEvent line units: vertical negative
                 # = down (Windows wheel negative = down), horizontal positive =

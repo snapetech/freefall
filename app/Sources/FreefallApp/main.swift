@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var stopHotkey: Hotkey?
     var openHotkey: Hotkey?
     /// The command box as a floating window, when the menu-bar icon cannot hold the popover.
-    var commandPanel: NSPanel?
+    var commandPanel: FloatingCommandPanel?
     private var indicatorObserver: AnyCancellable?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "Check for Updates…" or turns on the daily check.
@@ -151,15 +151,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// window opens on that screen instead (public #1007, #854).
     func showCommandBox() {
         guard !popover.isShown else { return }
-        if let p = commandPanel, p.isVisible {  // already open, maybe because the popover did not fit
-            p.makeKeyAndOrderFront(nil)
+        if let p = commandPanel, p.panel.isVisible {  // already open, maybe because the popover did not fit
+            p.panel.makeKeyAndOrderFront(nil)
             return
         }
         guard commandBoxPresentation == .popover, let b = statusItem?.button, let screen = b.window?.screen else {
             showCommandPanel()
             return
         }
-        commandPanel?.close()
+        MainActor.assumeIsolated { commandPanel?.close() }
+        commandPanel = nil
         popover.contentViewController = commandView(on: screen).makeController()
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
     }
@@ -177,12 +178,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidShow(_ notification: Notification) {
         guard let w = popover.contentViewController?.view.window else { return }
         let check: @Sendable (Notification) -> Void = { [weak self] _ in
-            MainActor.assumeIsolated { self?.keepPopoverOnScreen() }
+            MainActor.assumeIsolated { self?.schedulePopoverCheck() }
         }
         popoverWatch = [NSWindow.didResizeNotification, NSWindow.didMoveNotification].map {
             NotificationCenter.default.addObserver(forName: $0, object: w, queue: .main, using: check)
         }
         keepPopoverOnScreen()
+    }
+
+    private var popoverCheckPending = false
+
+    /// AppKit notifications can arrive inside a display cycle; leave it before
+    /// checking the popover (and handing off to the floating panel).
+    private func schedulePopoverCheck() {
+        guard !popoverCheckPending else { return }
+        popoverCheckPending = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.popoverCheckPending = false
+                self.keepPopoverOnScreen()
+            }
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -217,11 +234,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                        screen: screen?.frame, notch: notch)
     }
 
-    /// Keeps the floating window inside its screen's visible frame as its
-    /// content grows (an NSWindow grows up from its bottom edge); removed
-    /// when the window closes.
-    private var panelWatch: [NSObjectProtocol] = []
-
     /// The floating command box, on `screen` or else the screen the pointer
     /// is on, sized for it and placed inside its visible frame. Freefall is
     /// made the active app first, so typing and Esc go to the box even when
@@ -230,53 +242,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func showCommandPanel(on screen: NSScreen? = nil) {
         NSApp.activate(ignoringOtherApps: true)
         popover.performClose(nil)
-        if let p = commandPanel, p.isVisible, screen == nil || p.screen == screen {
-            p.makeKeyAndOrderFront(nil)
+        if let p = commandPanel, p.panel.isVisible, screen == nil || p.panel.screen == screen {
+            p.panel.makeKeyAndOrderFront(nil)
             return
         }
-        commandPanel?.close()
+        MainActor.assumeIsolated { commandPanel?.close() }
+        commandPanel = nil
         let screens = NSScreen.screens
         let pointer = CommandBox.visibleFrame(at: NSEvent.mouseLocation, screens: screens.map { ($0.frame, $0.visibleFrame) })
         guard let screen = screen ?? screens.first(where: { $0.visibleFrame == pointer }) ?? NSScreen.main else { return }
-        let host = NSHostingController(rootView: commandView(on: screen).background(P.surface))
-        host.sizingOptions = [.preferredContentSize]
-        host.view.setFrameSize(host.preferredContentSize)  // placed from its real size, as the popover
-        let p = NSPanel(contentViewController: host)
-        p.styleMask = [.titled, .closable, .fullSizeContentView]
-        p.title = "Freefall"
-        p.titleVisibility = .hidden
-        p.titlebarAppearsTransparent = true
-        p.level = .floating
-        p.hidesOnDeactivate = false
-        p.isReleasedWhenClosed = false
-        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        p.setAccessibilityLabel("Freefall command box")
-        p.setFrameOrigin(CommandBox.floatingOrigin(size: p.frame.size, visibleFrame: screen.visibleFrame))
-        stopPanelWatch()
-        let center = NotificationCenter.default
-        panelWatch = [
-            center.addObserver(forName: NSWindow.didResizeNotification, object: p, queue: .main) { [weak p] _ in
-                MainActor.assumeIsolated {
-                    guard let p else { return }
-                    let inside = CommandBox.clamped(p.frame, to: (p.screen ?? screen).visibleFrame)
-                    if inside != p.frame { p.setFrame(inside, display: true) }
-                }
-            },
-            center.addObserver(forName: NSWindow.willCloseNotification, object: p, queue: .main) { [weak self] note in
-                MainActor.assumeIsolated {
-                    // Only this window's close: a replaced window's close must not drop the new one's watch.
-                    guard let self, (note.object as? NSWindow) === self.commandPanel else { return }
-                    self.stopPanelWatch()
-                }
-            },
-        ]
-        commandPanel = p
-        p.makeKeyAndOrderFront(nil)
-    }
-
-    func stopPanelWatch() {
-        panelWatch.forEach(NotificationCenter.default.removeObserver)
-        panelWatch = []
+        let floating = MainActor.assumeIsolated {
+            FloatingCommandPanel(
+                state: state, screen: screen,
+                openSettings: { [weak self] in self?.show("settings") },
+                openHistory: { [weak self] in self?.show("history") },
+                onClose: { [weak self] in self?.commandPanel = nil })
+        }
+        commandPanel = floating
+        floating.panel.makeKeyAndOrderFront(nil)
     }
 
     /// Talk (hold), open the command box, and the optional extra stop
@@ -335,11 +318,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let label = activity.displayLabel
         let word = label == .idle ? "" : ", \(label.word)"
         if state.status == .connected {
+            let text = state.menuBarText
             item.length = NSStatusItem.variableLength
             b.imagePosition = .imageLeading
-            b.title = " " + state.menuBarTitle
-            b.toolTip = "\(state.sendingText). Hold \(state.companion.talk.display) to talk."
-            b.setAccessibilityLabel("Freefall\(word). \(state.sendingText)")
+            b.title = " " + text.title
+            b.toolTip = "\(text.detail). Hold \(state.companion.talk.display) to talk."
+            b.setAccessibilityLabel("Freefall\(word). \(text.detail)")
         } else {
             item.length = NSStatusItem.squareLength
             b.title = ""
@@ -358,8 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         if popover.isShown {
             popover.performClose(nil)
-        } else if let p = commandPanel, p.isVisible {
-            p.close()
+        } else if let p = commandPanel, p.panel.isVisible {
+            MainActor.assumeIsolated { p.close() }
+            commandPanel = nil
         } else {
             showCommandBox()
         }

@@ -121,7 +121,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let deadline = Date().addingTimeInterval(options.targetWait)
             while true {
                 running = Self.targetProcess(target)
-                if let pid = running?.processIdentifier { targetApp = Self.capturableApp(pid: pid, in: content) }
+                if let pid = Apps.pid(of: running) { targetApp = Self.capturableApp(pid: pid, in: content) }
                 if targetApp != nil || !(Date() < deadline) { break }  // `<` only: see #1167
                 try await Task.sleep(nanoseconds: 250_000_000)
                 content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -630,7 +630,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             // The process may have exited while encoding: drop the frame.
             guard boundAlive(id) else { return }
         } else {
-            guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
+            guard let fields = maskFields(.screen(front: Apps.pid(of: Apps.frontmost))) else { return }
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
         }

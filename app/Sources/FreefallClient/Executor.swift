@@ -85,36 +85,126 @@ public final class Executor {
     /// click now, front to back, marked when the target owns it; nil when the
     /// target is not running. Replaceable in tests.
     public lazy var windowStack: () -> [StackedWindow]? = { [unowned self] in
-        guard let name = self.targetApp, let pid = Apps.find(name)?.processIdentifier else { return nil }
+        guard let name = self.targetApp, let pid = Apps.pid(of: Apps.find(name)) else { return nil }
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
         let own = OwnWindows.snapshot()
-        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
+        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks,
+                               dockPids: Self.dockPids, displays: Self.displayBounds)
+    }
+
+    /// System-wide Accessibility hit-test: returns the PID of the app that
+    /// WindowServer routes a click at `point` to, skipping third-party
+    /// click-through overlays (`ignoresMouseEvents = true`). Fails closed
+    /// (`nil`) on any AX error. Replaceable in tests.
+    public var systemHitPID: (CGPoint) -> pid_t? = { point in
+        AXNode.systemWide.element(at: point)?.pid
+    }
+
+    /// The target app's PID for Private Drive hit-test verification.
+    /// Replaceable in tests.
+    public lazy var clickTargetPID: () -> pid_t? = { [unowned self] in
+        if let bound = self.boundTarget() { return bound.pid }
+        return self.targetApp.flatMap { Apps.find($0)?.processIdentifier }
     }
 
     /// The windows a HID click can land on, front to back, from
     /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
-    /// floating panels, banners, the Dock, menus and popovers count like any
-    /// window, so another app's on top of the target blocks the point. Rows
-    /// with alpha 0 are dropped. Freefall's own windows are dropped only when
+    /// floating panels, banners, menus and popovers count like any window, so
+    /// another app's on top of the target blocks the point. The Dock's
+    /// display-covering background window is skipped because it does not take
+    /// clicks; the visible Dock strip and menus still block. Rows with alpha 0
+    /// are dropped. Freefall's own windows are dropped only when
     /// they ignore mouse events (`ownClickThrough`, by window number), and
     /// the parts of those that still take clicks (`ownTakingClicks`, Quartz
     /// global points) go on top as blocking.
     static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
-                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
+                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect],
+                           dockPids: Set<pid_t> = [], displays: [CGRect] = []) -> [StackedWindow] {
         var out = ownTakingClicks.map {
-            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "Freefall")
+            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height),
+                          isTarget: false, owner: "Freefall", isOwnBlocking: true)
         }
         for w in info {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
             if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
             let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if let owner, dockPids.contains(owner), Self.coversEveryDisplay(b, displays) { continue }
             if owner == own, let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
             out.append(StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
                                      isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
         }
         return out
+    }
+
+    static func coversDisplay(_ b: [String: CGFloat], _ d: CGRect) -> Bool {
+        let x = b["X"] ?? 0, y = b["Y"] ?? 0
+        return x <= d.minX && y <= d.minY && x + (b["Width"] ?? 0) >= d.maxX && y + (b["Height"] ?? 0) >= d.maxY
+    }
+
+    static func coversEveryDisplay(_ b: [String: CGFloat], _ displays: [CGRect]) -> Bool {
+        guard !displays.isEmpty else { return false }
+        let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+        let touched = displays.filter { rect.intersects($0) }
+        return !touched.isEmpty && touched.allSatisfy { coversDisplay(b, $0) }
+    }
+
+    static var dockPids: Set<pid_t> {
+        Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").map(\.processIdentifier))
+    }
+
+    static var displayBounds: [CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        return (0..<Int(count)).map { CGDisplayBounds(ids[$0]) }
+    }
+
+    /// Checks every pointer/scroll point in `planned` against `stack`.
+    /// `CGWindowListCopyWindowInfo` does not expose `ignoresMouseEvents`, so
+    /// third-party click-through overlays (screen HUDs, Dock's desktop window,
+    /// other overlay apps) appear as opaque blockers in `stack`.
+    /// When a non-target window covers a point that also lies inside a target
+    /// window, cross-check `systemHitPID`: allow the point only when no
+    /// protected blocker (`isOwnBlocking` or `"Window Server"`) covers the
+    /// point above the target and WindowServer routes the hit directly to
+    /// `targetPID`. Any AX error (`nil`) fails closed.
+    static func firstOffTarget(
+        _ planned: [OSEvent],
+        stack: [StackedWindow],
+        pointer: (x: Double, y: Double),
+        targetPID: pid_t?,
+        systemHitPID: (CGPoint) -> pid_t?
+    ) -> (point: (x: Double, y: Double), blocker: StackedWindow?)? {
+        for e in planned {
+            let p: (x: Double, y: Double)
+            switch e.kind {
+            case .mouseDown, .mouseUp, .scroll:
+                if let x = e.x, let y = e.y { p = (x, y) } else if e.kind == .mouseDown { p = pointer } else { continue }
+            default:
+                continue
+            }
+            guard let top = stack.first(where: { $0.contains(p.x, p.y) }) else {
+                return (p, nil)
+            }
+            if top.isTarget { continue }
+            let aboveTarget = stack.prefix(while: { !($0.isTarget && $0.contains(p.x, p.y)) })
+            guard aboveTarget.count < stack.count else {
+                return (p, top)
+            }
+            let hasProtectedBlocker = aboveTarget.contains {
+                $0.contains(p.x, p.y) && ($0.isOwnBlocking || $0.owner == "Window Server")
+            }
+            if !hasProtectedBlocker,
+               let targetPID,
+               systemHitPID(CGPoint(x: p.x, y: p.y)) == targetPID
+            {
+                continue
+            }
+            return (p, top)
+        }
+        return nil
     }
     /// The `off_target_window` error line for the brain, plus a note for the
     /// user only. Another app's name never goes to the brain or a model: the
@@ -137,7 +227,7 @@ public final class Executor {
     }
 
     /// The frontmost app's pid: where drive-mode key events land.
-    public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    public var frontmostPID: () -> pid_t? = { Apps.pid(of: Apps.frontmost) }
     /// Private mode: the process instance capture is bound to (the app the
     /// user shares). The session sets it; nil falls back to the target app
     /// by name, taken once per command.
@@ -147,7 +237,7 @@ public final class Executor {
 
     func keyTarget() -> ProcessIdentity? {
         if let bound = boundTarget() { return bound }
-        return targetApp.flatMap { Apps.find($0)?.processIdentifier }.flatMap { ProcessIdentity.of($0) }
+        return targetApp.flatMap { Apps.pid(of: Apps.find($0)) }.flatMap { ProcessIdentity.of($0) }
     }
 
     struct TargetLeftFront: Error {}
@@ -230,7 +320,7 @@ public final class Executor {
 
     public func targetPID(at point: CGPoint?) -> pid_t? {
         if let name = targetApp {
-            return Apps.find(name)?.processIdentifier
+            return Apps.pid(of: Apps.find(name))
         }
         if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
         if let path = launchingPath {
@@ -242,7 +332,7 @@ public final class Executor {
             return pid
         }
         if let last = lastPID { return last }
-        if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
+        if let f = Apps.pid(of: Apps.frontmost), f != ownPID { return f }
         return nil
     }
 
@@ -310,7 +400,8 @@ public final class Executor {
                 guard let stack = windowStack() else {
                     return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                 }
-                if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation()) {
+                if let off = Self.firstOffTarget(planned, stack: stack, pointer: pointerLocation(),
+                                                 targetPID: clickTargetPID(), systemHitPID: systemHitPID) {
                     let msg = Self.offTarget(app: targetApp ?? "the target app", blocker: off.blocker)
                     var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
                     out.localNote = msg.localNote
@@ -458,6 +549,10 @@ public final class Executor {
             }
         case .press(let keys) where keys.count == 1:
             if let out = axPress(keys[0], app: app, planned: planned) { return out }
+        case .scroll(_, _, let dx, let dy):
+            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
+                if let out = axScroll(hit, dx: dx, dy: dy, planned: planned, cursor: p) { return out }
+            }
         default:
             break
         }
@@ -700,6 +795,28 @@ public final class Executor {
         return nil
     }
 
+    /// Scroll a background window via Accessibility scroll bar or `AXScrollToVisible` (#2673).
+    /// When at least one axis is handled by AX, never replay the full wheel event.
+    func axScroll(_ hit: AXNode, dx: Int, dy: Int, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        let t = clock.now()
+        let result = BackgroundScroll.perform(
+            dx: dx,
+            dy: dy,
+            scrollArea: AXScrollArea.live(from: hit),
+            webArea: AXScrollWebArea.live(from: hit),
+            now: { self.clock.now() }
+        )
+        guard result.handled else { return nil }
+        var observed: [String: String] = [
+            "role": hit.role,
+            "scroll_axes": result.movedAxes.map(\.rawValue).joined(separator: ","),
+        ]
+        if !result.skippedAxes.isEmpty {
+            observed["scroll_skipped_axes"] = result.skippedAxes.map(\.rawValue).joined(separator: ",")
+        }
+        return ExecOutcome(ok: true, via: "ax-scroll", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+    }
+
     // MARK: - open "name"
 
     /// Name -> app or folder on this Mac (OpenTarget), else a running app by
@@ -714,8 +831,10 @@ public final class Executor {
                                       list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
             return t
         }
-        if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
-        return ApplicationNames.installed(name)
+        guard !name.hasPrefix("/"), !name.hasPrefix("~") else { return nil }
+        return ApplicationNames.running(name, in: NSWorkspace.shared.runningApplications) {
+            ApplicationNames.installed(name)
+        }
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
@@ -759,6 +878,16 @@ public final class Executor {
 
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
+    /// The app the current task opened last (open "Safari"), or nil. The
+    /// session clears it when a new task starts.
+    public var openedApp: URL?
+    /// Whether this app can open the web link (a browser). Compared by bundle
+    /// id: Safari's real path is in a cryptex, not the /Applications path.
+    public var isBrowser: (URL, URL) -> Bool = { app, url in
+        guard let id = Bundle(url: app)?.bundleIdentifier?.lowercased() else { return false }
+        return NSWorkspace.shared.urlsForApplications(toOpen: url)
+            .contains { Bundle(url: $0)?.bundleIdentifier?.lowercased() == id }
+    }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
     /// With a target app, `open` may only bring that app forward.
@@ -787,6 +916,12 @@ public final class Executor {
                         return fail("off_target_app")
                     }
                     browser = app
+                } else if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                          let opened = openedApp, isBrowser(opened, url) {
+                    // "open Safari, then the page": the page belongs in the
+                    // browser this task just opened. Without one it goes to
+                    // the default browser, even when another browser is in front.
+                    browser = opened
                 }
                 target = .link(url: url, browser: browser)
             } else {
@@ -814,6 +949,11 @@ public final class Executor {
         }
         let t = clock.now()
         if let err = performOpen(target, mode == .drive) { return fail(err) }
+        switch target {
+        case .app(let path): openedApp = URL(fileURLWithPath: path)
+        case .folder: openedApp = nil
+        case .link: break
+        }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -920,7 +1060,7 @@ public final class Executor {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
-        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+        guard let name = targetApp, let pid = Apps.pid(of: Apps.find(name)) else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }

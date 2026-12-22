@@ -42,6 +42,8 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
+pub mod grants;
+#[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
@@ -146,9 +148,56 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     Ok((rest, width))
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LinuxFlags {
+    pub remember_drive: bool,
+    pub forget_grants: bool,
+}
+
+pub const LINUX_USAGE: &str = "       [--remember-drive]  keep a Drive mode portal grant between runs (off by default); \
+       --forget-grants      delete all kept portal grants and exit";
+
+pub fn split_linux_flags(args: &[String]) -> (LinuxFlags, Vec<String>) {
+    const TAKES_VALUE: [&str; 5] = ["--brain", "--text", "--mode", "--private", "--seconds"];
+    let mut flags = LinuxFlags::default();
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--remember-drive" => flags.remember_drive = true,
+            "--forget-grants" => flags.forget_grants = true,
+            flag => {
+                rest.push(arg.clone());
+                if TAKES_VALUE.contains(&flag)
+                    && let Some(value) = it.next()
+                {
+                    rest.push(value.clone());
+                }
+            }
+        }
+    }
+    (flags, rest)
+}
+
+pub fn forget_grants() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let gone = grants::forget_all()?;
+        let paths: Vec<String> = gone.iter().map(|p| p.display().to_string()).collect();
+        Ok(format!(
+            "forgot the kept portal grants ({}); the next run shows the portal dialog",
+            paths.join(", ")
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("portal grants are kept on Linux only".into())
+    }
+}
+
 /// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
-    let real = real_backends(a.mode, a.private.as_deref())?;
+pub fn run_real(a: &Args, flags: &LinuxFlags, output: impl FnMut(String)) -> Result<(), String> {
+    let real = real_backends(a.mode, a.private.as_deref(), flags.remember_drive)?;
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -156,6 +205,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        is_instant: None,
         owner_token: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
@@ -170,14 +220,37 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (args, max_width) = match take_max_width(args) {
+    let raw_args = match runner::args_from_env() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if raw_args == ["--version"] {
+        println!("freefall-linux {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+    let (args, max_width) = match take_max_width(raw_args) {
         Ok(split) => split,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
+    let (flags, args) = split_linux_flags(&args);
+    if flags.forget_grants {
+        return match forget_grants() {
+            Ok(msg) => {
+                println!("{msg}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
@@ -186,7 +259,7 @@ pub fn main() -> i32 {
         Err(e) => {
             eprintln!("{e}");
             if e.starts_with("usage:") || e.contains("\nusage:") {
-                eprintln!("{MAX_WIDTH_USAGE}");
+                eprintln!("{MAX_WIDTH_USAGE}\n{LINUX_USAGE}");
             }
             return 2;
         }
@@ -199,20 +272,20 @@ pub fn main() -> i32 {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
-        run_real(&a, print)
+        run_real(&a, &flags, print)
     };
     runner::exit_code(result)
 }
 
 /// The Linux backends for this session.
-pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+pub fn real_backends(mode: Mode, private: Option<&str>, remember_drive: bool) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, remember_drive)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = (mode, private, remember_drive);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -234,22 +307,21 @@ mod linux {
     const REGISTER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     const REGISTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-    fn atspi_candidates(src: &mut atspi_dbus::DbusSource, probe: &ProcProbe) -> Vec<Candidate> {
-        src.app_names()
-            .into_iter()
-            .filter_map(|(pid, name)| {
-                let start_time = probe.start_time(pid)?;
-                let mut names = crate::proc::names(pid);
-                names.push(name);
-                Some(Candidate {
-                    binding: TargetBinding { pid, start_time },
-                    names,
+    pub fn build(mode: Mode, private: Option<&str>, remember_drive: bool) -> Result<Real, String> {
+        let atspi_candidates = |src: &mut atspi_dbus::DbusSource, probe: &ProcProbe| -> Vec<Candidate> {
+            target::registered_apps(src, private)
+                .into_iter()
+                .filter_map(|(pid, name)| {
+                    let start_time = probe.start_time(pid)?;
+                    let mut names = crate::proc::names(pid);
+                    names.push(name);
+                    Some(Candidate {
+                        binding: TargetBinding { pid, start_time },
+                        names,
+                    })
                 })
-            })
-            .collect()
-    }
-
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+                .collect()
+        };
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (monitor, tx) = ChannelMonitor::new();
@@ -297,13 +369,25 @@ mod linux {
                 })
             }
             DisplayServer::Wayland => {
+                // Only acting modes need GlobalShortcuts. Start it before the
+                // ScreenCast picker so missing app-id or unbound shortcut errors
+                // fail fast without prompting the user to share a screen first.
+                let (monitor, monitor_error) = if mode.posts_nothing() {
+                    (None, None)
+                } else {
+                    match portal_dbus::start_shortcut_monitor(tx) {
+                        Ok(()) => (Some(monitor), None),
+                        Err(err) => return Err(with_cause(require_monitor(mode, None).unwrap_err(), Some(err))),
+                    }
+                };
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
                         atspi_candidates(a, &probe)
                     })?),
                     _ => None,
                 };
-                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
+                let mut session =
+                    portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive, remember_drive)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
@@ -311,11 +395,6 @@ mod linux {
                     Box::new(portal_dbus::RemoteInput::new(session))
                 } else {
                     Box::new(input::ElementsOnly)
-                };
-                // No bound stop shortcut means no monitor: acting modes are refused.
-                let (monitor, monitor_error) = match portal_dbus::start_shortcut_monitor(tx) {
-                    Ok(()) => (Some(monitor), None),
-                    Err(err) => (None, Some(err)),
                 };
                 Ok(Real {
                     backends: Backends {
@@ -405,6 +484,28 @@ mod tests {
     }
 
     #[test]
+    fn takes_linux_only_flags_out_without_stealing_other_flag_values() {
+        let (flags, rest) = split_linux_flags(&s(&["--mode", "guide", "--remember-drive", "--fake"]));
+        assert_eq!(
+            flags,
+            LinuxFlags {
+                remember_drive: true,
+                forget_grants: false
+            }
+        );
+        assert_eq!(rest, s(&["--mode", "guide", "--fake"]));
+        assert!(runner::parse_args(&rest).is_ok());
+        let (flags, rest) = split_linux_flags(&s(&["--fake"]));
+        assert_eq!(flags, LinuxFlags::default(), "Drive grants are not kept by default");
+        assert_eq!(rest, s(&["--fake"]));
+        let (flags, _) = split_linux_flags(&s(&["--forget-grants"]));
+        assert!(flags.forget_grants && !flags.remember_drive);
+        let (flags, rest) = split_linux_flags(&s(&["--text", "--forget-grants"]));
+        assert_eq!(flags, LinuxFlags::default());
+        assert_eq!(rest, s(&["--text", "--forget-grants"]));
+    }
+
+    #[test]
     fn the_frame_width_defaults_to_1920_and_follows_the_flag() {
         assert_eq!(pixels::MAX_FRAME_WIDTH, 1920);
         let before = pixels::frame_width();
@@ -451,7 +552,12 @@ mod tests {
         assert_eq!(events.len(), 2, "a stop reaches the session as Esc twice");
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
-        assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
+        assert!(
+            real_backends(Mode::DryRun, None, false)
+                .err()
+                .unwrap()
+                .contains("Linux only")
+        );
     }
 
     #[test]

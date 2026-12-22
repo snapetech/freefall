@@ -165,6 +165,72 @@ def test_good_hash_replaces_an_older_install(tmp_path, mac_release):
     assert (dest / "Freefall.app" / "Contents" / "Info.plist").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX shell test doubles")
+@pytest.mark.parametrize("outcome", ["installed", "restored", "preserved", "busy", "external"])
+def test_mac_install_replacement_transaction(tmp_path, outcome):
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / DMG).write_bytes(b"fake disk image")
+    write_sums(release, {DMG: sha256(release / DMG)})
+    dest = tmp_path / "Apps"
+    old = dest / "Freefall.app" / "old-version"
+    old.mkdir(parents=True)
+    previous = dest / ".Freefall.app.installing" / "previous.app"
+    if outcome == "busy":
+        (previous / "different-version").mkdir(parents=True)
+    shims = tmp_path / "bin"
+    shims.mkdir()
+    real_mv = shutil.which("mv")
+    assert real_mv
+    scripts = {
+        "sw_vers": "echo 14.0",
+        "hdiutil": 'if [ "$1" = attach ]; then mkdir -p "$7/Freefall.app/new-version"; fi',
+        "ditto": 'cp -R "$1" "$2"',
+        "mv": (
+            'case "$OUTCOME:$2" in\n'
+            f'  external:*/previous.app) "{real_mv}" "$@" && mkdir -p "$1/manual-copy"; exit $? ;;\n'
+            "esac\n"
+            'case "$1" in\n'
+            '  *.installing|*/staged.app) [ "$OUTCOME" = installed ] || exit 1 ;;\n'
+            '  */previous.app) [ "$OUTCOME" != preserved ] || exit 1 ;;\n'
+            f'esac\nexec "{real_mv}" "$@"'
+        ),
+    }
+    for name, body in scripts.items():
+        shim = shims / name
+        shim.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        shim.chmod(0o755)
+
+    r = run(
+        tmp_path,
+        release,
+        dest,
+        FREEFALL_OS="Darwin",
+        PATH=f"{shims}{os.pathsep}{os.defpath}{os.pathsep}{os.environ.get('PATH', '')}",
+        OUTCOME=outcome,
+    )
+    if outcome == "installed":
+        assert r.returncode == 0 and not old.exists()
+        assert (dest / "Freefall.app" / "new-version").is_dir()
+        assert sorted(p.name for p in dest.iterdir()) == ["Freefall.app"]
+    elif outcome == "busy":
+        assert r.returncode != 0 and "preserved app" in r.stderr
+        assert old.is_dir() and (previous / "different-version").is_dir()
+    elif outcome == "external":
+        assert r.returncode != 0 and "another Freefall.app appeared" in r.stderr
+        assert (dest / "Freefall.app" / "manual-copy").is_dir()
+        assert (previous / old.name).is_dir()
+    elif outcome == "preserved":
+        assert r.returncode != 0 and "could not move Freefall.app" in r.stderr
+        assert (previous / old.name).is_dir()
+        assert str(previous) in r.stderr
+    else:
+        assert r.returncode != 0 and "could not move Freefall.app" in r.stderr
+        assert old.is_dir()
+        assert sorted(p.name for p in dest.iterdir()) == ["Freefall.app"]
+    assert not leftovers(tmp_path)
+
+
 @pytest.mark.parametrize("sums", ["bad", "missing", "malformed"])
 def test_bad_or_missing_hash_installs_nothing(tmp_path, mac_release, sums):
     good = sha256(mac_release / DMG)

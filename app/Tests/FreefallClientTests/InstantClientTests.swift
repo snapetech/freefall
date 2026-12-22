@@ -67,6 +67,50 @@ import Testing
         #expect(opens.calls.first?.0 == .link(url: url, browser: browser))
     }
 
+    @Test func webLinksOpenInTheBrowserTheTaskOpened() throws {
+        let opens = Opens()
+        let e = executor(.drive, opens: opens)
+        let safari = URL(fileURLWithPath: "/Applications/Safari.app")
+        e.isBrowser = { app, _ in app.lastPathComponent == "Safari.app" }
+        let page = try #require(URL(string: "https://de.wikipedia.org/wiki/One_Piece"))
+        // No browser opened in this task: the default browser.
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+        // open "Safari", then the page: Safari.
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: safari))
+        // Mail links keep their handler.
+        let mail = try #require(URL(string: "mailto:a@example.com"))
+        #expect(e.execute(.open(target: mail.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: mail, browser: nil))
+        // An app that is no browser, or a new task, gives the default back.
+        #expect(e.execute(.open(target: "FixtureApp"), mapping: nil).ok)
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
+        e.openedApp = nil
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+    }
+
+    @Test func theOpenedBrowserEndsWithItsTask() {
+        let owner = ClientSession.linkBrowserOwner
+        // A new task starts without a remembered browser.
+        #expect(owner(nil, "1", "active") == ("1", true))
+        #expect(owner("1", "1", "active") == ("1", false))
+        // Another task ending leaves task 1's browser alone.
+        #expect(owner("1", "2", "done") == ("1", false))
+        #expect(owner("1", "2", "stopped") == ("1", false))
+        // Task 1 ending forgets it, so a later direct link uses the default.
+        #expect(owner("1", "1", "done") == (nil, true))
+        #expect(owner("1", "1", "stopped") == (nil, true))
+        // stopped, then active again with the same id, starts empty.
+        #expect(owner(nil, "1", "active") == ("1", true))
+        // Queued updates change nothing.
+        #expect(owner("1", "2", "queued") == ("1", false))
+    }
+
     @Test func invalidLinksNeverReachTheWorkspace() {
         let opens = Opens()
         let e = executor(.drive, opens: opens)

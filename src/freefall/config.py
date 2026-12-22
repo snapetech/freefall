@@ -29,6 +29,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
+    "sarvam": ["SARVAM_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     # Optional Bearer key for authenticated Ollama-compatible gateways (stock
@@ -39,6 +40,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
+    "doubao": ["ARK_API_KEY"],
     # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
     "dexter": ["FREEFALL_DEXTER_KEY"],
 }
@@ -49,6 +51,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
+    "sarvam": "https://api.sarvam.ai",  # speech-to-text only
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
@@ -57,13 +60,6 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     # Local Whisper server for speech-to-text (README: Voice that stays on your Mac). Loopback only:
     # audio/stt.py refuses any other host.
     "whisper-local": "http://127.0.0.1:8178/v1",
-}
-
-FREEFALL_ENVS = {
-    "FREEFALL_POINTER": "pointer",
-    "FREEFALL_DEXTER_URL": "dexter_url",
-    "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
-    "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
 }
 
 # A config file is a page of settings, not a data file: cap what is read so a
@@ -104,6 +100,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # another company than the one the user chose.
         "provider",
         "stt",
+        "whisper_local_format",  # a checkout must not opt voice into temporary files
         "stt_early",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
@@ -116,6 +113,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "log_sessions",
         # Which display is captured, and the frame guard's allowed box.
         "display",
+        "capture_backend",
         "pointer_guard_box",
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
@@ -197,6 +195,8 @@ class Config:
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
+    # auto (ScreenCaptureKit on macOS, mss elsewhere) | sck | mss.
+    capture_backend: str = "auto"
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # brain
@@ -253,9 +253,13 @@ class Config:
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
+    whisper_local_format: str = "multipart"  # "foundry" sends a temporary WAV path in JSON
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
+    # What Sarvam writes: English translation by default, or code-mixed and
+    # verbatim text in the spoken language.
+    sarvam_mode: str = "translate"
     partial_every_s: float = 1.0
     # Start transcribing in the pause before push to talk is released (or the
     # VAD closes an utterance), so the transcript is ready sooner
@@ -351,6 +355,13 @@ class Config:
             envs.remove(env_name)
         envs.insert(0, env_name)
 
+    @property
+    def planner_language(self) -> str:
+        """Language for the planner prompt, unless speech was translated."""
+        if split_spec(self.stt)[0] == "sarvam" and self.sarvam_mode == "translate":
+            return ""
+        return self.stt_language
+
     def turns_for(self, mode: str) -> int:
         """The turn limit for a run in `mode` (dry-run, background, drive,
         guide). The user's own max_turns wins; otherwise Drive gets more
@@ -382,7 +393,12 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     elif isinstance(current, float):
         expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                # Keep an overflowing TOML integer until finalization so a
+                # later CLI override can replace it; finalization rejects it.
+                pass
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):
@@ -433,6 +449,8 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
                 cfg.base_urls.update(value)
         elif key == "ollama":
             cfg.ollama.update(_checked_ollama(value))
+        elif key == "exclude_app":
+            cfg.exclude_bundle_ids = _checked("exclude_bundle_ids", cfg.exclude_bundle_ids, value)
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
     return applied
@@ -440,7 +458,13 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
 
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
     if isinstance(current, bool):
-        return raw.lower() in {"1", "true", "yes", "on"}
+        word = raw.strip().lower()
+        if word in {"1", "true", "yes", "on"}:
+            return True
+        if word in {"0", "false", "no", "off"}:
+            return False
+        name = env or "value"
+        raise ConfigError(f"{name} must be one of true, false, 1, 0, yes, no, on, off, got {raw!r}")
     if isinstance(current, int):
         try:
             return int(raw)
@@ -453,9 +477,6 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
         except ValueError:
             name = env or "value"
             raise ConfigError(f"{name} must be a number, got {raw!r}") from None
-        if not math.isfinite(value):
-            name = env or "value"
-            raise ConfigError(f"{name} must be a finite number, got {raw!r}")
         return value
     if isinstance(current, list):
         # "com.one, com.two" is the way people write a list. A leftover space
@@ -466,6 +487,12 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
 
 class ConfigError(ValueError):
     """A config file could not be opened or parsed."""
+
+
+def _decode_config(raw: bytes) -> str:
+    """Decode UTF-8 or a Windows PowerShell UTF-16 file with its BOM."""
+    encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    return raw.decode(encoding)
 
 
 def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
@@ -487,7 +514,7 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
     empty list would otherwise show a password manager in frames again)."""
     out = {}
     for key, value in data.items():
-        if str(key).replace("-", "_") == "exclude_bundle_ids":
+        if str(key).replace("-", "_") in ("exclude_bundle_ids", "exclude_app"):
             trusted = cfg.exclude_bundle_ids
             more = _checked("exclude_bundle_ids", trusted, value)
             value = trusted + [b for b in more if b not in trusted]
@@ -536,17 +563,160 @@ def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
     cfg.provider = app
 
 
+def finalize_config(cfg: Config, *, env_sources: dict[str, str] | None = None) -> Config:
+    """Validate settings after every source has been applied."""
+    for config_field in fields(cfg):
+        if not isinstance(config_field.default, float):
+            continue
+        value = getattr(cfg, config_field.name)
+        source = (env_sources or {}).get(config_field.name, config_field.name)
+        try:
+            number = float(value)
+        except (OverflowError, TypeError, ValueError):
+            raise ConfigError(f"{source} must be a finite number, got {value!r}") from None
+        if not math.isfinite(number):
+            raise ConfigError(f"{source} must be a finite number, got {value!r}")
+        setattr(cfg, config_field.name, number)
+    if not cfg.data_dir.strip():
+        raise ConfigError("data_dir cannot be blank (check FREEFALL_DATA_DIR or the config file)")
+    if not cfg.runs_dir.strip():
+        raise ConfigError("runs_dir cannot be blank (check --runs-dir, FREEFALL_RUNS_DIR or the config file)")
+    if not 1 <= cfg.ring_size <= sys.maxsize:
+        raise ConfigError(
+            f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"
+        )
+    if cfg.max_turns < 0:
+        raise ConfigError(
+            "max_turns must be 0 (the mode's default) or more "
+            "(check --max-turns, FREEFALL_MAX_TURNS or the config file)"
+        )
+    if cfg.frames_per_turn < 1:
+        raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    backend = str(cfg.capture_backend or "auto").strip().lower()
+    if backend not in ("auto", "sck", "mss"):
+        raise ConfigError(
+            f"capture_backend must be auto, sck or mss, not {cfg.capture_backend!r} "
+            "(check --capture-backend, FREEFALL_CAPTURE_BACKEND or the config file)"
+        )
+    cfg.capture_backend = backend
+    space = str(cfg.coordinate_space or "auto").strip().lower()
+    if space not in ("auto", "pixels", "norm1000"):
+        raise ConfigError(
+            f"coordinate_space must be auto, pixels or norm1000, not {cfg.coordinate_space!r} "
+            "(check FREEFALL_COORDINATE_SPACE or the config file)"
+        )
+    cfg.coordinate_space = space
+    risk_check = str(cfg.risk_check or "").strip().lower()
+    if risk_check not in ("mutating", "off"):
+        raise ConfigError(
+            f"risk_check must be mutating or off, not {cfg.risk_check!r} (check FREEFALL_RISK_CHECK or the config file)"
+        )
+    cfg.risk_check = risk_check
+    if not 0.0 <= cfg.risk_threshold <= 1.0:
+        raise ConfigError(
+            f"risk_threshold must be between 0 and 1, not {cfg.risk_threshold!r}: at or above it a risky action "
+            "asks first, so 2 asks for nothing and -1 asks for everything "
+            "(check FREEFALL_RISK_THRESHOLD or the config file)"
+        )
+    if not 1 <= cfg.jpeg_quality <= 100:
+        raise ConfigError(
+            f"jpeg_quality must be between 1 and 100, not {cfg.jpeg_quality!r} "
+            "(check FREEFALL_JPEG_QUALITY or the config file)"
+        )
+    if cfg.max_edge < 1:
+        raise ConfigError(
+            f"max_edge must be at least 1, not {cfg.max_edge!r} (check FREEFALL_MAX_EDGE or the config file)"
+        )
+    if not (math.isfinite(cfg.fps) and cfg.fps > 0):
+        raise ConfigError(f"fps must be greater than 0, not {cfg.fps!r} (check FREEFALL_FPS or the config file)")
+    if cfg.display < 0:
+        raise ConfigError(
+            f"display must be 0 (the display under the cursor) or a display index, not {cfg.display!r} "
+            "(check FREEFALL_DISPLAY or the config file)"
+        )
+    if not (math.isfinite(cfg.change_threshold) and cfg.change_threshold >= 0):
+        raise ConfigError(
+            f"change_threshold must be 0 or more, not {cfg.change_threshold!r} "
+            "(check FREEFALL_CHANGE_THRESHOLD or the config file)"
+        )
+    if not (math.isfinite(cfg.heartbeat_s) and cfg.heartbeat_s >= 0):
+        raise ConfigError(
+            f"heartbeat_s must be 0 or more, not {cfg.heartbeat_s!r} (check FREEFALL_HEARTBEAT_S or the config file)"
+        )
+    for name, value in (
+        ("max_seconds", cfg.max_seconds),
+        ("app_response_timeout_s", cfg.app_response_timeout_s),
+        ("risk_timeout_s", cfg.risk_timeout_s),
+    ):
+        if not (math.isfinite(value) and value > 0):
+            raise ConfigError(
+                f"{name} must be greater than 0, not {value!r} (check FREEFALL_{name.upper()} or the config file)"
+            )
+    cfg.whisper_local_format = cfg.whisper_local_format.strip().lower()
+    if cfg.whisper_local_format not in {"multipart", "foundry"}:
+        raise ConfigError("whisper_local_format must be multipart or foundry (check FREEFALL_WHISPER_LOCAL_FORMAT)")
+    early = str(cfg.stt_early or "auto").strip().lower()
+    if early not in ("auto", "on", "off"):
+        raise ConfigError(
+            f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
+        )
+    cfg.stt_early = early
+    return cfg
+
+
+def check_config_file(path: str | Path) -> list[str]:
+    """Report unknown, untrusted and invalid settings in one TOML file."""
+    out: list[str] = []
+    p = Path(path).expanduser()
+    if not p.is_file():
+        if p.exists():
+            raise ConfigError(f"cannot read config {p}: not a regular file")
+    elif p.stat().st_size > MAX_CONFIG_BYTES:
+        raise ConfigError(f"cannot read config {p}: larger than {MAX_CONFIG_BYTES} bytes")
+    try:
+        data = tomllib.loads(_decode_config(p.read_bytes()))
+    except (OSError, ValueError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+        raise ConfigError(f"cannot read config {p}: {detail}") from exc
+    known = {f.name for f in fields(Config)} - INTERNAL_FIELDS
+    allowed = known | {"keys", "base_urls", "ollama", "exclude_app"}
+    for raw_key in data:
+        key = str(raw_key).replace("-", "_")
+        if key not in allowed:
+            out.append(f"unknown key {raw_key!r} (not a Freefall setting; check spelling)")
+    if p.resolve() == CWD_CONFIG.resolve():
+        for raw_key in data:
+            if str(raw_key).replace("-", "_") in CWD_CONFIG_UNTRUSTED:
+                out.append(f"{raw_key!r} is ignored from ./freefall.toml (use the user config or --config)")
+        data = {key: value for key, value in data.items() if str(key).replace("-", "_") not in CWD_CONFIG_UNTRUSTED}
+    cfg = Config()
+    try:
+        _apply(cfg, data)
+        finalize_config(cfg)
+    except ValueError as exc:
+        out.append(str(exc))
+    return out
+
+
 def load_config(
     path: str | Path | None = None,
     overrides: dict[str, Any] | None = None,
     app_provider: str | None = None,
+    *,
+    include_cwd: bool = True,
 ) -> Config:
     """Built-in defaults, then the config files, the environment and
     `overrides`. `app_provider` is the planner the app chose (`serve
     --app-provider`): see `_app_provider`."""
     cfg = Config()
     named: set[str] = set()
-    paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
+    env_sources: dict[str, str] = {}
+    if path is not None:
+        paths = [Path(path).expanduser()]
+    elif include_cwd:
+        paths = CONFIG_PATHS
+    else:
+        paths = [p for p in CONFIG_PATHS if Path(p) != CWD_CONFIG]
     for p in paths:
         if not p.is_file():
             if path is None:
@@ -562,8 +732,8 @@ def load_config(
         elif p.stat().st_size > MAX_CONFIG_BYTES:
             raise ConfigError(f"cannot read config {p}: larger than {MAX_CONFIG_BYTES} bytes")
         try:
-            # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
-            data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
+            # Windows PowerShell 5.1 writes UTF-8 or UTF-16 with a BOM.
+            data = tomllib.loads(_decode_config(p.read_bytes()))
             if path is None and p == CWD_CONFIG:
                 data = _only_adds_exclusions(cfg, _untrusted(data))
             named |= _apply(cfg, data)
@@ -578,40 +748,17 @@ def load_config(
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw, env))
             named.add(f.name)
-    for env, name in FREEFALL_ENVS.items():
-        if os.environ.get(env):
-            setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
-            named.add(name)
+            env_sources[f.name] = env
     if overrides:
-        named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        applied = _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        named |= applied
+        for name in applied:
+            env_sources.pop(name, None)
     if app_provider and not (overrides or {}).get("provider"):
         _app_provider(cfg, app_provider, "provider" in named)
         named.add("provider")
     cfg.named = frozenset(named)
-    # Path("") is the current directory. Only store notes, tasks or logs
-    # there if the user chose it explicitly (e.g. ".").
-    if not cfg.data_dir.strip():
-        raise ConfigError("data_dir cannot be blank (check FREEFALL_DATA_DIR or the config file)")
-    if not cfg.runs_dir.strip():
-        raise ConfigError("runs_dir cannot be blank (check --runs-dir, FREEFALL_RUNS_DIR or the config file)")
-    # A zero-length deque silently drops every frame. A turn needs at least one.
-    if not 1 <= cfg.ring_size <= sys.maxsize:
-        raise ConfigError(
-            f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"
-        )
-    if cfg.max_turns < 0:
-        raise ConfigError(
-            "max_turns must be 0 (the mode's default) or more "
-            "(check --max-turns, FREEFALL_MAX_TURNS or the config file)"
-        )
-    if cfg.frames_per_turn < 1:
-        raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
-    early = str(cfg.stt_early or "auto").strip().lower()
-    if early not in ("auto", "on", "off"):
-        raise ConfigError(
-            f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
-        )
-    cfg.stt_early = early
+    finalize_config(cfg, env_sources=env_sources)
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local

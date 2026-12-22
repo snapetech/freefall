@@ -89,6 +89,25 @@ enum TaskBook {
         return tasks.firstIndex { $0.state == "active" && ($0.run?.hasPrefix(prefix) ?? false) }
     }
 
+    /// Marks unfinished records outside `session` (or every unfinished record when
+    /// `session` is nil) as stopped so an interrupted earlier session never stays
+    /// under Now or keeps ticking in History.
+    @discardableResult
+    static func settleStale(keepingSession session: String?, in tasks: inout [TaskRecord], now: Date? = nil) -> Bool {
+        let prefix = session.map { run(session: $0, task: "") }
+        var changed = false
+        for i in tasks.indices where tasks[i].state == "active" || tasks[i].state == "queued" {
+            if let prefix, tasks[i].run?.hasPrefix(prefix) ?? false { continue }
+            tasks[i].state = "stopped"
+            if tasks[i].ended == nil {
+                let stepSeconds = (tasks[i].steps.map(\.totalMs).max() ?? 0) / 1000
+                tasks[i].ended = now ?? tasks[i].started.addingTimeInterval(stepSeconds)
+            }
+            changed = true
+        }
+        return changed
+    }
+
     /// Records a finished command as a step of the active task, matching
     /// command ids within that record only.
     static func record(_ step: Step, session: String?, in tasks: inout [TaskRecord]) {
@@ -333,7 +352,11 @@ final class AppState: ObservableObject {
     @Published var status: ConnectionStatus = .off
     @Published var label: BuddyState = .idle
     @Published var tasks: [TaskRecord] = []
-    @Published var draft = ""
+    // Only the last typed Ask can be recovered. Any field edit or queue change retires it.
+    private var unsentDraft: String?
+    @Published var draft = "" {
+        didSet { if draft != oldValue { unsentDraft = nil } }
+    }
     @Published var listening = false
     @Published var live = false
     @Published var liveDetail: String?
@@ -353,6 +376,7 @@ final class AppState: ObservableObject {
     @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
     /// Onboarding's "Signed in on this Mac": each agent CLI's own status check (category only).
     @Published var agentAccounts: [AgentCLI: AgentAccount] = [:]
+    var agentAccountCheckID: UUID?
     /// The onboarding page a first run left off on (`OnboardingStep.key`), so a
     /// relaunch (macOS asks to quit and reopen after Screen Recording) resumes there.
     var onboardingResumeStep: String? {
@@ -417,7 +441,7 @@ final class AppState: ObservableObject {
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
     var quietSessions = false
-    var pendingText: [PendingText] = []
+    var pendingText: [PendingText] = [] { didSet { unsentDraft = nil } }
     var forcedMode: InputMode?
     var session: ClientSession?
     let mic: any MicrophoneStreaming
@@ -439,16 +463,20 @@ final class AppState: ObservableObject {
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
+    /// Where task history persists (`HistoryStore.url` for the real app; nil for throwaway test suites unless given).
+    let historyURL: URL?
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
-         mic: any MicrophoneStreaming = MicStreamer()) {
+         mic: any MicrophoneStreaming = MicStreamer(), historyURL: URL? = nil) {
         self.defaults = store
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
         self.mic = mic
+        let resolvedHistoryURL = historyURL ?? (store === UserDefaults.standard ? HistoryStore.url : nil)
+        self.historyURL = resolvedHistoryURL
         let d = store
         // Not ⌃Space on a Mac where macOS switches the input source on it: the
         // default, and a saved ⌃Space once (the popover says so). Sample and
@@ -518,7 +546,7 @@ final class AppState: ObservableObject {
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
-        tasks = HistoryStore.load()
+        tasks = resolvedHistoryURL.map { HistoryStore.load(from: $0) } ?? []
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -630,9 +658,18 @@ final class AppState: ObservableObject {
     }
 
     /// The streaming indicator line, while connected.
-    var sendingText: String {
-        Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
+    var sendingText: String { menuBarText.detail }
+
+    /// One recipient list for the title, tooltip and accessibility label.
+    var menuBarText: (title: String, detail: String) { menuBarText(recipients: recipients) }
+
+    func menuBarText(recipients resolve: (Bool) -> [String]) -> (title: String, detail: String) {
+        let names = resolve(live)
+        let active = menuBarActivity.isActive
+        let title = Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: names, active: active)
+        let detail = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: names,
+                                          active: active, voiceLocal: voiceStaysLocal)
+        return (title, detail)
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not Freefall.
@@ -670,8 +707,7 @@ final class AppState: ObservableObject {
     }
 
     var menuBarTitle: String {
-        Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                                active: menuBarActivity.isActive)
+        menuBarText.title
     }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.
@@ -703,6 +739,9 @@ final class AppState: ObservableObject {
         return InputReadiness.blocking(permissions, for: input)
     }
 
+    /// Presentation only. A disconnected session can remain until the next connection attempt.
+    var permissionFrame: Date? { status == .connected ? session?.screenFrameForPermissionUI : nil }
+
     /// The grants macOS reports, plus whether this session's capture just
     /// delivered a real frame: the Screen Recording preflight can say no
     /// while capture works, and a frame is the better evidence.
@@ -728,8 +767,19 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
-    var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
+    private var currentTaskIndex: Int? {
+        guard status == .connected else { return nil }
+        if let brainSession {
+            return TaskBook.activeIndex(session: brainSession, in: tasks)
+        }
+        return tasks.firstIndex { $0.state == "active" && $0.run == nil }
+    }
+
+    var current: TaskRecord? { currentTaskIndex.map { tasks[$0] } }
+    var recent: [TaskRecord] {
+        let active = currentTaskIndex
+        return Array(tasks.enumerated().lazy.filter { $0.offset != active }.map(\.element).prefix(3))
+    }
 
     // MARK: - Session
 
@@ -877,6 +927,10 @@ final class AppState: ObservableObject {
     }
 
     func failPending(_ why: String) {
+        // Marked text can still be in the field editor before SwiftUI updates the binding.
+        if let unsentDraft, (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true {
+            draft = unsentDraft
+        }
         pendingText.removeAll()
         if firstLook {
             firstLookState = .failed(why)
@@ -947,6 +1001,9 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.status = .connected
             self.brainSession = created.session
+            if TaskBook.settleStale(keepingSession: created.session, in: &self.tasks, now: Date()) {
+                self.saveHistory()
+            }
             self.brainReportsVoiceLocal = created.voice_local
             self.brainReportsDecider = created.decider
             // An older brain reports its planner and checker but not `stt`:
@@ -993,14 +1050,20 @@ final class AppState: ObservableObject {
             // Monitoring) would only fail again.
             let lost = self.status == .connected || self.reconnectAttempt > 0
             self.status = .unreachable(why)
+            if TaskBook.settleStale(keepingSession: nil, in: &self.tasks, now: Date()) {
+                self.saveHistory()
+            }
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
             if lost { self.recover(after: why) }
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
-            self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
             if !l.on && self.live { self.endLive(notify: false) }
+            self.liveDetail = l.error
+            if l.on, self.liveDetail == nil, let provider = l.provider {
+                self.liveDetail = "\(provider.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps"
+            }
         }
         s.events.say = { [weak self] text in
             self?.demoSaid = text
@@ -1042,7 +1105,13 @@ final class AppState: ObservableObject {
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             pendingText.append(PendingText(text: t, replay: replay))
+            let typedHere = !replay && draft == text
+            if typedHere {
+                draft = ""  // connect() can fail before it returns
+                unsentDraft = text
+            }
             if status != .connecting { connect() }
+            if typedHere { return }
         }
         draft = ""
     }
@@ -1175,6 +1244,10 @@ final class AppState: ObservableObject {
 
     func stop() {
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        let activeSession = status == .connected ? brainSession : nil
+        if TaskBook.settleStale(keepingSession: activeSession, in: &tasks, now: Date()) {
+            saveHistory()
+        }
         session?.userStop()
         cancelFirstLook("Stopped before it finished.")
     }
@@ -1492,6 +1565,11 @@ final class AppState: ObservableObject {
 
     // MARK: - Task bookkeeping
 
+    private func saveHistory() {
+        guard let historyURL else { return }
+        HistoryStore.save(tasks, session: brainSession, to: historyURL)
+    }
+
     func taskUpdated(_ t: TaskUpdated) {
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
@@ -1499,7 +1577,7 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory()
         demoProgress(t)
     }
 
@@ -1517,7 +1595,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory()
     }
 }
 
@@ -1557,13 +1635,17 @@ enum HistoryStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("history.json")
     }
-    static func load() -> [TaskRecord] {
-        guard enabled, let d = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
+    static func load(from fileURL: URL = url) -> [TaskRecord] {
+        guard enabled, let d = try? Data(contentsOf: fileURL),
+              var loaded = try? JSONDecoder().decode([TaskRecord].self, from: d) else { return [] }
+        if TaskBook.settleStale(keepingSession: nil, in: &loaded) {
+            save(loaded, session: nil, to: fileURL)
+        }
+        return loaded
     }
-    static func save(_ t: [TaskRecord], session: String?) {
+    static func save(_ t: [TaskRecord], session: String?, to fileURL: URL = url) {
         guard enabled else { return }
-        if let d = try? JSONEncoder().encode(TaskBook.retainingHistory(t, session: session)) { try? d.write(to: url, options: .atomic) }
+        if let d = try? JSONEncoder().encode(TaskBook.retainingHistory(t, session: session)) { try? d.write(to: fileURL, options: .atomic) }
     }
 }
 
@@ -1603,7 +1685,12 @@ final class PermissionsModel: ObservableObject {
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
             && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-    static func open(_ pane: String) {
+    /// A recent frame can spare a repeat prompt. It never changes the reported grant.
+    static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {
+        !preflight && !InputReadiness.framesSeen(lastFrame: lastFrame, now: now)
+    }
+
+    static func open(_ pane: String, lastScreenFrame: Date? = nil) {
         // macOS lists an app under a privacy setting only after the app has asked for it.
         switch pane {
         case "Privacy_Microphone":
@@ -1612,7 +1699,9 @@ final class PermissionsModel: ObservableObject {
                 return
             }
         case "Privacy_ScreenCapture":
-            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+            if shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(), lastFrame: lastScreenFrame) {
+                _ = CGRequestScreenCaptureAccess()
+            }
         case "Privacy_Accessibility":
             if !AXIsProcessTrusted() {
                 _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)

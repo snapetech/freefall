@@ -89,6 +89,13 @@ def test_doctor_all_good_when_selected_local_provider_lists_models(monkeypatch, 
     assert "All good" in out
 
 
+@pytest.mark.parametrize("vendor", sorted(PORTS))
+def test_doctor_counts_only_usable_rows_in_a_mixed_local_model_list(monkeypatch, capsys, tmp_path, vendor):
+    mixed = {"data": [None, {}, {"id": 42}, {"id": "   "}, {"id": "m1"}, {"id": " m2 "}, {"id": "fixture"}]}
+    out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:fixture", lambda request: httpx.Response(200, json=mixed))
+    assert "All good" in out and "(3 models)" in out
+
+
 def test_doctor_fix_names_the_server_and_another_local_one(monkeypatch):
     _clear_keys(monkeypatch)
     fixes = doctor_fixes(ALL_OK, set(), {"lmstudio"}, Config(provider="ollama:llama3", decider="local"))

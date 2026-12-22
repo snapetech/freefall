@@ -431,6 +431,7 @@ struct OnboardingView: View {
     func permissionRow(_ i: Int, current: Bool) -> some View {
         let p = Self.permissionInfo[i]
         let isMic = i == 2
+        let sawFrame = i == 1 && previewGrants == nil && InputReadiness.framesSeen(lastFrame: state.permissionFrame)
         let button = isMic && mic.status == .notDetermined ? "Allow" : "Open Settings"
         return HStack(spacing: 14) {
             Image(systemName: p.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(OB.ink)
@@ -439,7 +440,7 @@ struct OnboardingView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(p.name).font(.system(.title3, weight: .semibold)).foregroundStyle(OB.ink)
-                Text(p.why).font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
+                Text(sawFrame ? "A frame arrived, but macOS hasn’t confirmed access." : p.why).font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
                 if isMic, let note = micNote { Text(note).font(.system(.callout, weight: .semibold)).foregroundStyle(OB.ink) }
                 if i == 0, let note = ControlPermission.note() {
                     Text(note).font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
@@ -447,20 +448,21 @@ struct OnboardingView: View {
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: 8)
-            OBStatusTag(on: false, onText: "Allowed", offText: current ? "Next" : "Not yet")
+            OBStatusTag(on: false, onText: "Allowed", offText: sawFrame ? "Frame received" : (current ? "Next" : "Not yet"))
                 .accessibilityElement(children: .ignore)
-                .obLabel("\(p.name): not allowed yet")
+                .obLabel(sawFrame ? "Screen Recording. Frame received. Access unconfirmed." : "\(p.name): not allowed yet")
+                .accessibilityAddTraits(.isStaticText)
             Button(button) {
                 if isMic {
                     Task { await mic.resolve { PermissionsModel.open(p.pane) } }
                 } else {
-                    PermissionsModel.open(p.pane)
+                    PermissionsModel.open(p.pane, lastScreenFrame: state.permissionFrame)
                 }
             }
             .buttonStyle(current ? AnyButtonStyle(OBPrimaryButton()) : AnyButtonStyle(OBSecondaryButton()))
             .disabled(isMic && mic.requesting)
             .obControl(button == "Allow" ? "Allow \(p.name)" : "Open System Settings for \(p.name)",
-                       hint: button == "Allow" ? "macOS asks you once" : "Opens Privacy & Security > \(p.name). Turn on Freefall there.")
+                       hint: sawFrame ? "Check Screen Recording in System Settings." : button == "Allow" ? "macOS asks you once" : "Opens Privacy & Security > \(p.name). Turn on Freefall there.")
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 14).fill(current ? OB.cardOn : OB.card))

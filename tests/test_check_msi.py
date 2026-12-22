@@ -11,6 +11,8 @@ import re
 import struct
 import subprocess
 import sys
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 
 import pytest
@@ -198,6 +200,49 @@ def test_the_command_line_exits_1_and_names_the_dll(tmp_path):
         text=True,
     )
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("encoding, shown", [("cp1252", r"café-\u5ba2\u6237\u7aef"), ("utf-8", "café-客户端")])
+@pytest.mark.parametrize("command, suffix", [("imports", ".exe"), ("tables", ".msi")])
+@pytest.mark.parametrize("valid", [True, False])
+def test_checker_reports_filenames_to_redirected_streams(
+    tmp_path, monkeypatch, encoding, shown, command, suffix, valid
+):
+    target = tmp_path / f"café-客户端{suffix}"
+    if command == "imports":
+        target.write_bytes(pe(["kernel32.dll"] if valid else ["VCRUNTIME140.dll"]))
+        success = "the client needs no Visual C++ runtime DLL"
+        failure = "needs VCRUNTIME140.dll"
+    else:
+        tables = good()
+        if not valid:
+            tables["Shortcut"] = []
+        monkeypatch.setattr(check_msi, "read_tables", lambda path: tables)
+        success = "the package is complete"
+        failure = "Start menu"
+
+    stdout, stderr = BytesIO(), BytesIO()
+    with (
+        TextIOWrapper(stdout, encoding=encoding, errors="strict", newline="\n") as out,
+        TextIOWrapper(stderr, encoding=encoding, errors="strict", newline="\n") as err,
+    ):
+        with redirect_stdout(out), redirect_stderr(err):
+            code = check_msi.main(["check_msi.py", command, str(target)])
+        out.flush()
+        err.flush()
+        output = stdout.getvalue().decode(encoding)
+        errors = stderr.getvalue().decode(encoding)
+
+    label = f"{shown}{suffix}"
+    if valid:
+        assert code == 0
+        assert output == f"{label}: {success}\n"
+        assert not errors
+    else:
+        assert code == 1
+        assert not output
+        assert errors.startswith(f"{label}: ")
+        assert failure in errors
 
 
 def test_msiinfo_export_is_read_by_column_name(monkeypatch):

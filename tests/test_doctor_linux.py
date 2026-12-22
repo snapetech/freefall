@@ -13,11 +13,16 @@ from freefall.cli import main
 @pytest.fixture
 def on_linux(monkeypatch):
     monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
 
 
 @pytest.fixture
 def on_mac(monkeypatch):
     monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
 
 
 def test_local_platform_names_linux(monkeypatch):
@@ -33,7 +38,6 @@ def _doctor_without_macos_checks(monkeypatch):
 
     monkeypatch.setattr(cli, "_perm_checks_macos", lambda: pytest.fail("no macOS permission checks on Linux"))
     monkeypatch.setattr(cli, "app_selection", lambda *a, **k: pytest.fail("no Freefall.app lookup on Linux"))
-    monkeypatch.setattr(cli, "_print_displays", lambda: pytest.fail("the Linux client reads the displays"))
     monkeypatch.setattr(cli, "_local_servers", no_local)
     monkeypatch.setattr(cli, "_port_open", lambda *a: False)
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("off", None))
@@ -50,7 +54,7 @@ def test_doctor_on_linux_skips_macos_permissions(on_linux, monkeypatch, capsys):
     assert "the Linux client captures and acts" in out and "make appimage-linux" in out
     for mac in ("Quartz", "Accessibility", "System Settings", "Freefall.app", "Permissions (granted"):
         assert mac not in out, mac
-    assert "not running (start with freefall serve, or run the AppImage)" in out
+    assert "not running (start with freefall serve, or run the AppImage)" in " ".join(out.split())
     assert "No model is reachable" in out
 
 
@@ -68,7 +72,6 @@ def test_doctor_all_good_on_a_mac_still_suggests_a_dry_run(on_mac, monkeypatch, 
     _doctor_without_macos_checks(monkeypatch)
     monkeypatch.setattr(cli, "_perm_checks_macos", lambda: [])
     monkeypatch.setattr(cli, "app_selection", lambda *a, **k: (None, None))
-    monkeypatch.setattr(cli, "_print_displays", lambda: None)
     monkeypatch.setattr(cli, "doctor_fixes", lambda *a, **k: [])
     assert main(["doctor"]) == 0
     assert 'freefall run --text "open the Downloads folder"' in capsys.readouterr().out

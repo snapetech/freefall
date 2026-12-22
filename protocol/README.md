@@ -61,6 +61,16 @@ on one side and not here fails the tests.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
+## Planner key check
+
+Clients that can recognize instant commands locally can advertise `planner.key`
+in `session.create`. If the configured planner needs a key and one is missing,
+the brain includes the usual `missing_key` message in
+`session.created.planner_key_error`. It never sends a key value. The Windows
+MSI client uses the bundled instant grammar to decide whether to stop before
+consent and capture. No request text goes into the handshake. An absent hint
+is also valid for older peers, and the brain still checks at task start.
+
 ## Saved routines
 
 A client that owns local routines advertises `routines` in `session.create`.

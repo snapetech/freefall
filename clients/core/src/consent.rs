@@ -135,6 +135,15 @@ impl Gate {
         output_sharing(&self.sharing, output);
         Ok(())
     }
+
+    /// Whether `check` puts the question to the user: not with `--yes`, and
+    /// not when every name in `recipients` was accepted on an earlier run.
+    pub fn will_ask(&self, recipients: &[String]) -> bool {
+        !self.yes
+            && !self
+                .accepted()
+                .is_some_and(|a| recipients.iter().all(|r| a.contains(r)))
+    }
 }
 
 fn output_sharing(sharing: &Option<String>, output: &mut dyn FnMut(String)) {
@@ -325,6 +334,34 @@ mod tests {
             out,
             ["consent: accepted for OpenAI", "Freefall is sharing your full screen"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn will_ask_says_exactly_when_check_asks() {
+        let d = dir("will-ask");
+        let path = d.join(FILE);
+        // Each step: --yes, recipients, and whether the question is put.
+        for (yes, recipients, asks) in [
+            (false, &["Anthropic"][..], true),
+            (true, &["Anthropic"][..], false),
+            (false, &["Anthropic"][..], false),
+            (false, &["Anthropic", "OpenAI"][..], true),
+            (false, &["OpenAI"][..], false),
+            (false, &[][..], false),
+        ] {
+            let (mut g, asked) = gate(&path, yes, &[Some("")]);
+            assert_eq!(g.will_ask(&names(recipients)), asks, "{yes} {recipients:?}");
+            g.check(&names(recipients), &mut |_| {}).unwrap();
+            assert_eq!(!asked.borrow().is_empty(), asks, "{yes} {recipients:?}");
+        }
+        // An unreadable file is no yes, and without a home nothing is kept.
+        std::fs::write(&path, b"{not json").unwrap();
+        let (g, _) = gate(&path, false, &[]);
+        assert!(g.will_ask(&names(&["OpenAI"])));
+        let g = Gate::new(None, false, Box::new(|_: &str| None));
+        assert!(g.will_ask(&[]));
+        assert!(!Gate::new(None, true, Box::new(|_: &str| None)).will_ask(&[]));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass, field
 
 from ..commands import Command
-from .keys import KEY_CODES, MODIFIERS, flags_for
+from .keys import KEY_CODES, MODIFIERS, flags_for, normalize_key
 from .mapping import Mapping
 
 
@@ -43,7 +43,8 @@ class OSEvent:
                 code = f"0x{vk:02x}" if vk is not None else "none"
                 return f"{self.kind}({self.key}={code})"
             fl = f" flags=0x{self.flags:x}" if self.flags else ""
-            return f"{self.kind}({self.key}=0x{self.keycode:02x}){fl}"
+            code = f"0x{self.keycode:02x}" if self.keycode is not None else "none"
+            return f"{self.kind}({self.key}={code}){fl}"
         if self.kind == "scroll":
             return f"scroll({self.x:.1f},{self.y:.1f} dx={self.dx} dy={self.dy})"
         if self.kind == "unicode":
@@ -187,6 +188,15 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
     return []  # say, done, note, task, inspect: no OS input
 
 
+def sync_held(held: HeldState, names: list[str]) -> HeldState:
+    """Mirror a client's held report into held state: ``mouse_<button>`` names
+    land in ``button``, everything else in ``keys``."""
+    rest = [n for n in names if not n.startswith("mouse")]
+    held.keys = [n for n in (normalize_key(k) for k in rest) if n]
+    held.button = names[-1][len("mouse_") :] if names and names[-1].startswith("mouse_") else None
+    return held
+
+
 def release_all(held: HeldState) -> list[OSEvent]:
     evs = []
     if held.button:
@@ -194,5 +204,5 @@ def release_all(held: HeldState) -> list[OSEvent]:
         held.button = None
     while held.keys:
         k = held.keys.pop()
-        evs.append(OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=held.flags))
+        evs.append(OSEvent("key_up", keycode=KEY_CODES.get(k), key=k, flags=held.flags))
     return evs

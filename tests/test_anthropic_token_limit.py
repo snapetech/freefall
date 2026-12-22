@@ -14,8 +14,8 @@ from test_brain import make as make_brain
 @pytest.mark.parametrize(
     "chunks,reason,status",
     [
-        (["click 40 ", "5"], "max_tokens", "error"),
-        (["do", "ne"], "max_tokens", "error"),
+        (["click 40 ", "5"], "max_tokens", "max_turns"),
+        (["do", "ne"], "max_tokens", "max_turns"),
         (["do", "ne"], "end_turn", "done"),
     ],
 )
@@ -42,14 +42,13 @@ def test_anthropic_final_planner_line(monkeypatch, chunks, reason, status):
             return await brain.run("test")
 
     result = asyncio.run(run())
-    assert len(requests) == 1
+    assert len(requests) == (brain.cfg.max_turns if status == "max_turns" else 1)
     assert result.status == status
     assert brain.provider.timing.output_tokens == 32
     assert backend.posted == []
-    if status == "error":
-        assert "max_tokens" in result.error
+    if status == "max_turns":
         assert result.timings == []
-        assert brain.provider.timing.done_at is None
+        assert brain.provider.timing.done_at is not None
     else:
         assert [t.command for t in result.timings] == ["done"]
         assert brain.provider.timing.done_at is not None

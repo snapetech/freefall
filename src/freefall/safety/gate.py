@@ -1813,6 +1813,7 @@ def normalize_for_deny(text: str) -> str:
     # Once any existing reading is already denied, extra readings cannot
     # change the gate's verdict and would only create Rust parity churn.
     if not any(DENY_TEXT.search(r) for r in done):
+
         def keep_if_denied(reading: str) -> None:
             if DENY_TEXT.search(reading):
                 extra.append(reading)
@@ -1865,10 +1866,20 @@ TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", 
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
 # Browser address bars, by their exact identifier or exact accessible name,
 # never by a word in a label ("Email address" and "Search notes" are form
-# fields): Safari's and Firefox's identifiers, the Chromium browsers' name,
-# and Firefox's placeholder. Compared lowercase.
+# fields): Safari's and Firefox's identifiers, the Chromium browsers' name
+# in English and in the French and German and Spanish interfaces Chromium
+# ships, and Firefox's placeholder. Compared lowercase with a straight
+# apostrophe, since a client may report the French name with a curly one.
 ADDRESS_BAR_IDS = frozenset({"web_browser_address_and_search_field", "urlbar-input"})
-ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address"})
+ADDRESS_BAR_NAMES = frozenset(
+    {
+        "address and search bar",
+        "search or enter address",
+        "barre d'adresse et de recherche",
+        "adress- und suchleiste",
+        "barra de direcciones y de búsqueda",
+    }
+)
 
 
 def presses_return(cmd: Command) -> bool:
@@ -1893,7 +1904,7 @@ def search_or_address_field(el: dict) -> bool:
     ident = el.get("id")
     if isinstance(ident, str) and ident.strip().lower() in ADDRESS_BAR_IDS:
         return True
-    return any(n.lower() in ADDRESS_BAR_NAMES for n in element_names(el))
+    return any(n.lower().replace("\u2019", "'") in ADDRESS_BAR_NAMES for n in element_names(el))
 
 
 # Document and editor apps (macOS bundle ids, lowercase), where Return in a
@@ -2769,4 +2780,5 @@ async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
             answer = await asyncio.to_thread(ask_line, prompt)
     except Exception:
         return False
-    return answer.strip().lower() in {"y", "yes"}
+    # Dictation apps end what they type with one full stop: "Yes."
+    return re.fullmatch(r"y(es)?[.!]?", answer.strip(), re.IGNORECASE) is not None

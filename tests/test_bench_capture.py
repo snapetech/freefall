@@ -32,4 +32,4 @@ def test_capture_bench_rejects_empty_samples_before_accessing_a_display(monkeypa
     monkeypatch.setattr(displays, "pick_display", unexpected_display)
 
     assert cli.main(["bench", "capture", "-n", count]) == 2
-    assert "-n must be positive" in capsys.readouterr().err
+    assert "-n must be at least 1" in capsys.readouterr().err

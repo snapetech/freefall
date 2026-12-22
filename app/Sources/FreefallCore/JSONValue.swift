@@ -76,7 +76,11 @@ extension JSONValue {
 
     /// Decode a JSONValue into a Decodable type.
     public func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        let data = try JSONEncoder().encode(self)
+        // This JSON is only read back here. Avoid escaping every slash in
+        // a copy command's Base64 picture, then unescaping it on the main queue.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let data = try encoder.encode(self)
         return try JSONDecoder().decode(type, from: data)
     }
 }

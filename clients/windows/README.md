@@ -27,6 +27,13 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
+With the MSI client and a matching brain, a request that needs a missing
+planner API key stops before the screen-sharing prompt or the first capture.
+The error names the environment variable to set. Restart the brain after
+setting it. Instant commands such as `scroll down` still work without that
+key and follow the usual consent rules. Older brains and standalone clients
+without the bundled Python keep the task-time check.
+
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
@@ -52,10 +59,15 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
-| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
+| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
+
+Background mode refuses explicit focus requests and disables UI Automation's
+automatic focus before pattern actions. If the client cannot disable it,
+background initialization fails. A control can still take focus itself,
+for example when a native Win32 button handles a click.
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
@@ -136,6 +148,13 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   line each. `--fake` never starts one (it is the Start menu entry's check),
   and a client outside an install adds how to start a brain to "cannot reach
   the brain".
+
+  When starting a brain by hand, pass its printed WebSocket URL to
+  `--brain`. For example, to check an IPv6 loopback connection on a free
+  port, run `freefall-brain.cmd --host ::1 --port 8799` (from source,
+  `freefall serve --host ::1 --port 8799`). In a second terminal run
+  `freefall-windows --fake --brain ws://[::1]:8799/v1/session`. The brackets
+  belong only in the URL. Passing just `--port` leaves the brain on IPv4.
 
 - **The brain proves it is ours.** A brain the client or the Start menu entry
   starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the

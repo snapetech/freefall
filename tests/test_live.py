@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import math
+import sys
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
@@ -60,6 +61,33 @@ def test_match_ax_targets_and_ordinals():
     assert get("the second result in the list") == "result-2"
     assert get("last result") == "result-3"
     assert get("send button") is None
+
+
+def test_match_ax_avoids_reverse_prefix_url_bar_and_uses_spatial_hints():
+    wiki = [
+        dict(
+            id="url-bar",
+            role="AXTextField",
+            title="Address and search bar",
+            value="en.wikipedia.org/wiki/Reno,_Nevada",
+            x=150,
+            y=55,
+            w=600,
+            h=24,
+        ),
+        dict(id="mouse-link", role="AXLink", title='Engelbart\'s first "mouse"', x=110, y=260, w=120, h=20),
+        dict(id="left-handed-link", role="AXLink", title="Left-handed use", x=110, y=280, w=120, h=20),
+        dict(id="top-link", role="AXLink", title="(Top)", x=110, y=170, w=60, h=20),
+        dict(id="mousepads-body", role="AXLink", title="Mousepads", x=520, y=420, w=90, h=20),
+        dict(id="mousepads-sidebar", role="AXLink", title="Mousepads", x=110, y=589, w=90, h=20),
+        dict(id="reno-link", role="AXLink", title="Reno, Nevada", x=420, y=480, w=110, h=20),
+    ]
+    get = lambda t: (match_ax(t, wiki) or ({},))[0].get("id")  # noqa: E731
+    assert get("Mousepads") in ("mousepads-body", "mousepads-sidebar")
+    assert get("Mousepads") != "mouse-link"
+    assert get("Mousepads link in left sidebar") == "mousepads-sidebar"
+    assert get("Reno, Nevada") == "reno-link"
+    assert get("(Top)") == "top-link"
 
 
 @pytest.mark.parametrize("target, element", [("Close button", FIXTURE[2]), ("second result", FIXTURE[4])])
@@ -181,6 +209,16 @@ def test_live_uses_system_socks_proxy(backend, monkeypatch):
     assert dial.await_args.args == ("live.invalid", 443)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason='open "Name" is the Mac app verb')
+def test_live_prompt_opens_apps_with_open_not_spotlight():
+    from freefall.commands import Command, parse_line
+    from freefall.live.agent import LIVE_PROMPT
+
+    assert 'open "Name"' in LIVE_PROMPT
+    assert "Never cmd+space (Spotlight) or cmd+tab" in LIVE_PROMPT
+    assert isinstance(parse_line('open "Calculator"'), Command)
+
+
 @pytest.mark.parametrize("site", ["gemini-live", "openai-live", "openai-realtime-planner"])
 @pytest.mark.parametrize("base_url", ["https://127.0.0.1:9/v1", "https://localhost:9/v1", "https://[::1]:9/v1"])
 def test_loopback_base_url_never_goes_through_the_proxy(site, base_url, monkeypatch):
@@ -219,6 +257,64 @@ def test_openai_session_update_has_tools_and_vad():
     assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task", "draw"}
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
+
+
+def test_openai_late_transcription_does_not_replace_the_current_caption():
+    async def run():
+        backend = OpenAIRealtimeBackend(api_key="k")
+        session = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(session, backend, None, None)
+        tx = "conversation.item.input_audio_transcription."
+        messages = [
+            dict(type="input_audio_buffer.speech_started", item_id="a"),
+            dict(type="input_audio_buffer.speech_stopped", item_id="a"),
+            dict(type="input_audio_buffer.speech_started", item_id="b"),
+            dict(type="input_audio_buffer.speech_stopped", item_id="b"),
+            dict(type=tx + "delta", item_id="b", delta="New "),
+            dict(type=tx + "delta", item_id="a", delta="Old"),
+            dict(type=tx + "delta", item_id="b", delta="request"),
+            dict(type=tx + "completed", item_id="b", transcript="New request."),
+            dict(type=tx + "completed", item_id="a", transcript="Old."),
+            dict(type="response.done", response=dict(status="completed")),
+        ]
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        try:
+            async for event in backend.events():
+                if event.kind == "turn_complete":
+                    break
+                await agent._on_event(event)
+            return [json.loads(c.args[0]) for c in session.ws.send.await_args_list]
+        finally:
+            await session.close()
+
+    frames = asyncio.run(run())
+    captions = [f["data"] for f in frames if f["type"] == "live.transcript"]
+    assert [(c["text"], c["final"]) for c in captions] == [
+        ("New ", False),
+        ("New request", False),
+        ("New request.", True),
+    ]
+
+
+def test_openai_late_transcription_only_drops_known_older_items():
+    async def run():
+        backend = OpenAIRealtimeBackend(api_key="k")
+        tx = "conversation.item.input_audio_transcription.completed"
+        messages = [
+            dict(type="input_audio_buffer.committed", item_id="a"),
+            dict(type="input_audio_buffer.committed", item_id="b"),
+            dict(type=tx, item_id="a", transcript="Old"),
+            dict(type=tx, item_id="b", transcript="New"),
+            dict(type=tx, item_id="c", transcript="Unannounced"),
+            dict(type=tx, transcript="No ID"),
+        ]
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        events = backend.events()
+        assert [await anext(events) for _ in range(3)] == [
+            LiveEvent("transcript_in", text=text, final=True) for text in ("New", "Unannounced", "No ID")
+        ]
+
+    asyncio.run(run())
 
 
 def test_openai_dispatches_only_completed_function_calls():
@@ -437,6 +533,40 @@ def test_provider_disconnect_releases_live_session_for_restart():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("worker", ["audio", "events"])
+def test_live_worker_failure_closes_session_and_allows_restart(monkeypatch, worker):
+    from freefall.live.fake import FakeLiveBackend
+
+    async def failed_events(self):
+        for event in ():
+            yield event
+        raise OSError("socket closed before the next event")
+
+    async def run():
+        s, _ = local_session()
+        s.emit = AsyncMock()
+        with monkeypatch.context() as patch:
+            if worker == "events":
+                patch.setattr(FakeLiveBackend, "events", failed_events)
+            await s.live_start()
+            old = s.live
+            if worker == "audio":
+                old.backend.send_audio = AsyncMock(side_effect=OSError("socket closed during send"))
+                old.feed_audio(b"\x00\x00")
+            await asyncio.wait_for(old.loops[0 if worker == "events" else 2], 2)
+        try:
+            assert s.live is None
+            assert all(task.done() for task in old.loops)
+            assert s.emit.await_args.kwargs["error"] == "live session closed"
+            assert any(worker in error and "OSError" in error for error in old.metrics.errors)
+            await s.live_start()
+            assert s.live is not None and s.live is not old
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("text", ["draft notes", "scroll down"])
 @pytest.mark.parametrize("disconnect", [False, True])
 def test_live_close_finishes_cancelled_delegate(monkeypatch, text, disconnect):
@@ -576,18 +706,21 @@ def test_act_rejects_raw_coordinates_and_unknown_refs():
         await s.live_start()
         a = s.live
         raw = await a.tool_act(["click 100 100"])
+        at_coord = await a.tool_act(["click @45,248"])
         ref = await a.tool_act(["click @t9"])
         found = await a.tool_find("Search button")
         by_ref = await a.tool_act([f"click @{found['ref']}"])
         near = await a.tool_act(["click 1200 567"])  # within 16 px of a find result
         await s.live_stop()
-        return raw, ref, found, by_ref, near
+        return raw, at_coord, ref, found, by_ref, near
 
-    raw, ref, found, by_ref, near = asyncio.run(run())
-    assert not raw["ok"] and "raw coordinates" in raw["error"]
+    raw, at_coord, ref, found, by_ref, near = asyncio.run(run())
+    assert not raw["ok"] and "raw coordinates" in raw["error"] and 'open "App Name"' in raw["error"]
+    assert not at_coord["ok"] and "not a command" in at_coord["error"] and 'open "App Name"' in at_coord["error"]
     assert not ref["ok"] and "unknown ref" in ref["error"]
     assert found["found"] and found["via"] == "ax"
-    assert by_ref["ok"] and near["ok"]
+    assert by_ref["ok"] and by_ref["targets"] and "Search" in by_ref["targets"][0]
+    assert near["ok"]
 
 
 def test_draw_tool_draws_at_found_targets_and_never_acts():
@@ -1475,29 +1608,40 @@ def test_live_agent_cancels_inflight_tool_on_tool_cancel():
     asyncio.run(run())
 
 
-def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("spec", "key_account"),
+    [
+        ("gemini-live:gemini-live-1", "GEMINI_API_KEY"),
+        ("gemini-duplex:gemini-live-duplex-1", "GEMINI_API_KEY"),
+        ("openai-realtime:gpt-realtime-2.1", "OPENAI_API_KEY"),
+    ],
+)
+def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys, spec, key_account):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
     async def run():
         s, _ = local_session()
         s.owner = True  # the app that started the brain names the user's Live choice
         s.emit = AsyncMock()
         try:
-            spec = "gemini-live:gemini-4-live"
             await s.receive(json.dumps({"type": "live.start", "data": {"provider": spec}}))
             assert s.live is None
             event = s.emit.await_args
             assert event.args == ("live.state",) and event.kwargs["on"] is False
             assert event.kwargs["provider"] == spec
-            assert "GEMINI_API_KEY" in event.kwargs["error"]
+            assert "Settings > Models > API keys" in event.kwargs["error"]
+            assert key_account in event.kwargs["error"]
             await s.receive(json.dumps({"type": "live.start", "data": {}}))
             assert s.live is not None
         finally:
             await s.close()
 
     asyncio.run(run())
-    assert "GEMINI_API_KEY" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert key_account in err
+    assert err.count("Live startup failed (") == 1
 
 
 def test_live_connection_failure_closes_backend_and_redacts_error(monkeypatch, capsys):

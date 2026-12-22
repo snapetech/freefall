@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 import httpx
 
-from ._http import _safe_error_text
+from ._http import _http_error_text, _safe_error_text
 from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
 
 
@@ -63,24 +63,41 @@ class OpenAIResponses:
                 if not response.is_success:
                     # The body says why (invalid_api_key, model_not_found,
                     # rate_limit_exceeded); keys are scrubbed from it.
-                    reason = _safe_error_text(await response.aread(), limit=200)
+                    reason = await _http_error_text(response, limit=200)
                     raise ProviderError(
                         f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""),
                         status=response.status_code,
                         retry_after=parse_retry_after(response.headers.get("retry-after")),
                     )
                 saw_event = False
+                pending: str | None = None
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
+                    if not data:
+                        # A `data:` line with no value is a keep-alive, not a
+                        # broken reply: providers/_http.py skips it the same way.
+                        continue
                     if data == "[DONE]":
                         self.timing.mark_done()
                         return
+                    if pending is not None:
+                        # The SSE spec joins an event's `data:` lines with
+                        # newlines, so a server may wrap one JSON object over
+                        # several lines.
+                        data = f"{pending}\n{data}"
                     try:
                         event = json.loads(data)
-                    except json.JSONDecodeError:
+                    except json.JSONDecodeError as exc:
+                        # Only an incomplete final line can continue on the
+                        # next `data:` line (providers/_http.py does the same);
+                        # a reply that is broken mid-object fails fast.
+                        if exc.pos == len(data):
+                            pending = data
+                            continue
                         raise ProviderError(f"{host} sent a reply that is not valid JSON") from None
+                    pending = None
                     saw_event = True
                     kind = event.get("type") if isinstance(event, dict) else None
                     if kind == "response.output_text.delta":

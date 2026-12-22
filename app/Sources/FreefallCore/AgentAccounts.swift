@@ -266,9 +266,11 @@ public enum AgentAccounts {
         return cli.classify(exitCode: r.exitCode, output: r.output)
     }
 
-    /// Every CLI at once; returns when all answered or ran out of time.
+    /// Return all statuses. Notify callers on each worker as its CLI finishes,
+    /// outside the lock, so one slow tool need not delay the other results.
     public static func detect(_ clis: [AgentCLI] = AgentCLI.allCases, env: [String: String], home: String,
                               nvmBins: [String] = [], timeout: TimeInterval = timeout,
+                              onResult: (@Sendable (AgentCLI, AgentAccount) -> Void)? = nil,
                               isTrusted: @escaping @Sendable (String) -> Bool = { ChatGPTPlan.trustedExecutable($0) })
         -> [AgentCLI: AgentAccount] {
         let lock = NSLock()
@@ -282,6 +284,7 @@ public enum AgentAccounts {
                 lock.lock()
                 out[cli] = r
                 lock.unlock()
+                onResult?(cli, r)
                 group.leave()
             }
         }

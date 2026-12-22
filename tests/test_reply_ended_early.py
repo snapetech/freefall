@@ -225,9 +225,7 @@ def test_a_reply_that_failed_for_a_technical_reason_may_be_resent(mock, monkeypa
 
 @pytest.mark.parametrize("reason", ["", False])
 def test_empty_or_invalid_finish_reason_does_not_finish_a_reply(mock, monkeypatch, reason):
-    _, backend, logged, told = run(
-        mock, monkeypatch, "openrouter:some/model", TEXT, ended_early=False, reason=reason
-    )
+    _, backend, logged, told = run(mock, monkeypatch, "openrouter:some/model", TEXT, ended_early=False, reason=reason)
     assert _clicks(backend) == 1
     assert ("reply_ended_early", {"turn": 1, "raw": "click 640 3"}) in logged
     assert "Do not write that line again" in told[1]

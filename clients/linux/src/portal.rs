@@ -6,8 +6,14 @@
 //!   The user picks the source in the compositor's dialog.
 //! - RemoteDesktop (drive mode): keyboard and pointer, in the same session
 //!   as the screencast so absolute pointer positions map to the stream.
+//! - Grants persist: a full-screen ScreenCast session (and a RemoteDesktop
+//!   session, only with `--remember-drive`) asks the portal to keep the grant
+//!   until the user revokes it, and the next run passes the restore token it
+//!   got, so the dialog shows once. A Private mode window pick is never kept:
+//!   each run's window is a fresh pick. `--forget-grants` deletes the tokens.
 //! - GlobalShortcuts: the stop shortcut (see `monitor`).
 
+use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -28,8 +34,116 @@ pub const CURSOR_EMBEDDED: u32 = 2;
 /// How long a started stream may take to deliver its first frame.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `persist_mode`: keep the grant until the user revokes it.
+pub const PERSIST_UNTIL_REVOKED: u32 = 2;
+
+/// One value of an `a{sv}` options dict, as plain data so it is tested on
+/// any OS (`portal_dbus` turns it into D-Bus values).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opt {
+    U32(u32),
+    Bool(bool),
+    Str(String),
+}
+
+pub type Opts = Vec<(&'static str, Opt)>;
+
+/// A grant the portal can keep with a restore token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    /// A full-screen ScreenCast session.
+    ScreenCast,
+    /// A RemoteDesktop session (drive mode), with its screencast.
+    RemoteDesktop,
+}
+
+impl Grant {
+    /// The interface version that first takes `persist_mode`.
+    fn min_version(self) -> u32 {
+        match self {
+            Grant::ScreenCast => 4,
+            Grant::RemoteDesktop => 2,
+        }
+    }
+
+    /// Where the grant's restore token is kept, under the state directory.
+    pub fn token_file(self) -> &'static str {
+        match self {
+            Grant::ScreenCast => "portal-screencast-token",
+            Grant::RemoteDesktop => "portal-remote-desktop-token",
+        }
+    }
+
+    /// Whether to ask the portal to keep this grant: never for a Private
+    /// mode window pick, only where the interface version takes it, and a
+    /// Drive mode (RemoteDesktop) grant only when the user opted in with
+    /// `--remember-drive`: without it Drive mode asks every time.
+    pub fn persists(self, version: u32, private: bool, remember_drive: bool) -> bool {
+        !private && version >= self.min_version() && (self == Grant::ScreenCast || remember_drive)
+    }
+}
+
+/// The `persist_mode` and `restore_token` options for a grant (empty when
+/// it does not persist). They go into SelectSources for a ScreenCast
+/// session and into SelectDevices for a RemoteDesktop one: a RemoteDesktop
+/// session's SelectSources must not carry them.
+pub fn persist_options(grant: Grant, version: u32, private: bool, remember_drive: bool, restore: Option<&str>) -> Opts {
+    if !grant.persists(version, private, remember_drive) {
+        return Vec::new();
+    }
+    let mut o = vec![("persist_mode", Opt::U32(PERSIST_UNTIL_REVOKED))];
+    if let Some(t) = restore.map(str::trim).filter(|t| !t.is_empty()) {
+        o.push(("restore_token", Opt::Str(t.to_string())));
+    }
+    o
+}
+
+/// SelectSources options: one source of the mode's type, the cursor drawn
+/// into the frames when `cursor` is set, and the grant's persist options.
+pub fn select_sources_options(handle_token: &str, private: bool, cursor: bool, persist: Opts) -> Opts {
+    let mut o = vec![
+        ("handle_token", Opt::Str(handle_token.to_string())),
+        ("types", Opt::U32(source_type(private))),
+        ("multiple", Opt::Bool(false)),
+    ];
+    if cursor {
+        o.push(("cursor_mode", Opt::U32(CURSOR_EMBEDDED)));
+    }
+    o.extend(persist);
+    o
+}
+
+/// SelectDevices options: keyboard and pointer, and the grant's persist options.
+pub fn select_devices_options(handle_token: &str, persist: Opts) -> Opts {
+    let mut o = vec![
+        ("handle_token", Opt::Str(handle_token.to_string())),
+        ("types", Opt::U32(DEVICE_KEYBOARD | DEVICE_POINTER)),
+    ];
+    o.extend(persist);
+    o
+}
+
+/// The restore token file of a grant: `$XDG_STATE_HOME/freefall/`, or
+/// `~/.local/state/freefall/` when XDG_STATE_HOME is unset or not absolute.
+pub fn token_path(grant: Grant, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let base = match env("XDG_STATE_HOME").filter(|v| v.starts_with('/')) {
+        Some(state) => PathBuf::from(state),
+        None => PathBuf::from(env("HOME").filter(|h| h.starts_with('/'))?).join(".local/state"),
+    };
+    Some(base.join("freefall").join(grant.token_file()))
+}
+
 pub fn source_type(private: bool) -> u32 {
     if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
+}
+
+/// Embedded cursor mode when the ScreenCast portal advertises it in
+/// `AvailableCursorModes`, otherwise `None` (omit `cursor_mode` instead of
+/// letting `SelectSources` fail and close the session).
+pub fn cursor_mode(available_modes: Option<u32>) -> Option<u32> {
+    available_modes
+        .filter(|m| m & CURSOR_EMBEDDED != 0)
+        .map(|_| CURSOR_EMBEDDED)
 }
 
 /// The Request object a portal call will answer on: the sender's unique
@@ -395,6 +509,9 @@ mod tests {
         assert!(response(1).unwrap_err().contains("cancelled"));
         assert!(response(2).is_err());
         assert_eq!(source_type(true), SOURCE_WINDOW);
+        assert_eq!(cursor_mode(Some(3)), Some(CURSOR_EMBEDDED));
+        assert_eq!(cursor_mode(Some(1)), None);
+        assert_eq!(cursor_mode(None), None);
         let monitor = Stream {
             node: 40,
             position: Some([1920, 0]),
@@ -444,5 +561,77 @@ mod tests {
                 on_screen: true
             }]
         );
+    }
+
+    fn get<'a>(o: &'a Opts, k: &str) -> Option<&'a Opt> {
+        o.iter().find(|(n, _)| *n == k).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn builds_option_dicts_and_persists_only_whole_screen_grants() {
+        let sc = |private, version, restore| persist_options(Grant::ScreenCast, version, private, false, restore);
+        // Full screen on ScreenCast v4+: kept until revoked, restored with the token.
+        let full = select_sources_options("t1", false, true, sc(false, 5, Some("tok")));
+        assert_eq!(get(&full, "types"), Some(&Opt::U32(SOURCE_MONITOR)));
+        assert_eq!(get(&full, "multiple"), Some(&Opt::Bool(false)));
+        assert_eq!(get(&full, "cursor_mode"), Some(&Opt::U32(CURSOR_EMBEDDED)));
+        assert_eq!(get(&full, "persist_mode"), Some(&Opt::U32(PERSIST_UNTIL_REVOKED)));
+        assert_eq!(get(&full, "restore_token"), Some(&Opt::Str("tok".into())));
+        // No token yet, or an empty one: persisted, nothing to restore.
+        let first = select_sources_options("t2", false, false, sc(false, 4, Some(" ")));
+        assert_eq!(get(&first, "persist_mode"), Some(&Opt::U32(PERSIST_UNTIL_REVOKED)));
+        assert_eq!(get(&first, "restore_token"), None);
+        assert_eq!(get(&first, "cursor_mode"), None);
+        // Private mode: a window, never persisted or restored.
+        let private = select_sources_options("t3", true, true, sc(true, 5, Some("tok")));
+        assert_eq!(get(&private, "types"), Some(&Opt::U32(SOURCE_WINDOW)));
+        assert_eq!(get(&private, "persist_mode"), None);
+        assert_eq!(get(&private, "restore_token"), None);
+        // ScreenCast before v4 has no persist_mode.
+        assert!(sc(false, 3, Some("tok")).is_empty());
+        // RemoteDesktop (Drive mode): never kept unless the user opted in.
+        assert!(persist_options(Grant::RemoteDesktop, 2, false, false, Some("r")).is_empty());
+        let asks = select_devices_options("t5", persist_options(Grant::RemoteDesktop, 2, false, false, Some("r")));
+        assert_eq!(get(&asks, "persist_mode"), None);
+        assert_eq!(get(&asks, "restore_token"), None);
+        // Opted in: v2+ persists in SelectDevices.
+        let rd = select_devices_options("t4", persist_options(Grant::RemoteDesktop, 2, false, true, Some("r")));
+        assert_eq!(get(&rd, "types"), Some(&Opt::U32(DEVICE_KEYBOARD | DEVICE_POINTER)));
+        assert_eq!(get(&rd, "persist_mode"), Some(&Opt::U32(PERSIST_UNTIL_REVOKED)));
+        assert_eq!(get(&rd, "restore_token"), Some(&Opt::Str("r".into())));
+        assert!(persist_options(Grant::RemoteDesktop, 1, false, true, Some("r")).is_empty());
+        assert!(persist_options(Grant::RemoteDesktop, 2, true, true, Some("r")).is_empty());
+        // Private mode is never kept, opted in or not.
+        assert!(!Grant::ScreenCast.persists(5, true, true));
+        assert!(!Grant::RemoteDesktop.persists(5, true, true));
+        // The full-screen ScreenCast grant does not need the opt-in.
+        assert!(Grant::ScreenCast.persists(4, false, false));
+    }
+
+    #[test]
+    fn keeps_tokens_under_the_state_directory() {
+        let env = |state: Option<&'static str>| {
+            move |k: &str| match k {
+                "XDG_STATE_HOME" => state.map(str::to_string),
+                "HOME" => Some("/home/u".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            token_path(Grant::ScreenCast, &env(Some("/s"))),
+            Some(PathBuf::from("/s/freefall/portal-screencast-token"))
+        );
+        assert_eq!(
+            token_path(Grant::RemoteDesktop, &env(None)),
+            Some(PathBuf::from(
+                "/home/u/.local/state/freefall/portal-remote-desktop-token"
+            ))
+        );
+        assert_eq!(
+            token_path(Grant::ScreenCast, &env(Some("rel"))),
+            Some(PathBuf::from("/home/u/.local/state/freefall/portal-screencast-token")),
+            "a relative XDG_STATE_HOME is ignored"
+        );
+        assert_eq!(token_path(Grant::ScreenCast, &|_: &str| None), None);
     }
 }

@@ -241,24 +241,37 @@ extension AppState {
     /// each with its own deadline. Only categories are kept; no credential
     /// file of any of them is opened. Codex's answer also updates the ChatGPT plan state.
     func checkAgentAccounts() {
-        let env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let id = beginAgentAccountCheck()
+        let report: @Sendable (AgentCLI, AgentAccount) -> Void = { [weak self] cli, account in
+            DispatchQueue.main.async { [weak self] in self?.receiveAgentAccount(account, for: cli, check: id) }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let env = ProcessInfo.processInfo.environment
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
             let nvm = (try? FileManager.default.contentsOfDirectory(atPath: home + "/.nvm/versions/node"))?
                 .map { "\(home)/.nvm/versions/node/\($0)/bin" } ?? []
-            let found = AgentAccounts.detect(env: env, home: home, nvmBins: nvm)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.agentAccounts = found
-                switch found[.codex] {
-                case .signedIn?: self.chatgptSignIn = .chatgpt
-                case .apiKeyOnly?: self.chatgptSignIn = .apiKey
-                case .signedOut?: self.chatgptSignIn = .signedOut
-                case .missing?: self.chatgptSignIn = .missing
-                default: self.chatgptSignIn = .unknown
-                }
-            }
+            _ = AgentAccounts.detect(env: env, home: home, nvmBins: nvm, onResult: report)
+        }
+    }
+
+    func beginAgentAccountCheck() -> UUID {
+        let id = UUID()
+        agentAccountCheckID = id
+        agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
+        return id
+    }
+
+    /// A new check or a completed sign-in supersedes the older probe.
+    func receiveAgentAccount(_ account: AgentAccount, for cli: AgentCLI, check id: UUID) {
+        guard id == agentAccountCheckID, agentAccounts[cli] == .checking else { return }
+        agentAccounts[cli] = account
+        guard cli == .codex else { return }
+        switch account {
+        case .signedIn: chatgptSignIn = .chatgpt
+        case .apiKeyOnly: chatgptSignIn = .apiKey
+        case .signedOut: chatgptSignIn = .signedOut
+        case .missing: chatgptSignIn = .missing
+        default: chatgptSignIn = .unknown
         }
     }
 

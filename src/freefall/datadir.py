@@ -100,16 +100,19 @@ def _notes_problem(path: Path) -> str:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
+    except UnicodeDecodeError:
+        return "is not valid UTF-8 (fix or delete it, or run: freefall notes clear)"
     except OSError as exc:
         return f"cannot be read ({exc.strerror or type(exc).__name__})"
-    if not text.strip():
-        return ""
     try:
         data = json.loads(text)
     except ValueError:
         return "is not valid JSON (fix or delete it, or run: freefall notes clear)"
     if not isinstance(data, dict) or not isinstance(data.get("apps"), dict):
         return "has no apps table (fix or delete it, or run: freefall notes clear)"
+    version = data.get("version", 1)
+    if type(version) is not int or version != 1:
+        return "has an unsupported version (use a compatible Freefall version, or run: freefall notes clear)"
     return ""
 
 
@@ -117,7 +120,8 @@ def _tasks_problem(path: Path) -> str:
     if not path.exists():
         return ""
     try:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        uri = path.absolute().as_uri()
+        db = sqlite3.connect(f"{uri}?mode=ro", uri=True)
     except sqlite3.Error as exc:
         return f"cannot be opened ({exc})"
     try:

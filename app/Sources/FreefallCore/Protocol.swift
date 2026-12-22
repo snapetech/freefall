@@ -481,6 +481,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
 
 public struct SessionCreated: Codable, Equatable, Sendable {
     public var routines: Bool? = nil
+    public var planner_key_error: String? = nil
     public var session: String
     public var brain: String?
     public var provider: String?

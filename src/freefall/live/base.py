@@ -11,7 +11,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Protocol, Sequence
 
+from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
+
+
+class MissingLiveKey(ProviderError):
+    """A missing credential shared by all fallback models for this provider."""
+
+    def __init__(self, provider: str, account: str):
+        super().__init__(f"no {provider} API key (set {account})")
+        self.account = account
+
 
 # $ per 1M tokens, from research/08-pricing.md (paid tier, 2026-12-14).
 # Keys: in_text, in_audio, in_image, out_text, out_audio.

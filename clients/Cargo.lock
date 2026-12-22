@@ -513,6 +513,7 @@ version = "0.3.0"
 dependencies = [
  "freefall-client-core",
  "jpeg-encoder",
+ "libc",
  "pipewire",
  "serde",
  "serde_json",

@@ -409,6 +409,29 @@ def test_cli_json_for_the_app(cli):
     assert code == 1 and json.loads(out)["error"] == "no notes for Courrier"
 
 
+@pytest.mark.parametrize("json_output", [False, True])
+def test_cli_reports_a_failed_note_save_without_losing_existing_notes(cli, monkeypatch, json_output):
+    import json
+
+    from freefall import app_notes
+
+    assert cli("add", "Mail", MAIL_NOTE)[0] == 0
+
+    def fail_replace(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(app_notes.os, "replace", fail_replace)
+    options = ("--json",) if json_output else ()
+    code, out, err = cli(*options, "add", "Mail", "Use short sentences")
+    if json_output:
+        response = json.loads(out)
+        assert code == 1 and response["ok"] is False
+        assert response["apps"] == {"Mail": [MAIL_NOTE]}
+        assert "No space left on device" in response["error"]
+    else:
+        assert code == 2 and "No space left on device" in err
+
+
 def test_a_working_folder_config_cannot_turn_notes_back_on(tmp_path, monkeypatch, capsys):
     import freefall.config as config
 

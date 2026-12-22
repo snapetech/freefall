@@ -178,10 +178,11 @@ def _receive(data, pointer_before=None):
 
         s.emit, s.start, s.stop = emit, start, stop
         s.request_pointer = pointer_before
-        await s.receive(json.dumps({"type": "input.text.append", "data": data}))
-        pointer = s.request_pointer
-        await s.close()
-        return pointer
+        try:
+            await s.receive(json.dumps({"type": "input.text.append", "data": data}))
+            return s.request_pointer
+        finally:
+            await s.close()
 
     pointer = asyncio.run(run())
     return started, stopped, events, pointer

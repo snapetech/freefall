@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Build Freefall-x86_64.AppImage: the Linux client plus the brain on a
+# Build Freefall-<arch>.AppImage: the Linux client plus the brain on a
 # standalone CPython, in one file. Builds only; never uploads or publishes.
 #
 #   clients/linux/packaging/build-appimage.sh [--no-pipewire]
 #
-# Linux x86_64 only. Needs: cargo (pinned toolchain), libpipewire-0.3-dev and
+# Native Linux x86_64 or aarch64. Needs: cargo (pinned toolchain), libpipewire-0.3-dev and
 # clang (unless --no-pipewire), curl, sha256sum, tar, file. Every download is
 # pinned and checked against its SHA-256 before use; the brain's Python
 # dependencies are the exact pins in pyproject.toml, wheels only.
 #
-# Output: .scratch/appimage/Freefall-x86_64.AppImage
+# Output: .scratch/appimage/Freefall-$(uname -m).AppImage
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -30,15 +30,31 @@ case "${1:-}" in
   *) usage >&2; exit 2 ;;
 esac
 
-if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
-  echo "build-appimage.sh runs on Linux x86_64 only" >&2
-  exit 2
-fi
+# All three downloads must match the host: the build runs Python and
+# appimagetool, and the runtime becomes the executable part of the image.
+arch=$(uname -m)
+case "$(uname -s)-$arch" in
+  Linux-x86_64)
+    python_sha=6774c7f49ee21c1723f7ac91961a5bf9f3ee3ae6e4d82ff58bd358958b546461
+    tool_sha=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+    runtime_sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+    ;;
+  Linux-aarch64)
+    python_sha=2e6b3576f96d5b8861e4c265ea6db3d19eb24027bbd6c22f044544989444b20b
+    tool_sha=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+    runtime_sha=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+    ;;
+  *)
+    echo "build-appimage.sh needs Linux x86_64 or aarch64" >&2
+    exit 2
+    ;;
+esac
+image="$OUT/Freefall-$arch.AppImage"
 
 # name|url|sha256
-PYTHON="cpython-3.12.16+20261124-x86_64-unknown-linux-gnu-install_only.tar.gz|https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-x86_64-unknown-linux-gnu-install_only.tar.gz|6774c7f49ee21c1723f7ac91961a5bf9f3ee3ae6e4d82ff58bd358958b546461"
-TOOL="appimagetool-1.9.1-x86_64.AppImage|https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage|ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
-RUNTIME="runtime-20251108-x86_64|https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64|2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+PYTHON="cpython-3.12.16+20261124-$arch-unknown-linux-gnu-install_only.tar.gz|https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-$arch-unknown-linux-gnu-install_only.tar.gz|$python_sha"
+TOOL="appimagetool-1.9.1-$arch.AppImage|https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage|$tool_sha"
+RUNTIME="runtime-20251108-$arch|https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch|$runtime_sha"
 
 fetch() { # spec -> prints the verified local path
   local name url sum
@@ -124,7 +140,7 @@ TOOL_PATH=$(fetch "$TOOL")
 RUNTIME_PATH=$(fetch "$RUNTIME")
 chmod +x "$TOOL_PATH"
 # --appimage-extract-and-run: no FUSE needed on build machines.
-ARCH=x86_64 "$TOOL_PATH" --appimage-extract-and-run --runtime-file "$RUNTIME_PATH" --no-appstream \
-  "$APPDIR" "$OUT/Freefall-x86_64.AppImage"
-sha256sum "$OUT/Freefall-x86_64.AppImage"
-echo "built $OUT/Freefall-x86_64.AppImage (not published)"
+ARCH="$arch" "$TOOL_PATH" --appimage-extract-and-run --runtime-file "$RUNTIME_PATH" --no-appstream \
+  "$APPDIR" "$image"
+sha256sum "$image"
+echo "built $image (not published)"

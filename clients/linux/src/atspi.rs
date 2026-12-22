@@ -180,8 +180,13 @@ pub trait Source {
 pub const MAX_NODES: usize = 3000;
 pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
-/// Actions tried in order for `press #N`.
-pub const PRESS_ACTIONS: [&str; 6] = ["click", "press", "activate", "toggle", "jump", "open"];
+/// Actions tried in order for `press #N`. Chromium, Electron and Firefox
+/// name the click of a checkable element (check box, radio button, switch,
+/// toggle button, checkable menu item, option or tree item) "check", or
+/// "uncheck" once it is checked, and give it no other press-like action.
+pub const PRESS_ACTIONS: [&str; 8] = [
+    "click", "press", "activate", "toggle", "jump", "open", "check", "uncheck",
+];
 
 /// Index of the first `preferred` action of an element with `count`
 /// actions, matched on each action's untranslated name (Action.GetName).
@@ -383,6 +388,26 @@ pub mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_checkable_element_is_pressed_by_check_or_uncheck() {
+        // Chromium lists "check" (or "uncheck" once checked) and
+        // "showContextMenu" on a check box; the context menu is never chosen.
+        let localized = vec![String::new(), String::new()];
+        for verb in ["check", "uncheck"] {
+            let names = ["showContextMenu", verb];
+            let untranslated = |i: i32| names.get(i as usize).map(|n| n.to_string());
+            assert_eq!(
+                press_action_index(2, &localized, untranslated, &PRESS_ACTIONS),
+                Some(1),
+                "{verb}"
+            );
+        }
+        // GTK's toggle still comes first on an element that lists both.
+        let names = ["check", "toggle"];
+        let untranslated = |i: i32| names.get(i as usize).map(|n| n.to_string());
+        assert_eq!(press_action_index(2, &localized, untranslated, &PRESS_ACTIONS), Some(1));
+    }
 
     #[test]
     fn a_press_is_found_whatever_the_desktop_language() {

@@ -29,6 +29,7 @@ from freefall.config import Config
 from freefall.decide import get_decider
 from freefall.decide.base import Answer, MalformedDecision, Question
 from freefall.decide.gemini_decision import DEFAULT_BASE_URL, MODEL, GeminiDecisions
+from freefall.decide.gemini_decisions import GeminiDecider
 from freefall.decide.jev import JevDecider
 from freefall.safety.gate import SafetyGate, Verdict
 from freefall.types import Frame
@@ -150,11 +151,15 @@ def test_google_api_key_fallback(monkeypatch):
 def test_registry_specs_and_key_vendor_aliases(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     d_default = get_decider("gemini", Config())
-    assert isinstance(d_default, GeminiDecisions)
-    assert (d_default.model, d_default.name, d_default.base_url) == (MODEL, f"gemini:{MODEL}", DEFAULT_BASE_URL)
+    assert isinstance(d_default, GeminiDecider)
+    assert (d_default.model, d_default.name, d_default.base_url) == (
+        MODEL,
+        f"gemini-decision:{MODEL}",
+        DEFAULT_BASE_URL,
+    )
 
     d_v1 = get_decider("gemini:gemini-decision-1", Config())
-    assert (d_v1.model, d_v1.name) == ("gemini-decision-1", "gemini:gemini-decision-1")
+    assert (d_v1.model, d_v1.name) == ("gemini-decision-1", "gemini-decision:gemini-decision-1")
 
     d_alias = get_decider("gemini-decision", Config())
     assert d_alias.model == MODEL

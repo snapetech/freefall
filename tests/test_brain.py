@@ -439,6 +439,21 @@ def test_scrolling_that_moves_the_screen_is_not_stuck():
     assert result.status == "max_turns" and result.turns == 5
 
 
+def test_reopening_the_already_open_app_is_stuck_even_when_the_screen_moves():
+    """A planner told only to open Safari kept writing open + wait: every
+    re-activation moved a caret or clock, so the ring counted a changed
+    frame and the repeat guard never fired. Re-opening the same app is not
+    progress, moved frame or not."""
+    brain, provider, backend, _ = _live('open "Safari"\nwait 1500\n', max_turns=6)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("Bitte öffne Safari auf meinem Mac"))
+    assert result.status == "stuck"
+    assert 'open "Safari"' in result.error
+    # The drive-mode note told the model after the first open not to repeat it.
+    assert "should now be in front" in provider.calls[1]["messages"][1].content
+    assert "Do not open it again" in provider.calls[1]["messages"][1].content
+
+
 def test_the_same_click_that_keeps_changing_the_screen_is_not_stuck():
     """A wizard's Next button sits in the same place on every page: clicking it
     again is progress as long as each click changes the screen."""

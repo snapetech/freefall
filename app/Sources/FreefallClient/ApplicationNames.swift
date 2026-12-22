@@ -1,9 +1,37 @@
+import AppKit
 import Foundation
 import FreefallCore
 
 /// Exact names published by the application, including those for locales
 /// other than the current user's. No substring or frontmost-app fallback.
 enum ApplicationNames {
+    /// The same name priority as Apps.find, but open must identify one bundle.
+    /// Several processes from one app are fine. A tie between different apps
+    /// must not resolve by enumeration order or fall through to a weaker match.
+    protocol Running {
+        var bundleIdentifier: String? { get }
+        var localizedName: String? { get }
+        var executableURL: URL? { get }
+        var bundleURL: URL? { get }
+    }
+
+    static func running<App: Running>(_ name: String, in apps: [App],
+                                      otherwise installed: () -> OpenTarget?) -> OpenTarget? {
+        let q = name.lowercased()
+        // A lone process without a bundle cannot decide this level. A tie still stops the search.
+        func keepLooking(_ hits: [App]) -> Bool {
+            hits.count <= 1 && hits.first?.bundleURL == nil
+        }
+        var hits = apps.filter { $0.bundleIdentifier?.lowercased() == q }
+        if keepLooking(hits) { hits = apps.filter { $0.localizedName?.lowercased() == q } }
+        if keepLooking(hits) { hits = apps.filter { $0.executableURL?.lastPathComponent.lowercased() == q } }
+        guard let first = hits.first else { return installed() }
+        let path = first.bundleURL?.path
+        guard hits.dropFirst().allSatisfy({ $0.bundleURL?.path == path }) else { return nil }
+        guard let path else { return hits.count == 1 ? installed() : nil }
+        return .app(path: path)
+    }
+
     /// How a name matched a bundle. `identity`: its filename, bundle
     /// identifier, or a name in its own Info.plist. `localized`: only a
     /// translated name from one of its InfoPlist.strings.
@@ -62,3 +90,5 @@ enum ApplicationNames {
         return .app(path: url.path)
     }
 }
+
+extension NSRunningApplication: ApplicationNames.Running {}

@@ -81,8 +81,8 @@ let expectedLabels: [OnboardingStep: [String]] = [
              "Configure manually", "Just looking? Use the Demo model", "Skip", "Continue"],
     .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Freefall sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "Back", "I understand"],
-    .permissions: ["Step 2 of 3: Permissions", "Let Freefall see, hear and act", "Accessibility: ", "Screen Recording: ",
-                   "Microphone: ", "Back", "Continue"],
+    .permissions: ["Step 2 of 3: Permissions", "Let Freefall see, hear and act", "\(ControlPermission.name()): ",
+                   "Screen Recording: ", "Microphone: ", "Back", "Continue"],
     .voice: ["Step 3 of 3: Voice", "Talk to it", "to talk, in any app", "Speech to text", "Download Parakeet v3",
              "Cloud speech to text", "Also speak replies", "Reply voice: On this Mac", "Reply voice: OpenAI",
              "Play a test reply", "Skip", "Continue"],
@@ -123,6 +123,31 @@ let expectedLabels: [OnboardingStep: [String]] = [
     let state = onboardingState()
     let entries = await spoken(.share, state)
     #expect(entries.contains { $0.label == state.disclosureText })
+}
+
+@MainActor
+@Test func aReadyAccountIsActionableBeforeOtherChecksFinish() async {
+    let state = onboardingState()
+    state.chatgptSignIn = .unchecked
+    let old = state.beginAgentAccountCheck()
+    let scan = state.beginAgentAccountCheck()
+    state.receiveAgentAccount(.signedIn, for: .codex, check: old)
+    #expect(state.agentAccounts[.codex] == .checking && state.chatgptSignIn == .unchecked)
+    state.receiveAgentAccount(.signedIn, for: .codex, check: scan)
+    #expect(state.agentAccounts[.claude] == .checking && state.chatgptSignIn == .chatgpt)
+    let labels = await spoken(.agent, state).map(\.label)
+    #expect(labels.contains("Use ChatGPT"))
+    #expect(labels.contains("Looking for agents signed in on this Mac"))
+    #expect(!labels.contains("No signed-in agent found on this Mac. Set one up below."))
+    state.receiveAgentAccount(.timedOut, for: .claude, check: scan)
+    state.receiveAgentAccount(.missing, for: .antigravity, check: scan)
+    #expect(AgentAccounts.signedIn(state.agentAccounts) == [.codex])
+
+    // A successful interactive sign-in has already replaced the checking status.
+    let refresh = state.beginAgentAccountCheck()
+    state.agentAccounts[.codex] = .signedIn
+    state.receiveAgentAccount(.signedOut, for: .codex, check: refresh)
+    #expect(state.chatgptSignIn == .chatgpt && state.agentAccounts[.codex] == .signedIn)
 }
 
 @MainActor

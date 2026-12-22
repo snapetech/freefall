@@ -17,8 +17,10 @@ Offline: a Session with a fake run, no app, model, capture or input.
 
 import asyncio
 import json
+import sys
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -93,6 +95,119 @@ def test_the_user_closing_an_asked_task_ends_needs_input(event):
         assert (await session.call("task_status", id=task.id))["outcome"] == expected
 
     with_session(body)
+
+
+@pytest.mark.parametrize("read", ["tasks", "local", "app", "app-during-completion"])
+def test_app_task_reads_do_not_cancel_a_local_dry_run(monkeypatch, read):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from freefall import mcp, server
+    from ws_test_server import socket_dir
+
+    async def run():
+        cfg = Config(provider="fake", decider="fake")
+        hub = Hub(cfg)
+        bridge = mcp.Bridge()
+        bridge.local = local = Session(cfg)
+        local.capture = Mock()  # never start screen capture
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def plan(_):
+            started.set()
+            await release.wait()
+            return RunResult("done", summary="draft ready", turns=1)
+
+        local.brain = Mock(return_value=SimpleNamespace(run=plan, cfg=SimpleNamespace(guide=False), said=[]))
+        app = Session(cfg, task_ids=hub.task_ids)
+        if read == "app-during-completion":
+            app_call = app.call
+
+            async def delayed_reply(op, **args):
+                release.set()
+                await local.job
+                return await app_call(op, **args)
+
+            app.call = delayed_reply
+        try:
+            with socket_dir() as tmp:
+                path = Path(tmp) / "control"
+                if sys.platform == "win32":
+                    control = await server._start_windows_control(hub, path)
+                else:
+                    control = await asyncio.start_unix_server(hub.control, str(path))
+                monkeypatch.setattr(mcp, "socket_path", lambda _port: path)
+                async with control, create_connected_server_and_client_session(mcp.build(bridge)) as client:
+                    result = await client.call_tool("freefall_run_task", {"text": "Prepare a draft"})
+                    assert not result.isError
+                    task_id = json.loads(result.content[0].text)["task_id"]
+                    await started.wait()
+                    hub.sessions.add(app)
+                    if read == "tasks":
+                        result = await client.call_tool("freefall_tasks", {})
+                        assert "Prepare a draft" in result.content[0].text
+                    else:
+                        key = task_id if read == "local" else app.tasks.add("app task").id
+                        result = await client.call_tool("freefall_task_status", {"id": key})
+                        assert not result.isError and json.loads(result.content[0].text)["task_id"] == key
+                    if read != "app-during-completion":
+                        assert not local.job.done()
+                        release.set()
+                    await local.job
+                    result = await client.call_tool("freefall_task_status", {"id": task_id})
+                    assert not result.isError and json.loads(result.content[0].text)["outcome"] == "completed"
+                    assert await bridge.call("tasks") == await app.call("tasks")
+                    assert bridge.local is None
+                    local.capture.stop.assert_called_once()
+        finally:
+            await bridge.close()
+            await app.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("op", ["tasks", "task_status"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_delayed_app_read_cannot_discard_a_newer_local_result(monkeypatch, op, existing):
+    from freefall import mcp
+
+    async def run():
+        bridge = mcp.Bridge()
+        local = Session(Config(provider="fake", decider="fake"))
+        if existing:
+            bridge.local = local
+
+        # Hold a successful reply from the old app while a local run starts
+        # and finishes, either in a new session or in the existing idle one.
+        waiting, release = asyncio.Event(), asyncio.Event()
+        value = [] if op == "tasks" else {"task_id": 42}
+
+        async def reply():
+            waiting.set()
+            await release.wait()
+            return json.dumps({"value": value}).encode()
+
+        reader = SimpleNamespace(readline=reply)
+        writer = Mock(drain=AsyncMock())
+        if sys.platform == "win32":
+            monkeypatch.setattr(bridge, "_open_windows", AsyncMock(return_value=(reader, writer, None)))
+        else:
+            monkeypatch.setattr(asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer)))
+
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(bridge.call(op, **({"id": 42} if op == "task_status" else {})))
+            await waiting.wait()
+            bridge.local = local
+            task = local.tasks.add("Prepare a draft", activate=True)
+            local.current = task.id
+            local.job = group.create_task(finish(local, task, "done", "draft ready"))
+            await local.job
+            release.set()
+        assert request.result() == value
+        assert bridge.local is local
+        assert (await bridge.call("task_status", id=task.id))["outcome"] == "completed"
+        await bridge.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
 
 
 def test_an_unknown_id_is_an_error_never_another_task():

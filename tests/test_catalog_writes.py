@@ -17,6 +17,27 @@ def refresh(cfg, model):
     return catalog.load("openrouter", cfg, refresh=True, transport=transport)
 
 
+def test_catalog_cache_keeps_default_and_custom_servers_separate(tmp_path, monkeypatch):
+    cfg = Config(data_dir=str(tmp_path))
+    refresh(cfg, "public")
+    monkeypatch.setenv("FREEFALL_OPENROUTER_BASE_URL", "https://custom.example/mirror-a/v1")
+    offline = httpx.MockTransport(lambda _: httpx.Response(503))
+    with pytest.raises(catalog.CatalogError, match="no cached copy"):
+        catalog.load("openrouter", cfg, transport=offline)
+    refresh(cfg, "mirror-a")
+
+    monkeypatch.setenv("FREEFALL_OPENROUTER_BASE_URL", "https://custom.example/mirror-b/v1")
+    refresh(cfg, "mirror-b")
+    assert [m.id for m in catalog.load("openrouter", cfg, transport=offline).models] == ["mirror-b"]
+
+    monkeypatch.setenv("FREEFALL_OPENROUTER_BASE_URL", "https://custom.example/mirror-a/v1/")
+    fallback = catalog.load("openrouter", cfg, refresh=True, transport=offline)
+    assert fallback.source.startswith("stale cache") and [m.id for m in fallback.models] == ["mirror-a"]
+
+    monkeypatch.delenv("FREEFALL_OPENROUTER_BASE_URL")
+    assert [m.id for m in catalog.load("openrouter", cfg, transport=offline).models] == ["public"]
+
+
 def test_overlapping_refreshes_publish_only_complete_files(tmp_path, monkeypatch):
     cfg = Config(data_dir=str(tmp_path))
     target = catalog.cache_path(cfg, "openrouter")

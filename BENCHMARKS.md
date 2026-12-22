@@ -122,7 +122,7 @@ The talk keys are released as the speech ends, so the endpoint column is the rel
 
 Brain, wire, planner loop, safety gate and a simulated app.
 
-`.venv/bin/python scripts/bench_speed.py --runs 20 --stt-ms 0 --ttft-ms 0 --decide-ms 0 --jitter 0 --endpoint release:0`: 20 runs per scenario, seed 1; speech to text 0 ms, model 0 ms to first token, safety decision 0 ms, jitter ±0%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-17. Raw: [`speed-release-zero-model.json`](benchmarks/speed-release-zero-model.json).
+`.venv/bin/python scripts/bench_speed.py --runs 20 --endpoint release:0 --stt-ms 0 --ttft-ms 0 --decide-ms 0 --jitter 0`: 20 runs per scenario, seed 1; speech to text 0 ms, model 0 ms to first token, safety decision 0 ms, jitter ±0%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-17. Raw: [`speed-release-zero-model.json`](benchmarks/speed-release-zero-model.json).
 
 | scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -136,7 +136,7 @@ Brain, wire, planner loop, safety gate and a simulated app.
 
 The same code with the stand-in model and decider slowed to the measured medians.
 
-`.venv/bin/python scripts/bench_speed.py --runs 20 --stt-ms 0 --endpoint release:0`: 20 runs per scenario, seed 1; speech to text 0 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-17. Raw: [`speed-release-measured-model.json`](benchmarks/speed-release-measured-model.json).
+`.venv/bin/python scripts/bench_speed.py --runs 20 --endpoint release:0 --stt-ms 0`: 20 runs per scenario, seed 1; speech to text 0 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-17. Raw: [`speed-release-measured-model.json`](benchmarks/speed-release-measured-model.json).
 
 | scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import sys
 import textwrap
 import time
@@ -95,8 +96,10 @@ def _config_from_args(args) -> Config:
         "display": getattr(args, "display", None),
         "stt": getattr(args, "stt", None),
         "stt_language": getattr(args, "stt_language", None),
+        "sarvam_mode": getattr(args, "sarvam_mode", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
+        "capture_backend": getattr(args, "capture_backend", None),
     }
     extra = {"app_provider": args.app_provider} if getattr(args, "app_provider", None) else {}
     cfg = load_config(getattr(args, "config", None), overrides, **extra)
@@ -143,6 +146,7 @@ def _key_vendor(spec: str) -> str | None:
         "decisions": "openai",
         "jev": "typesafe",
         "gemini-decision": "gemini",
+        "gemini-decisions": "gemini",
         "claude": "anthropic",
         "google": "gemini",
         "gemini-live": "gemini",
@@ -162,6 +166,31 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
 
 
 # ---------------------------------------------------------------------- doctor
+def _mic_check() -> tuple[str, str, str]:
+    """Check that the default input supports the PCM format used by voice."""
+    try:
+        import sounddevice
+    except ImportError:
+        return ("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'")
+    except Exception:  # PortAudio missing or broken; doctor must still finish.
+        return ("Microphone", "unavailable", "--voice could not load PortAudio")
+    try:
+        _call_with_timeout(
+            lambda: sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16"),
+            _MIC_QUERY_TIMEOUT_S,
+        )
+    except TimeoutError:
+        return (
+            "Microphone",
+            "unverified",
+            f"--voice: the default input did not answer the 16 kHz mono PCM16 query within {_MIC_QUERY_TIMEOUT_S:g} s "
+            "(audio driver stuck?)",
+        )
+    except Exception:
+        return ("Microphone", "unavailable", "--voice needs a default input supporting 16 kHz mono PCM16")
+    return ("Microphone", "ok", "--voice (default input supports 16 kHz mono PCM16)")
+
+
 def _perm_checks_windows() -> list[tuple[str, str, str]]:
     """Windows has no TCC-style permission prompts; report what applies."""
     rows = []
@@ -179,32 +208,7 @@ def _perm_checks_windows() -> list[tuple[str, str, str]]:
             "--live" + ("" if elevated else " (elevated targets need running as administrator)"),
         )
     )
-    try:
-        import sounddevice
-    except ImportError:
-        rows.append(("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'"))
-    except Exception:  # PortAudio missing or broken; doctor must still finish.
-        rows.append(("Microphone", "unavailable", "--voice could not load PortAudio"))
-    else:
-        try:
-            # Query the same format as mic_chunks without starting a recording.
-            _call_with_timeout(
-                lambda: sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16"),
-                _MIC_QUERY_TIMEOUT_S,
-            )
-        except TimeoutError:
-            rows.append(
-                (
-                    "Microphone",
-                    "unverified",
-                    f"--voice: the default input did not answer the 16 kHz mono PCM16 query"
-                    f" within {_MIC_QUERY_TIMEOUT_S:g} s (audio driver stuck?)",
-                )
-            )
-        except Exception:
-            rows.append(("Microphone", "unavailable", "--voice needs a default input supporting 16 kHz mono PCM16"))
-        else:
-            rows.append(("Microphone", "ok", "--voice (default input supports 16 kHz mono PCM16)"))
+    rows.append(_mic_check())
     return rows
 
 
@@ -268,9 +272,33 @@ def _perm_checks_macos() -> list[tuple[str, str, str]]:
     return rows
 
 
+def _perm_checks_linux() -> list[tuple[str, str, str]]:
+    """Report Linux display, PipeWire and microphone prerequisites."""
+    import ctypes
+
+    rows = []
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    x11 = bool(os.environ.get("DISPLAY"))
+    if wayland:
+        rows.append(("Display server", "wayland", "ScreenCast portal + PipeWire (freefall-linux)"))
+        try:
+            ctypes.CDLL("libpipewire-0.3.so.0")
+            rows.append(("PipeWire", "ok", "Wayland screen capture (libpipewire-0.3.so.0)"))
+        except OSError:
+            rows.append(("PipeWire", "MISSING", "Wayland capture needs libpipewire-0.3.so.0"))
+    elif x11:
+        rows.append(("Display server", "x11", "X11 capture + XInput2/XTest (freefall-linux)"))
+    else:
+        rows.append(("Display server", "none", "set DISPLAY or WAYLAND_DISPLAY for freefall-linux"))
+    rows.append(_mic_check())
+    return rows
+
+
 def _perm_checks() -> list[tuple[str, str, str]]:
     if sys.platform == "win32":
         return _perm_checks_windows()
+    if sys.platform.startswith("linux"):
+        return _perm_checks_linux()
     return _perm_checks_macos()
 
 
@@ -279,11 +307,16 @@ def _ping_specs(cfg: Config) -> list[str]:
 
     # Match adapters, not keys: Gemini Live shares a key with the text adapter.
     selected, _ = split_spec(cfg.provider)
-    return [
+    specs = [
         cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default
         for vendor, default in DEFAULT_PING_MODELS.items()
         if cfg.api_key(vendor)
     ]
+    # Vercel requires a named model and therefore has no safe default ping.
+    # When it is the configured adapter, the user's spec supplies that name.
+    if selected == "vercel" and cfg.api_key("vercel"):
+        specs.append(cfg.provider)
+    return specs
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
@@ -334,7 +367,8 @@ def _local_server_status(r, url: str) -> str:
         return f"reachable at {url} (0 models)"
     if not isinstance(data, list):
         return f"unexpected response ({url})"
-    return f"reachable at {url} ({len(data)} models)"
+    usable = sum(1 for row in data if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip())
+    return f"reachable at {url} ({usable} models)"
 
 
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
@@ -383,6 +417,9 @@ KEY_ENV_FOR = {
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "sarvam": "SARVAM_API_KEY",
+    "dashscope": "DASHSCOPE_API_KEY",
+    "doubao": "ARK_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
 }
 
@@ -575,12 +612,17 @@ def _model_fixes(
             "For an offline demo run freefall run --provider fake:demo --text hi"
         )
     elif not usable:
+        app_hint = (
+            "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
+            "only to the brain it starts, not to this terminal. "
+            if sys.platform == "darwin"
+            else ""
+        )
         fixes.append(
             "No model is reachable: no API key in the environment and no local server running. Pick one: "
             "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
             "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
-            "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
-            "only to the brain it starts, not to this terminal. To try it with no model at all: "
+            f"{app_hint}To try it with no model at all: "
             "freefall run --provider fake:demo --text hi"
         )
     elif not _vendor_has_key(cfg, cfg.provider):
@@ -665,6 +707,11 @@ LOCAL_STT_START = (
 )
 
 
+def this_machine() -> str:
+    """Friendly name for the computer running this brain."""
+    return "this Mac" if sys.platform == "darwin" else "this computer"
+
+
 def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for speech-to-text. Sends no audio."""
     from .audio import local_speech
@@ -687,7 +734,11 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         status = "ready" if issue is None else "not ready"
         return f"{cfg.stt}, audio stays on this device: {status}{lang}", issue
     if vendor != LOCAL_VENDOR:
-        where = "sent to " + (cfg.base_url(vendor) or vendor)
+        try:
+            base = cfg.base_url(vendor)
+        except ValueError as exc:
+            return f"MISCONFIGURED: {exc}", f"The speech-to-text server URL is unusable: {exc}"
+        where = "sent to " + (base or vendor)
         key = _key_vendor(cfg.stt)
         missing = key is not None and cfg.api_key(key) is None
         line = f"{cfg.stt}, audio is {where}{lang}" + (" (key missing)" if missing else "")
@@ -695,21 +746,22 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         if missing:
             fix = (
                 f"Voice uses {cfg.stt}, which needs {KEY_ENV_FOR.get(key, 'a ' + key + ' key')}. Set it, or keep "
-                "the voice on this Mac with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
+                f"the voice on {this_machine()} with a local Whisper server: --stt whisper-local "
+                "(README: Voice that stays on your Mac)."
             )
         return line, fix
     base = cfg.base_url_unchecked(LOCAL_VENDOR)
     status = asyncio.run((probe or probe_local)(base))
-    line = f"{cfg.stt}, audio stays on this Mac: {status}{lang}"
+    line = f"{cfg.stt}, audio stays on {this_machine()}: {status}{lang}"
     if status.startswith("answers"):
         return line, None
     if status.startswith("REFUSED"):
         return line, (
-            f"The local speech-to-text URL is not on this Mac ({base}). Set "
+            f"The local speech-to-text URL is not on {this_machine()} ({base}). Set "
             "FREEFALL_WHISPER_LOCAL_BASE_URL=http://127.0.0.1:8178/v1."
         )
     return line, (
-        f"Voice is set to stay on this Mac, but no local Whisper server answers at {base}. "
+        f"Voice is set to stay on {this_machine()}, but no local Whisper server answers at {base}. "
         f"Start one (README: Voice that stays on your Mac): {LOCAL_STT_START}"
     )
 
@@ -761,10 +813,53 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def cmd_config_check(args) -> int:
+    """Validate config TOML files without starting the brain or a provider."""
+    from .config import CONFIG_PATHS, check_config_file
+
+    def say(text: str) -> None:
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            encoding = sys.stdout.encoding or "utf-8"
+            print(text.encode(encoding, errors="backslashreplace").decode(encoding))
+
+    if args.config is not None:
+        target = Path(args.config).expanduser()
+        if not target.exists():
+            raise ConfigError(f"cannot read config {args.config}: no such file")
+        if not target.is_file():
+            raise ConfigError(f"cannot read config {target}: not a regular file")
+        paths = [target]
+    else:
+        paths = [path for path in CONFIG_PATHS if path.is_file()]
+    problems = 0
+    for path in paths:
+        found = check_config_file(path)
+        if found:
+            problems += len(found)
+            say(f"{path}:")
+            for line in found:
+                say(f"  {line}")
+        else:
+            say(f"{path}: ok")
+    if problems:
+        say(f"\n{problems} problem(s) found")
+        return 1
+    if not paths:
+        say("no config files found (defaults are in use)")
+    return 0
+
+
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
+    is_linux = sys.platform.startswith("linux")
     print(f"freefall {__version__} doctor\n")
-    print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for freefall run here):")
+    if is_linux:
+        print_report("Linux environment checks: the Linux client captures and acts")
+        print_report("Build it with: make appimage-linux")
+    else:
+        print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for freefall run here):")
     perms = _perm_checks()
     for name, status, why in perms:
         print_report(why, first=f"  {name:<17} {status:<14} ", rest=" " * 32)
@@ -774,20 +869,23 @@ def cmd_doctor(args) -> int:
         for line in app_lines:
             lead = line[: len(line) - len(line.lstrip())]
             print_report(line.lstrip(), first=lead, rest=lead + "    ")
-    try:
-        from .capture.displays import cursor_position, list_displays
+    if is_linux:
+        print_report("\nDisplays: handled by freefall-linux (X11 RandR / Wayland ScreenCast portal)", rest="  ")
+    else:
+        try:
+            from .capture.displays import cursor_position, list_displays
 
-        print("\nDisplays:")
-        unit = "px" if sys.platform == "win32" else "pt"
-        for d in list_displays():
-            main = " main" if d.is_main else ""
-            print(
-                f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
-            )
-        cx, cy = cursor_position()
-        print(f"  cursor at ({cx:.0f},{cy:.0f})")
-    except Exception as exc:
-        print(f"\nDisplays: error {exc}")
+            print("\nDisplays:")
+            unit = "px" if sys.platform == "win32" else "pt"
+            for d in list_displays():
+                main = " main" if d.is_main else ""
+                print(
+                    f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
+                )
+            cx, cy = cursor_position()
+            print(f"  cursor at ({cx:.0f},{cy:.0f})")
+        except Exception as exc:
+            print(f"\nDisplays: error {exc}")
     print()
     print_report("Provider keys (env var names only, values never printed):")
     for vendor in (
@@ -820,12 +918,14 @@ def cmd_doctor(args) -> int:
             print_report(line.strip(), rest="  ")
     print()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
+    selection = (None, None) if sys.platform != "darwin" else app_selection()
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
     brain_up = _port_open("127.0.0.1", 8765)
-    if sys.platform == "win32":
+    if sys.platform != "darwin":
         how = "start with freefall serve"
+        if is_linux:
+            how += ", or run the AppImage"
     else:
         how = "Freefall.app starts one by itself; by hand: freefall serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
@@ -844,7 +944,8 @@ def cmd_doctor(args) -> int:
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
-    print_report("Agent CLIs signed in on this Mac (their own status command only):")
+    where = "Mac" if sys.platform == "darwin" else "computer"
+    print_report(f"Agent CLIs signed in on this {where} (their own status command only):")
     for line in agent_accounts_check():
         print_report(line, first="  ", rest="    ")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
@@ -852,6 +953,11 @@ def cmd_doctor(args) -> int:
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
+    if is_linux:
+        if any(name == "Display server" and status == "none" for name, status, _ in perms):
+            fixes.append("Start a graphical X11 or Wayland session before using freefall-linux.")
+        if any(name == "PipeWire" and status == "MISSING" for name, status, _ in perms):
+            fixes.append("Install PipeWire (libpipewire-0.3.so.0) for Wayland screen capture.")
     if has_app:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
         for fix in terminal_permission_fixes(perms, _host_app()):
@@ -868,7 +974,10 @@ def cmd_doctor(args) -> int:
         print()
         print_report(f"Note: {note}", rest="  ")
     if not fixes:
-        print("\n" + all_good_line(has_app, terminal_ready=not terminal_permission_fixes(perms, _host_app())))
+        if is_linux:
+            print("\nAll good. Start the brain with freefall serve and connect the Linux client.")
+        else:
+            print("\n" + all_good_line(has_app, terminal_ready=not terminal_permission_fixes(perms, _host_app())))
     else:
         print(f"\nTo fix ({len(fixes)}):")
         for i, fix in enumerate(fixes, 1):
@@ -914,11 +1023,20 @@ async def _run_async(args, cfg: Config) -> int:
     live = bool(args.live)
     clock = SessionClock()
     out = Printer(clock)
-    tele = Telemetry(cfg.runs_dir, clock)
+    # Reject malformed specs before opening a run log; a bad model setting
+    # should remain visible even when the configured log directory is unwritable.
+    provider = get_provider(cfg.provider, cfg)
+    try:
+        tele = Telemetry(cfg.runs_dir, clock)
+    except OSError as exc:
+        print(
+            f"error: cannot write the run log in {cfg.runs_dir} (check --runs-dir): {exc}",
+            file=sys.stderr,
+        )
+        return 2
     mode = "LIVE" if live else "dry-run (nothing is injected)"
     out(f"freefall {__version__} | mode={mode} | session {tele.session_id}")
 
-    provider = get_provider(cfg.provider, cfg)
     for note in cfg.kept_local:
         out(f"note: {note}")
     decider_spec = cfg.decider
@@ -938,9 +1056,15 @@ async def _run_async(args, cfg: Config) -> int:
 
     try:
         display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        backend = make_backend(cfg.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
-        out(f"capture unavailable: {exc}")
+        if sys.platform.startswith("linux"):
+            out(
+                "capture unavailable: the Python CLI capture backends support macOS and Windows; "
+                "on Linux run 'freefall serve' with 'freefall-linux' (or the AppImage)"
+            )
+        else:
+            out(f"capture unavailable: {exc}")
         tele.close()
         return 2
     killswitch = KillSwitch()
@@ -1010,7 +1134,7 @@ async def _run_async(args, cfg: Config) -> int:
             frames_per_turn=cfg.frames_per_turn,
             app_response_timeout_s=cfg.app_response_timeout_s,
             coordinate_space=cfg.coordinate_space,
-            language=cfg.stt_language,
+            language=cfg.planner_language,
             dry_run=not live,
             show_events=not args.quiet,
         ),
@@ -1107,17 +1231,17 @@ async def _run_async(args, cfg: Config) -> int:
             + (f": {result.summary}" if result.summary else "")
             + (f" [{result.error}]" if result.error else "")
         )
-    print(
+    out.raw(
         "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "
         "disp=dispatch app=app response fb=feedback"
     )
-    print(timing_table(result.timings))
+    out.raw(timing_table(result.timings))
     cs = capturer.stats
-    print(
+    out.raw(
         f"\ncapture: {cs['grabs']} grabs, {cs['kept']} kept by change gate, last grab {cs['grab_ms']} ms, "
         f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
     )
-    print(f"log: {tele.path}")
+    out.raw(f"log: {tele.path}")
     tele.close()
     tasks.close()
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
@@ -1288,6 +1412,7 @@ def cmd_run(args) -> int:
 def cmd_replay(args) -> int:
     from .brain import timing_table
     from .clock import ActionTiming
+    from .config import load_config
     from .telemetry import RunRecordError, iter_run
 
     def emit(text: str, *, file: TextIO = sys.stdout) -> None:
@@ -1298,20 +1423,27 @@ def cmd_replay(args) -> int:
             safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
             print(safe, file=file)
 
-    path = Path(args.run)
+    path = Path(args.run) if args.run is not None else Path(load_config(include_cwd=False).runs_dir)
     if path.exists() and not path.is_dir() and not path.is_file():
         emit(f"cannot replay {path}: not a regular file", file=sys.stderr)
         return 1
     if path.is_dir():
-        latest = max(
-            (entry for entry in path.glob("*.jsonl") if entry.is_file()),
-            key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
-            default=None,
-        )
+        candidates = []
+        for entry in path.glob("*.jsonl"):
+            try:
+                info = entry.stat()
+            except FileNotFoundError:
+                continue  # a log was removed after the directory listing
+            except OSError as exc:
+                emit(f"cannot replay {entry}: {exc.strerror or exc}", file=sys.stderr)
+                return 1
+            if stat.S_ISREG(info.st_mode):
+                candidates.append((info.st_mtime_ns, entry.name, entry))
+        latest = max(candidates, default=None)
         if latest is None:
             emit(f"no runs in {path}")
             return 1
-        path = latest
+        path = latest[2]
     events = []
     incomplete = False
     try:
@@ -1353,7 +1485,13 @@ def cmd_replay(args) -> int:
 
 # ----------------------------------------------------------------------- bench
 def cmd_bench(args) -> int:
-    if args.target == "live" and sys.platform == "win32":
+    if args.n < 1:
+        print("-n must be at least 1", file=sys.stderr)
+        return 2
+    if args.provider and args.provider_n < 1:
+        print("--provider-n must be at least 1", file=sys.stderr)
+        return 2
+    if args.target == "live" and sys.platform != "darwin":
         print("bench live requires the macOS app", file=sys.stderr)
         return 2
     if args.target == "live":
@@ -1371,7 +1509,7 @@ def cmd_bench(args) -> int:
     cfg = _config_from_args(args)
     try:
         display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        backend = make_backend(cfg.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         print(f"capture unavailable: {exc}", file=sys.stderr)
         return 2
@@ -1385,10 +1523,17 @@ def cmd_bench(args) -> int:
         grabs.append((t1 - t0) * 1000)
         encs.append((t2 - t1) * 1000)
         sizes.append(len(jpeg))
-    med = lambda xs: sorted(xs)[len(xs) // 2]  # noqa: E731
+
+    def med(xs):
+        ordered = sorted(xs)
+        middle = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[middle]
+        return (ordered[middle - 1] + ordered[middle]) / 2
+
     print(
         f"capture {backend.name}: {img.width}x{img.height}, grab median {med(grabs):.1f} ms, "
-        f"jpeg q{cfg.jpeg_quality} median {med(encs):.1f} ms, {med(sizes) // 1024} KB"
+        f"jpeg q{cfg.jpeg_quality} median {med(encs):.1f} ms, {int(med(sizes) // 1024)} KB"
     )
     if args.provider:
         for _ in range(args.provider_n):
@@ -1398,17 +1543,28 @@ def cmd_bench(args) -> int:
 
 
 # ---------------------------------------------------------------------- models
+def _context_size(value: str) -> int:
+    size = int(value)
+    if size < 1:
+        raise argparse.ArgumentTypeError("context size must be positive")
+    return size
+
+
 def cmd_models(args) -> int:
     """Public model list of OpenRouter or Vercel AI Gateway, no key sent."""
     from . import catalog
 
     cfg = _config_from_args(args)
     try:
-        cat = catalog.load(args.catalog_vendor, cfg, refresh=args.refresh)
+        cat = catalog.load(args.catalog_vendor, cfg, refresh=args.refresh, offline=args.offline)
     except (catalog.CatalogError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     models = cat.filtered(vision=args.vision, tools=args.tools)
+    if args.min_context:
+        models = [m for m in models if m.context >= args.min_context]
+    if args.tested:
+        models = [m for m in models if m.tested]
     if args.json:
         print(json.dumps(catalog.to_json(cat, models), indent=1))
         return 0
@@ -1419,6 +1575,8 @@ def cmd_models(args) -> int:
     )
     for m in models:
         mark = "  tested with Freefall" if m.tested else ""
+        if args.min_context:
+            mark += f"  {m.context} tokens"
         caps = ",".join(c for c, on in (("images", m.vision), ("tools", m.tools)) if on) or "-"
         print(f"  {cat.vendor}:{m.id:<48} {caps:<13}{mark}")
     if not args.vision or not args.tools:
@@ -1427,6 +1585,8 @@ def cmd_models(args) -> int:
 
 
 # ------------------------------------------------------------------------ main
+SARVAM_MODE_CHOICES = ("translate", "codemix", "transcribe", "verbatim", "translit")
+SARVAM_MODE_HELP = "what Sarvam speech-to-text writes: translate (English by default) or code-mixed and verbatim text"
 STT_LANGUAGE_HELP = (
     "spoken language as an ISO 639-1 code (es, fr, de, pt-BR, ar, hi, zh, ja, ko, ru ...) "
     "or auto (default): sent to speech-to-text and named in the planner prompt"
@@ -1444,13 +1604,23 @@ class _ExactArgs(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
 
 
+class _SubArgs(_ExactArgs):
+    """Subcommands also take `--version`, so launchers that always run a
+    subcommand (freefall-brain.cmd -> serve, the AppImage brain entry) can
+    report the brain version without starting anything."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.add_argument("--version", action="version", version=f"freefall {__version__}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _ExactArgs(
         prog="freefall",
         description="Voice-and-screen computer-use agent for macOS and Windows",
     )
     p.add_argument("--version", action="version", version=f"freefall {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_SubArgs)
 
     def common(sp):
         sp.add_argument("--config", help="TOML config path")
@@ -1464,7 +1634,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture (macOS only)"
         )
-        sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
+        sp.add_argument(
+            "--capture-backend",
+            default=None,
+            choices=["auto", "sck", "mss"],
+            help="auto (default), sck or mss; same setting as capture_backend in the config",
+        )
 
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
@@ -1478,10 +1653,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
+        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, sarvam:saaras:v4, "
+        "parakeet:v3 or "
         "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    r.add_argument("--sarvam-mode", choices=SARVAM_MODE_CHOICES, help=SARVAM_MODE_HELP)
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")
@@ -1504,17 +1681,32 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
 
+    cfg_p = sub.add_parser("config", help="validate Freefall config files without starting the brain")
+    cfg_sub = cfg_p.add_subparsers(dest="config_cmd", required=True)
+    chk = cfg_sub.add_parser("check", help="report unknown keys and invalid values in a config file")
+    chk.add_argument("--config", help="TOML config path (default: user config and ./freefall.toml if present)")
+    chk.set_defaults(func=cmd_config_check)
+
     m = sub.add_parser("models", help="list a provider's public models (OpenRouter, Vercel AI Gateway); no key is sent")
     m.add_argument("--config", help="TOML config path")
     m.add_argument("--provider", dest="catalog_vendor", required=True, choices=["openrouter", "vercel"])
     m.add_argument("--vision", action="store_true", help="only models that take images")
     m.add_argument("--tools", action="store_true", help="only models that call tools")
     m.add_argument("--json", action="store_true", help="machine-readable output (for the app's model picker)")
-    m.add_argument("--refresh", action="store_true", help="fetch now instead of using the cache (24 h)")
+    m.add_argument(
+        "--min-context",
+        type=_context_size,
+        metavar="TOKENS",
+        help="minimum advertised context window; exclude unknown sizes",
+    )
+    m.add_argument("--tested", action="store_true", help="only models marked tested in the packaged catalog")
+    source = m.add_mutually_exclusive_group()
+    source.add_argument("--offline", action="store_true", help="read the local catalog only, even if stale")
+    source.add_argument("--refresh", action="store_true", help="fetch now instead of using the cache (24 h)")
     m.set_defaults(func=cmd_models)
 
     rp = sub.add_parser("replay", help="print a recorded run (JSONL) with its timing table")
-    rp.add_argument("run", nargs="?", default="runs", help="run file or runs/ directory (latest)")
+    rp.add_argument("run", nargs="?", help="run file or runs/ directory (latest; defaults to configured runs_dir)")
     rp.set_defaults(func=cmd_replay)
 
     b = sub.add_parser("bench", help="measure capture and provider latency, or Live mode vs the planner (bench live)")
@@ -1547,6 +1739,11 @@ def build_parser() -> argparse.ArgumentParser:
     b.set_defaults(func=cmd_bench)
     serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="allow a non-loopback --host. The brain has no login for other machines; only use on a trusted network",
+    )
     serve.add_argument("--port", type=int, default=8765)
     for key in ("provider", "decider", "stt", "config"):
         serve.add_argument("--" + key)
@@ -1556,6 +1753,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="the app's model choice: used unless the config file or the environment sets provider",
     )
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    serve.add_argument("--sarvam-mode", choices=SARVAM_MODE_CHOICES, help=SARVAM_MODE_HELP)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.add_argument(
@@ -1580,6 +1778,16 @@ def build_parser() -> argparse.ArgumentParser:
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # freefall update check|download (design: src/freefall/update.py)
+
+    history = sub.add_parser("history", help="search saved CLI tasks by title or note")
+    history.add_argument("query", nargs="?", default="", help="literal substring, ignoring case")
+    history.add_argument("--config", help="TOML config path")
+    history.add_argument("--status", choices=["active", "queued", "done"])
+    history.add_argument(
+        "--limit", type=int, choices=range(1, 101), metavar="N", default=20, help="1 to 100 tasks (default 20)"
+    )
+    history.add_argument("--json", action="store_true")
+    history.set_defaults(func=cmd_history)
 
     notes = sub.add_parser("notes", help="per-app notes: instructions the model follows in one app only")
     notes.add_argument("--config", help="TOML config path")
@@ -1613,6 +1821,12 @@ def _running_apps() -> list[tuple[str, str]]:
     return out
 
 
+def cmd_history(args) -> int:
+    from .tasks.history import show
+
+    return show(args, _config_from_args(args).data_dir)
+
+
 def cmd_notes(args) -> int:
     from .app_notes import MAX_APPS, MAX_CHARS, MAX_LINES, AppNotes, AppNotesError, shown_name_hint
 
@@ -1623,6 +1837,12 @@ def cmd_notes(args) -> int:
             raise
         # Freefall.app shows this line in Settings instead of a silent failure.
         message = f"The brain's config file has an error, so notes cannot be read or changed until it is fixed: {exc}"
+        print(json.dumps({"ok": False, "error": message, "app": None, "apps": {}, "enabled": True}))
+        return 2
+    except SystemExit as exc:
+        if not getattr(args, "json", False):
+            raise
+        message = f"The speech language is invalid: {exc}. Set FREEFALL_STT_LANGUAGE or correct stt_language in config."
         print(json.dumps({"ok": False, "error": message, "app": None, "apps": {}, "enabled": True}))
         return 2
     store = AppNotes.in_data_dir(cfg.data_dir)
@@ -1665,6 +1885,9 @@ def cmd_notes(args) -> int:
     except AppNotesError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"error: cannot change app notes: {exc.strerror or exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -1688,6 +1911,8 @@ def _notes_json(args, cfg, store) -> int:
                 store.clear()
     except AppNotesError as exc:
         out.update(ok=False, error=str(exc))
+    except OSError as exc:
+        out.update(ok=False, error=f"cannot change app notes: {exc.strerror or exc}")
     try:
         out["apps"] = store.all()  # what is stored now, also after a refused change
     except AppNotesError as exc:
@@ -1772,7 +1997,17 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     prefix = prefix or sys.prefix
     base_prefix = base_prefix or sys.base_prefix
     p = Path(prefix)
-    if p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
+    if (
+        prefix == base_prefix
+        and p.name == "python"
+        and p.parent.name == "brain"
+        and (p.parent.parent / "bin" / "freefall-windows.exe").is_file()
+        and (p.parent.parent / "freefall-brain.cmd").is_file()
+    ):
+        # The Windows MSI layout: INSTALLDIR\brain\python next to
+        # INSTALLDIR\bin\freefall-windows.exe and INSTALLDIR\freefall-brain.cmd.
+        origin = "bundled in the Freefall Windows install"
+    elif p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
         origin = "bundled in Freefall.app"
     elif prefix != base_prefix:
         origin = f"venv {prefix}"
@@ -1803,9 +2038,28 @@ def exit_with_app(stdin=None) -> None:
     threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
 
 
+def _host_is_loopback(host: str) -> bool:
+    import ipaddress
+
+    host = host.strip().strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def cmd_serve(args):
     from .server import serve
 
+    if not _host_is_loopback(args.host) and not getattr(args, "allow_remote", False):
+        print(
+            f"error: refusing to listen on {args.host}: the brain can see your screen and has no login for "
+            "other machines. Use 127.0.0.1, or pass --allow-remote if you trust the network.",
+            file=sys.stderr,
+        )
+        return 2
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
@@ -1844,16 +2098,27 @@ def cmd_serve(args):
     if not 0 <= args.port <= 65535:
         print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
         return 2
-    print(
-        f"brain listening on ws://{args.host}:{args.port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
-        flush=True,
-    )
+    # An IPv6 literal needs brackets in the client's URL, but not in the bind address.
+    url_host = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
+
+    def announce_listening():
+        print(
+            f"brain listening on ws://{url_host}:{args.port}/v1/session "
+            f"(provider={cfg.provider} decider={cfg.decider})",
+            flush=True,
+        )
+
     try:
-        asyncio.run(serve(args.host, args.port, cfg))
+        asyncio.run(serve(args.host, args.port, cfg, on_listening=announce_listening))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
-            check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
+            if sys.platform == "win32":
+                check = f"netstat -ano | findstr :{args.port}"
+            elif sys.platform.startswith("linux"):
+                check = f"ss -ltnp 'sport = :{args.port}'"
+            else:
+                check = f"lsof -i :{args.port}"
             print(
                 f"error: port {args.port} is already in use. Another brain may be running "
                 f"(check with: {check}), or pass --port.",
@@ -1934,9 +2199,27 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args) or 0)
     except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        message = f"error: {exc}"
+        try:
+            print(message, file=sys.stderr)
+        except UnicodeEncodeError:
+            encoding = sys.stderr.encoding or "ascii"
+            safe = message.encode(encoding, errors="backslashreplace").decode(encoding)
+            print(safe, file=sys.stderr)
         return 2
 
 
+def entry() -> int:
+    """Console-script entry point shared by the installed command and module."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+    return main()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entry())

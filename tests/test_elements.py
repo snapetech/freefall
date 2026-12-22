@@ -503,3 +503,41 @@ def test_duplicate_numbers_reject_even_when_the_first_is_offscreen():
     with pytest.raises(ValueError):
         table(onscreen, offscreen_first)
     assert sorted(table(onscreen).elements) == [1]
+
+
+def test_delayed_session_tables_cannot_restore_obsolete_controls():
+    from freefall.server.session import Session
+
+    async def run():
+        session = Session(Config(provider="fake", decider="fake"), ws=object())
+        session.target_app = "Fixture"
+        store = session.elements
+
+        async def receive(data):
+            await session.receive(json.dumps(dict(type="ax.elements", data=data)))
+
+        await receive(payload(SEARCH, table="current", seq=20))
+        current = store.latest
+        waiter = asyncio.create_task(store.next_table(current))
+        await asyncio.sleep(0)
+        late = payload(dict(SEND, n=2), table="late", seq=19)
+        await receive(late)
+        with pytest.raises(ValueError):
+            await receive(dict(late, elements=None))
+        await receive(dict(table="current", frame_seq=22, frame=[W, H], unchanged=True))
+        await receive(dict(table="current", frame_seq=21, frame=[W, H], unchanged=True))
+        await receive(dict(late, frame_seq=21))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        assert store.latest is current and current.frame_seq == 22
+        assert store.received == 2
+        assert parse_line("press #2", elements=store.latest).args["element"]["title"] == "Search"
+
+        # A second observation of the same frame may legitimately change the table.
+        await receive(payload(FIELD, table="updated", seq=22))
+        assert (await asyncio.wait_for(waiter, 2)).table == "updated"
+        store.clear()
+        await receive(payload(SEARCH, table="restart", seq=1))
+        assert store.latest.table == "restart"
+
+    asyncio.run(run())

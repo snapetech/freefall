@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -239,6 +240,28 @@ def test_stale_replans(monkeypatch):
             assert c["seq"] == 18 and c["line"] == 'done "new"'
             await ack(ws, c)
             await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("newer_frame", [False, True])
+def test_stale_instant_click_reports_the_refusal_without_waiting_to_replan(newer_frame):
+    async def run():
+        display = dict(id=7, origin=[0, 0], width_pt=128, height_pt=96)
+        async with client(capture="screen", displays=[display]) as (ws, s):
+            s.ring.wait_for = AsyncMock(return_value=None)
+            await send(ws, "input.text.append", text="click", pointer=dict(x=20, y=20))
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == "click 20 20" and cmd["frame_seq"] == 17
+            if newer_frame:
+                await ws.send(frame(18, "red"))
+            await ack(ws, cmd, False)  # stale_target
+            error = await until(ws, "error", code="instant")
+            assert "screen changed" in error["message"]
+            await until(ws, "task.updated", state="stopped")
+            s.ring.wait_for.assert_not_awaited()
+            # The next request still needs a fresh screen if none has arrived.
+            assert (s.fresh_after is None) == newer_frame
 
     asyncio.run(run())
 

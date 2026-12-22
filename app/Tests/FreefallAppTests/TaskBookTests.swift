@@ -1,4 +1,5 @@
 import Foundation
+@testable import FreefallClient
 import FreefallCore
 import Testing
 @testable import FreefallApp
@@ -95,6 +96,71 @@ private func step(_ id: String, _ line: String) -> Step {
     }
     #expect(!tasks.contains { $0.id == "stale" })
     #expect(tasks.contains { $0.title == "B" && $0.state == "active" })
+}
+
+@Test func settlingStaleTasksStopsEarlierSessionsWithStepBoundedEndTime() {
+    let start = Date(timeIntervalSince1970: 1000)
+    var s1 = step("c_000000000001", "open \"Safari\"")
+    s1.think = 1200
+    s1.act = 300
+    var s2 = step("c_000000000002", "wait 2000")
+    s2.think = 1300
+    s2.act = 2000
+    var tasks = [
+        TaskRecord(id: "live", run: "s_now/1", title: "Current", state: "active", started: start, mode: "drive"),
+        TaskRecord(id: "queued", run: "s_now/2", title: "Queued", state: "queued", started: start, mode: "drive"),
+        TaskRecord(id: "orphan", run: "s_old/1", title: "Orphan", state: "active", started: start, mode: "background", steps: [s1, s2]),
+    ]
+    #expect(TaskBook.settleStale(keepingSession: "s_now", in: &tasks))
+    #expect(tasks[0].state == "active" && tasks[0].ended == nil)
+    #expect(tasks[1].state == "queued" && tasks[1].ended == nil)
+    #expect(tasks[2].state == "stopped" && tasks[2].ended == start.addingTimeInterval(3.3))
+    #expect(!TaskBook.settleStale(keepingSession: "s_now", in: &tasks))
+}
+
+@MainActor
+@Test func staleActiveTasksSettleAcrossLoadStopAndDisconnect() throws {
+    let suite = "ai.freefall.app.stale-task-lifecycle-tests"
+    let store = try #require(UserDefaults(suiteName: suite))
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("freefall-history-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("history.json")
+
+    let start = Date(timeIntervalSince1970: 1000)
+    var firstStep = step("c_000000000001", "open \"TextEdit\"")
+    firstStep.act = 1500
+    let seed = [
+        TaskRecord(id: "crash", run: "s_dead/1", title: "Interrupted", state: "active", started: start, mode: "background", steps: [firstStep]),
+        TaskRecord(id: "done", run: "s_dead/0", title: "Finished", state: "done", started: start, ended: start.addingTimeInterval(2), mode: "guide"),
+    ]
+    try JSONEncoder().encode(seed).write(to: file, options: .atomic)
+
+    let state = AppState(store: store, historyURL: file)
+    #expect(state.tasks.map(\.state) == ["stopped", "done"])
+    #expect(state.tasks[0].ended == start.addingTimeInterval(1.5))
+    let reloaded = try JSONDecoder().decode([TaskRecord].self, from: Data(contentsOf: file))
+    #expect(reloaded[0].state == "stopped" && reloaded[0].ended == start.addingTimeInterval(1.5))
+
+    state.status = .connected
+    state.brainSession = "s_now"
+    state.tasks.insert(TaskRecord(id: "orphan", run: "s_prev/2", title: "Orphan", state: "active", started: start, mode: "drive"), at: 0)
+    #expect(state.current == nil)
+    #expect(state.recent.map(\.id) == ["orphan", "crash", "done"])
+    state.stop()
+    #expect(state.tasks[0].state == "stopped" && state.tasks[0].ended != nil)
+
+    let client = ClientSession(config: SessionConfig())
+    state.session = client
+    state.wire(client)
+    state.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "Active now"))
+    #expect(state.current?.title == "Active now")
+    client.events.disconnected("connection closed")
+    #expect(state.current == nil)
+    #expect(state.tasks.first?.state == "stopped" && state.tasks.first?.ended != nil)
 }
 
 @MainActor

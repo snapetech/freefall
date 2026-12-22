@@ -36,10 +36,41 @@ public enum OpenTarget: Equatable, Sendable {
                   (parts.queryItems ?? []).allSatisfy({ ["subject", "body"].contains($0.name.lowercased()) && $0.value != nil })
             else { throw LinkError.invalid }
         } else {
-            guard let host = parts.percentEncodedHost, !host.isEmpty, !host.contains("%"),
+            guard let host = parts.percentEncodedHost, !host.isEmpty,
+                  !host.contains("%") || matchesLiteralACEHost(text, parts),
                   parts.port.map({ (1...65535).contains($0) }) ?? true else { throw LinkError.invalid }
         }
         return url
+    }
+
+    /// Foundation can percent-encode a decoded IDN even when the input
+    /// contains only ASCII. Require the exact source host to round-trip.
+    private static func matchesLiteralACEHost(_ text: String, _ parts: URLComponents) -> Bool {
+        guard let source = parts.string, source.utf8.elementsEqual(text.utf8),
+              let range = parts.rangeOfHost, let encoded = parts.encodedHost,
+              source[range].utf8.elementsEqual(encoded.utf8),
+              encoded.utf8.allSatisfy({ $0 < 128 }), !encoded.contains("%"),
+              let decoded = parts.host else { return false }
+
+        // A trailing colon without a port also produces nil in URLComponents.
+        let prefix = source[..<range.lowerBound].lowercased()
+        guard prefix == "https://" || prefix == "http://",
+              !source[range.upperBound...].hasPrefix(":") || parts.port != nil else { return false }
+        let labels = encoded.lowercased().split(separator: ".", omittingEmptySubsequences: false)
+        let names = decoded.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count == names.count else { return false }
+        var international = false
+        for (label, name) in zip(labels, names) {
+            guard label.range(of: #"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"#, options: .regularExpression) != nil
+            else { return false }
+            if label.hasPrefix("xn--") {
+                guard name.unicodeScalars.contains(where: { !$0.isASCII }) else { return false }
+                international = true
+            }
+        }
+        var check = URLComponents()
+        check.host = decoded
+        return international && check.encodedHost?.lowercased() == encoded.lowercased()
     }
 
     /// Spoken folder names -> path under the home folder ("" = home itself),

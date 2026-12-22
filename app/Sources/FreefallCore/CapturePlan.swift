@@ -146,18 +146,21 @@ public enum CaptureSource: String, Equatable, Sendable {
 }
 
 /// One on-screen window (Quartz global points), whether the target owns it,
-/// and its owning app's name (kCGWindowOwnerName) when known.
+/// its owning app's name (kCGWindowOwnerName) when known, and whether it is a
+/// clickable region owned by Freefall itself (which must never be bypassed).
 public struct StackedWindow: Equatable, Sendable {
     public var x, y, w, h: Double
     public var isTarget: Bool
     public var owner: String?
-    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool, owner: String? = nil) {
+    public var isOwnBlocking: Bool
+    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool, owner: String? = nil, isOwnBlocking: Bool = false) {
         self.x = x
         self.y = y
         self.w = w
         self.h = h
         self.isTarget = isTarget
         self.owner = owner
+        self.isOwnBlocking = isOwnBlocking
     }
 
     public func contains(_ px: Double, _ py: Double) -> Bool { px >= x && px < x + w && py >= y && py < y + h }

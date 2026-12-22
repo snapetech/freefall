@@ -8,6 +8,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
@@ -19,6 +20,8 @@ from ..config import load_config
 from ..server import Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
+CONTROL_QUERY_TIMEOUT_S = 2.0
+CONTROL_QUERIES = frozenset({"observe", "tasks", "task_status"})
 
 
 class LocalHTTP(FastMCP):
@@ -67,7 +70,8 @@ class Bridge:
         """(reader, writer, token) for the brain's loopback control port, or
         None when no brain is running (missing, stale or malformed endpoint)."""
         try:
-            endpoint = json.loads(Path(path).read_text(encoding="utf-8"))
+            text = await asyncio.to_thread(Path(path).read_text, encoding="utf-8")
+            endpoint = json.loads(text)
             port, token = int(endpoint["port"]), endpoint["token"]
             if not isinstance(token, str):
                 return None
@@ -78,6 +82,18 @@ class Bridge:
         return reader, writer, token
 
     async def call(self, op, **args):
+        # Poll the session that started the task, even if it finished between
+        # the list and status calls. Other IDs can still belong to the app.
+        task_read = op in ("tasks", "task_status")
+        local = self.local
+        job = local.job if local else None
+        busy = local is not None and local.turn_busy()
+        act_id = uuid4().hex if op == "act" else None
+        if op == "tasks" and busy:
+            return await local.call(op)
+        if op == "task_status" and local and local.tasks.get(args["id"]) is not None:
+            return await local.call(op, **args)
+
         path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
         conn = None
         if sys.platform == "win32":
@@ -91,12 +107,32 @@ class Bridge:
         if conn is not None:
             reader, writer, token = conn
             request = dict(op=op, **args)
+            if act_id is not None:
+                request["request_id"] = act_id
             if token is not None:
                 request["token"] = token
             try:
-                writer.write(json.dumps(request).encode() + b"\n")
-                await writer.drain()
-                response = json.loads(await reader.readline())
+
+                async def exchange():
+                    writer.write(json.dumps(request).encode() + b"\n")
+                    await writer.drain()
+                    return json.loads(await reader.readline())
+
+                if op in CONTROL_QUERIES:
+                    try:
+                        async with asyncio.timeout(CONTROL_QUERY_TIMEOUT_S):
+                            response = await exchange()
+                    except TimeoutError:
+                        raise ValueError("Brain control query timed out") from None
+                else:
+                    response = await exchange()
+            except asyncio.CancelledError:
+                if act_id is not None:
+                    try:
+                        await asyncio.shield(self.call("cancel_act", request_id=act_id))
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+                raise
             finally:
                 writer.close()
             if token is not None and response.get("error") == "unauthorized":
@@ -104,10 +140,18 @@ class Bridge:
             if "error" in response:
                 raise ValueError(response["error"])
             if "value" in response:
+                # A whole local run can fit inside the socket awaits. Retire
+                # only the same session and job that were idle at the start.
+                if task_read and (
+                    busy or self.local is not local or (local and (local.job is not job or local.turn_busy()))
+                ):
+                    return response["value"]
                 await self.close()
                 return response["value"]
         if not self.local:
             self.local = Session(load_config())
+        if act_id is not None:
+            args["request_id"] = act_id
         return await self.local.call(op, **args)
 
 
@@ -165,7 +209,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
-        """List this session's active, queued, done and stopped tasks. Each has `outcome`:
+        """List this session's active, queued, done and stopped tasks. While a local dry run
+        is busy, list its session even if the app connects. Each has `outcome`:
         "needs_input" (done on a question for the user: bring it back to them), "completed",
         "stopped", or null while active or queued."""
         return await bridge.call("tasks")
@@ -180,11 +225,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
-        instruction = instruction.strip()
-        if not instruction:
+        if not isinstance(instruction, str) or not instruction.strip() or not instruction.isprintable():
             # Otherwise the empty line reaches the command parser and comes back
-            # as "invalid command batch", which names neither the tool nor the argument.
-            raise ValueError("point needs an instruction, e.g. 'Click the \"Apply\" button'")
+            # as "invalid command batch", or multiple lines may run at once.
+            raise ValueError('point instruction must be one printable line, e.g. "Click the Apply button"')
+        instruction = instruction.strip()
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
@@ -209,15 +254,23 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 def run(http):
     if not http:
         return build().run()
-    host, port = http.rsplit(":", 1)
+    if not isinstance(http, str) or ":" not in http:
+        raise ValueError("MCP HTTP requires 127.0.0.1:<port>")
+    host, raw_port = http.rsplit(":", 1)
     if host != "127.0.0.1":
         raise ValueError("MCP HTTP requires 127.0.0.1")
+    try:
+        port = int(raw_port)
+    except ValueError:
+        raise ValueError("MCP HTTP port must be an integer from 1 to 65535") from None
+    if not 1 <= port <= 65535:
+        raise ValueError("MCP HTTP port must be an integer from 1 to 65535")
 
     async def serve_http():
         # A shared local brain must survive individual stateless HTTP requests.
         bridge = Bridge()
         try:
-            await build(bridge, host, int(port), http=True).run_streamable_http_async()
+            await build(bridge, host, port, http=True).run_streamable_http_async()
         finally:
             await bridge.close()
 

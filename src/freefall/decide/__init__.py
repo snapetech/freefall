@@ -34,6 +34,7 @@ DECIDERS: dict[str, str] = {
     "openai-decisions": "openai_decisions",
     "decisions": "openai_decisions",
     "gemini-decision": "gemini_decisions",
+    "gemini-decisions": "gemini_decisions",
     # gemini:gemini-decision-2, spelled like openai:gpt-6-luna (public #1564, VIKSIT-GARG).
     "gemini": "gemini_decisions",
     "structured": "structured",

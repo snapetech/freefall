@@ -137,49 +137,127 @@ public final class MicrophonePermission: ObservableObject {
 /// The microphone stream `AppState` drives. `MicStreamer` is the real one;
 /// tests substitute a fake that records calls and feeds synthetic PCM.
 public protocol MicrophoneStreaming: AnyObject {
+    /// Runs off the audio thread on an internal serial queue; must not block on the main thread or call `stop()` synchronously.
     var onChunk: ((Data) -> Void)? { get set }
+    /// Runs off the audio thread on an internal serial queue; must not block on the main thread or call `stop()` synchronously.
     var onLevel: ((Double) -> Void)? { get set }
     var deviceID: UInt32? { get set }
     func start() throws
     func stop()
 }
 
-/// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
-/// prompt for permission); nothing starts it until the user holds the talk key.
-public final class MicStreamer: MicrophoneStreaming {
+/// The audio input calls `MicStreamer` makes, so tests can drive the
+/// lifecycle offline without opening a microphone.
+protocol AudioInputBackend: AnyObject {
+    func selectDevice(_ deviceID: UInt32?)
+    func tapFormat() -> AVAudioFormat
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void)
+    func start() throws
+    func stop()
+    func removeTap()
+}
+
+/// The real microphone input backed by `AVAudioEngine`.
+final class AVAudioEngineInputBackend: AudioInputBackend {
     let engine = AVAudioEngine()
-    var converter: PCMConverter?
-    var chunker = PCMChunker()
-    public var onChunk: ((Data) -> Void)?
-    public var onLevel: ((Double) -> Void)?
-    public private(set) var running = false
-    /// Core Audio device to open; nil = the system default input.
-    public var deviceID: UInt32?
 
-    public init() {}
-
-    public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
-
-    public func start() throws {
-        guard !running else { return }
-        let input = engine.inputNode
-        if var id = deviceID, let unit = input.audioUnit {
+    func selectDevice(_ deviceID: UInt32?) {
+        if var id = deviceID, let unit = engine.inputNode.audioUnit {
             // A device that vanished since Settings listed it: keep the default.
             _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                      &id, UInt32(MemoryLayout<UInt32>.size))
         }
-        let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
-        converter = PCMConverter(from: fmt)
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
+    }
+
+    func tapFormat() -> AVAudioFormat {
+        let input = engine.inputNode
+        return MicStreamer.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+    }
+
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in handler(buf) }
+    }
+
+    func start() throws { try engine.start() }
+
+    func stop() { engine.stop() }
+
+    func removeTap() { engine.inputNode.removeTap(onBus: 0) }
+}
+
+/// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
+/// prompt for permission); nothing starts it until the user holds the talk key.
+public final class MicStreamer: MicrophoneStreaming {
+    private let backend: any AudioInputBackend
+    private let lock = NSLock()
+    private let outputQueue = DispatchQueue(label: "ai.freefall.mic-output")
+    private var _running = false
+    private var converter: PCMConverter?
+    private var chunker = PCMChunker()
+    private var activeGeneration: UInt64 = 0
+    // Tap batches that arrive before backend.start() returns; published only on success.
+    private var startingBatches: [(level: Double, chunks: [Data])]?
+    private var _onChunk: ((Data) -> Void)?
+    private var _onLevel: ((Double) -> Void)?
+    public var onChunk: ((Data) -> Void)? {
+        get { lock.withLock { _onChunk } }
+        set { lock.withLock { _onChunk = newValue } }
+    }
+    public var onLevel: ((Double) -> Void)? {
+        get { lock.withLock { _onLevel } }
+        set { lock.withLock { _onLevel = newValue } }
+    }
+    public var running: Bool { lock.withLock { _running } }
+    /// Core Audio device to open; nil = the system default input.
+    public var deviceID: UInt32?
+
+    public init() { backend = AVAudioEngineInputBackend() }
+
+    init(backend: any AudioInputBackend) { self.backend = backend }
+
+    public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
+
+    public func start() throws {
+        guard !lock.withLock({ _running }) else { return }
+        backend.selectDevice(deviceID)
+        let fmt = backend.tapFormat()
+        let gen: UInt64 = lock.withLock {
+            activeGeneration &+= 1
+            chunker = PCMChunker()
+            converter = PCMConverter(from: fmt)
+            startingBatches = []
+            return activeGeneration
+        }
+        backend.installTap(format: fmt) { [weak self] buf in self?.handleTap(buf, generation: gen) }
         do {
-            try engine.start()
+            try backend.start()
         } catch {
+            lock.withLock {
+                activeGeneration &+= 1
+                converter = nil
+                chunker = PCMChunker()
+                startingBatches = nil
+            }
             // Left in place, this tap makes the next start install a second
             // one on bus 0, and AVAudioEngine raises an uncaught exception.
-            input.removeTap(onBus: 0)
+            backend.removeTap()
             throw error
         }
-        running = true
+        lock.withLock {
+            _running = true
+            let batches = startingBatches
+            startingBatches = nil
+            if let batches {
+                let onLevel = _onLevel
+                let onChunk = _onChunk
+                for batch in batches {
+                    outputQueue.async {
+                        onLevel?(batch.level)
+                        for c in batch.chunks { onChunk?(c) }
+                    }
+                }
+            }
+        }
     }
 
     /// The format the microphone tap is installed with: the input hardware's
@@ -193,19 +271,60 @@ public final class MicStreamer: MicrophoneStreaming {
     }
 
     public func stop() {
-        guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        running = false
-        if let tail = chunker.flush() { onChunk?(tail) }
+        let wasRunning: Bool = lock.withLock {
+            guard _running else { return false }
+            _running = false
+            return true
+        }
+        guard wasRunning else { return }
+        // Stop the audio engine before removing the tap so Core Audio is not rendering while the tap is detached (#2285).
+        backend.stop()
+        backend.removeTap()
+        let (tail, onChunk): (Data?, ((Data) -> Void)?) = lock.withLock {
+            activeGeneration &+= 1
+            let tail = chunker.flush()
+            converter = nil
+            startingBatches = nil
+            return (tail, _onChunk)
+        }
+        // Let callbacks already queued emit in order before our tail and before stop() returns.
+        outputQueue.sync {}
+        if let tail { onChunk?(tail) }
     }
+
+    func drainOutputForTesting() { outputQueue.sync {} }
 
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
-        if converter == nil { converter = PCMConverter(from: buf.format) }
-        guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
-        onLevel?(AudioLevel.level(samples))
-        for c in chunker.push(samples) { onChunk?(c) }
+        let emission: (level: Double, chunks: [Data], onLevel: ((Double) -> Void)?, onChunk: ((Data) -> Void)?)? = lock.withLock {
+            if converter == nil { converter = PCMConverter(from: buf.format) }
+            guard let converter else { return nil }
+            let samples = converter.convert(buf)
+            guard !samples.isEmpty else { return nil }
+            return (AudioLevel.level(samples), chunker.push(samples), _onLevel, _onChunk)
+        }
+        guard let emission else { return }
+        emission.onLevel?(emission.level)
+        for c in emission.chunks { emission.onChunk?(c) }
+    }
+
+    func handleTap(_ buf: AVAudioPCMBuffer, generation: UInt64) {
+        lock.withLock {
+            guard generation == activeGeneration, let converter else { return }
+            let samples = converter.convert(buf)
+            guard !samples.isEmpty else { return }
+            let batch = (level: AudioLevel.level(samples), chunks: chunker.push(samples))
+            if startingBatches != nil {
+                startingBatches?.append(batch)
+                return
+            }
+            let onLevel = _onLevel
+            let onChunk = _onChunk
+            outputQueue.async {
+                onLevel?(batch.level)
+                for c in batch.chunks { onChunk?(c) }
+            }
+        }
     }
 }
 

@@ -99,6 +99,18 @@ def test_apprun_preserves_client_input_and_exit_status(appdir):
     assert (appdir / "brain.stopped").exists()
 
 
+def test_apprun_runs_when_stdin_is_closed(appdir):
+    result = subprocess.run(
+        ["/bin/sh", "-c", 'exec 0<&-; exec "$@"', "test", appdir / "AppRun", "--text", "fixture"],
+        env={**os.environ, "TEST_APPDIR": str(appdir), "TEST_EXIT": "23"},
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 23, result.stderr.decode()
+    assert (appdir / "client.input").read_text() == ""
+    assert (appdir / "brain.stopped").exists()
+
+
 def test_apprun_gives_the_brain_it_starts_and_the_client_one_owner_token(appdir):
     result = subprocess.run(
         [appdir / "AppRun"],

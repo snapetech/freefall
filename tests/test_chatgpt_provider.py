@@ -177,6 +177,31 @@ def test_a_cloned_repo_config_cannot_choose_the_codex_binary(tmp_path, monkeypat
 
 
 @posix_only
+@pytest.mark.parametrize("usual", [True, False])
+def test_codex_stops_resolving_path_after_the_first_trusted_match(monkeypatch, tmp_path, usual):
+    home = tmp_path / "home"
+    installed = make_exe(home / ".local/bin/codex" if usual else tmp_path / "tools/codex")
+    unused = str(tmp_path / "unused")
+    fallback = make_exe(Path(unused) / "codex")
+    resolved = []
+    realpath = os.path.realpath
+
+    def record(path, *args, **kwargs):
+        if path == unused:
+            resolved.append(path)
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", record)
+    env = {"PATH": unused if usual else os.pathsep.join([str(installed.parent), unused])}
+    assert chatgpt.find_codex(env=env, home=home) == str(installed)
+    assert not resolved
+    # A new request must check again if the first choice disappeared.
+    installed.unlink()
+    assert chatgpt.find_codex(env=env, home=home) == str(fallback)
+    assert resolved
+
+
+@posix_only
 def test_usual_install_folders_win_over_earlier_path_folders(tmp_path):
     home = tmp_path / "home"
     installed = make_exe(home / ".local/bin/codex")
@@ -447,6 +472,9 @@ def test_oversized_type_never_becomes_a_shorter_command():
     too_long = "type " + "a" * (MAX_TYPE_CHARS + 1)
     (line,) = chatgpt.split_lines({"lines": [too_long]})
     assert isinstance(parse_line(line), Rejected)
+
+    huge = "type " + "a" * (MAX_TYPE_CHARS + chatgpt.MAX_TYPE_LINE_CHARS)
+    assert chatgpt.split_lines({"lines": [huge]}) == []
 
     # Cutting inside the spaces would turn this into a valid command to type just "a".
     padded = "type a" + " " * 5000 + "b"
@@ -949,10 +977,9 @@ def test_signing_in_works_without_a_restart(codex):
             codex.mode("signed-out")
             with pytest.raises(ProviderError, match="not signed in"):
                 await ask()
-            signed_out = next(iter(chatgpt._CLIENTS.values()))
+            assert not chatgpt._CLIENTS  # a signed-out app-server is closed, never cached
             codex.mode("lines")  # the user ran `codex login`
             first = await ask()
-            assert signed_out.t.proc.returncode is not None  # its app-server is gone
             signed_in = next(iter(chatgpt._CLIENTS.values()))
             assert await ask() == first
             assert list(chatgpt._CLIENTS.values()) == [signed_in]  # and this one is kept

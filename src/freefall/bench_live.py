@@ -15,8 +15,11 @@ Clocks (all on the brain's session clock):
 For the first action the run also keeps where its time went:
   frame                the frame it was planned on reached the brain (capture)
   decided              the brain had the command (model response)
-  posted               the client posted the input (client clock, mapped)
+  posted               the client posted the input (estimated from a frame's clock offset)
   acked                the client's result reached the brain
+
+The decision and acknowledgement use the same clock. Frame delivery delay
+can shift the estimated input time, affecting both parts of that interval.
 
 `--clients headless,overlay` runs the same requests with the client's
 companion overlay on (the overlay the app shows) and without it.
@@ -38,7 +41,9 @@ import time
 import wave
 from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
+from typing import TextIO
 
 from .audio.sources import resample
 from .config import Config
@@ -91,6 +96,13 @@ class RunResult:
     guard_tripped: str | None = None
     actions: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+
+    @property
+    def decided_to_acked_ms(self) -> int | None:
+        """Use the two recorded session timestamps without changing the raw run format."""
+        if self.first_decided is None or self.first_acked is None:
+            return None
+        return round((self.first_acked - self.first_decided) * 1000)
 
 
 # ------------------------------------------------------------------ audio
@@ -154,6 +166,32 @@ def decision_cost(counter: dict) -> float:
 
 
 # ------------------------------------------------------------------ bench
+# The log's open and close run as executor futures, not asyncio.to_thread: a
+# cancelled to_thread drops the opened file, or a close still waiting for a
+# thread, and a task around it would be cancelled when asyncio.run ends.
+async def _open_log(path: Path) -> TextIO:
+    opening = asyncio.get_running_loop().run_in_executor(None, partial(path.open, "w", encoding="utf-8"))
+    try:
+        await asyncio.wait([opening])  # a cancel here leaves the open running
+    except asyncio.CancelledError:
+        opening.add_done_callback(_close_unclaimed_log)
+        raise
+    return opening.result()
+
+
+def _close_unclaimed_log(opening: asyncio.Future[TextIO]) -> None:
+    if opening.exception() is None:
+        fh = opening.result()
+        try:
+            opening.get_loop().run_in_executor(None, fh.close)
+        except RuntimeError:  # asyncio.run is ending and takes no more thread work
+            fh.close()
+
+
+async def _close_log(fh: TextIO) -> None:
+    await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, fh.close))
+
+
 class Bench:
     def __init__(self, cfg: Config, *, freefall: Path, fixture: Path, out_dir: Path, log=print):
         self.cfg = cfg
@@ -270,7 +308,8 @@ class Bench:
     async def client_up(self, log_path: Path, client: str = "headless"):
         before = set(self.hub.sessions)
         async with AsyncExitStack() as startup:
-            fh = startup.enter_context(log_path.open("w", encoding="utf-8"))
+            fh = await _open_log(log_path)
+            startup.push_async_callback(_close_log, fh)
             proc = await asyncio.create_subprocess_exec(
                 *self.client_args(client),
                 stdout=fh,
@@ -292,7 +331,8 @@ class Bench:
                         startup.pop_all()  # run_one now owns the client and log
                         return proc, s, fh
                     break
-        if "no capturable window" in log_path.read_text(encoding="utf-8", errors="replace"):
+        log_text = await asyncio.to_thread(log_path.read_text, encoding="utf-8", errors="replace")
+        if "no capturable window" in log_text:
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
             )
@@ -373,7 +413,12 @@ class Bench:
                 finally:
                     s.bench_live_trace = False
                 agent = s.live  # Keep this run's metrics even if the provider disconnects.
-                await asyncio.sleep(1.5)  # let the first frames reach the model
+                # Start timing only after the initial screen image has reached
+                # the live backend; a fixed sleep can expire before the frame
+                # worker gets scheduled on a busy event loop.
+                first_frame_deadline = time.monotonic() + 1.5
+                while agent.metrics.frames_sent == 0 and time.monotonic() < first_frame_deadline:
+                    await asyncio.sleep(0.01)
             stop = asyncio.Event()
             t0 = s.clock.now()
             r.speech_start, r.speech_end = t0 + span[0], t0 + span[1]
@@ -382,17 +427,26 @@ class Bench:
             if mode == "planner":
                 await audio
                 await s.receive(json.dumps({"type": "input.audio.end", "data": {}}))
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                if guard.tripped:
-                    raise GuardTripped(guard.tripped)
-                if r.search_done is None and (await self.read_label("result-label")) == EXPECT_SEARCH:
-                    r.search_done = s.clock.now()
-                if (await self.read_label("opened-label")) == EXPECT_OPEN:
-                    r.verified = s.clock.now()
+            # A label read can outlast the polling window. Use the same
+            # monotonic session timestamp for the deadline check and result.
+            deadline = s.clock.now() + timeout_s
+            while not guard.tripped and s.clock.now() < deadline:
+                if r.search_done is None:
+                    result = await self.read_label("result-label")
+                    observed = s.clock.now()
+                    if observed >= deadline or guard.tripped:
+                        break
+                    if result == EXPECT_SEARCH:
+                        r.search_done = observed
+                opened = await self.read_label("opened-label")
+                observed = s.clock.now()
+                if observed >= deadline or guard.tripped:
+                    break
+                if opened == EXPECT_OPEN:
+                    r.verified = observed
                     r.ok = True
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(min(0.05, deadline - observed))
             stop.set()
             if guard.tripped:
                 raise GuardTripped(guard.tripped)
@@ -504,8 +558,19 @@ def first_marks(r: RunResult, times: list[dict]) -> None:
         return round((y - x) * 1000) if x is not None and y is not None else None
 
     r.frame_to_decided_ms = gap(r.first_frame, r.first_decided)
-    r.decided_to_posted_ms = gap(r.first_decided, r.first_posted)
-    r.posted_to_acked_ms = gap(r.first_posted, r.first_acked)
+    # The client post time is mapped using a frame that may have taken
+    # longer to reach us than the acknowledgement. Keep the raw estimate,
+    # but omit both splits if it falls outside the session-clock interval.
+    # Allow one nanosecond for floating-point error at a tie.
+    posted = r.first_posted
+    if posted is not None and (
+        (r.first_decided is not None and posted < r.first_decided - 1e-9)
+        or (r.first_acked is not None and posted > r.first_acked + 1e-9)
+    ):
+        r.notes.append("First input timing split omitted because the estimated post is outside the action interval.")
+        posted = None
+    r.decided_to_posted_ms = gap(r.first_decided, posted)
+    r.posted_to_acked_ms = gap(posted, r.first_acked)
 
 
 async def assert_private(s):
@@ -566,6 +631,7 @@ def summary(results: list[RunResult]) -> list[dict]:
         "action_to_verified_ms",
         "end_to_verified_ms",
         "frame_to_decided_ms",
+        "decided_to_acked_ms",
         "decided_to_posted_ms",
         "posted_to_acked_ms",
     )
@@ -616,8 +682,15 @@ def table(results: list[RunResult]) -> str:
         ("First action -> verified (ms), median / p95 (n)", lambda rs: spread(r.action_to_verified_ms for r in rs)),
         ("Speech end -> verified (ms), median / p95 (n)", lambda rs: spread(r.end_to_verified_ms for r in rs)),
         ("First action: capture -> model response (ms)", lambda rs: spread(r.frame_to_decided_ms for r in rs)),
-        ("First action: model response -> input posted (ms)", lambda rs: spread(r.decided_to_posted_ms for r in rs)),
-        ("First action: input posted -> result back (ms)", lambda rs: spread(r.posted_to_acked_ms for r in rs)),
+        ("First action decision to acknowledgement (ms)", lambda rs: spread(r.decided_to_acked_ms for r in rs)),
+        (
+            "First action, model response -> input posted (estimated ms)",
+            lambda rs: spread(r.decided_to_posted_ms for r in rs),
+        ),
+        (
+            "First action, input posted -> result back (estimated ms)",
+            lambda rs: spread(r.posted_to_acked_ms for r in rs),
+        ),
         ("Frames to the model per minute", lambda rs: _fmt(median(r.frames_per_min for r in rs), 1)),
         ("Model calls (tool calls / planner turns)", lambda rs: _fmt(median(r.model_calls for r in rs), 1)),
         ("Decisions calls", lambda rs: _fmt(median(r.decisions for r in rs), 1)),

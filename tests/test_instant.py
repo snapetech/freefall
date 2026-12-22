@@ -88,6 +88,16 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("open the Downloads folder", "open", dict(text="Downloads")),
         ("open System Settings", "open", dict(text="System Settings")),
         ("open ~/Projects", "open", dict(text="~/Projects")),
+        ("open up Chrome", "open", dict(text="Chrome")),
+        ("Can you open up Google Chrome", "open", dict(text="Google Chrome")),
+        ("please open up the Downloads folder.", "open", dict(text="Downloads")),
+        ("open  up\u00a0Safari, please", "open", dict(text="Safari")),
+        ("Open up Amazon.com.", "open", dict(text="https://Amazon.com")),
+        ('open up "https://example.com/a?b=1"', "open", dict(text="https://example.com/a?b=1")),
+        # Names that begin with "up" stay whole.
+        ("open Upwork", "open", dict(text="Upwork")),
+        ("open Up Next", "open", dict(text="Up Next")),
+        ("open up-next", "open", dict(text="up-next")),
     ],
 )
 def test_grammar_matches(text, kind, extra):
@@ -122,6 +132,13 @@ def test_grammar_matches(text, kind, extra):
         "   ",
         "type",
         "open",
+        "open up",
+        "open up.",
+        "open it up",
+        "Open it up, please.",
+        "open this up",
+        "open up a new tab",
+        "open up Settings and turn on dark mode",
     ],
 )
 def test_everything_else_goes_to_the_model(text):
@@ -148,6 +165,8 @@ def test_padded_requests_match_or_fall_through_promptly():
         assert instant.match(f"press ctrl{gap}t") == instant.Intent("press", keys=("control", "t"))
         assert instant.match(f"open Downloads{gap}folder") == instant.Intent("open", text="Downloads")
         assert instant.match(f"open Notes{gap}and type hello") is None
+        assert instant.match(f"open up{gap}Notes") == instant.Intent("open", text="Notes")
+        assert instant.match(f"open{gap}it up") is None
         assert instant.match(f"scroll down,{gap}please continue") is None
         elapsed.append(time.perf_counter() - start)
     assert min(elapsed) < 0.05, elapsed
@@ -607,6 +626,7 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
         ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
         ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+        ("open up Spotify", 'open "Spotify"', "open_not_found", "no app or folder"),
     ],
 )
 def test_open_refusals_stay_instant_and_never_call_planner(

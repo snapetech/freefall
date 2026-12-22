@@ -49,11 +49,11 @@ class Capturer:
 
     def capture_once(self) -> Frame | None:
         t = self.clock.now()
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         img: Image.Image = self.backend.grab(self.display, self.max_edge)
         if self._stop.is_set() and threading.current_thread() is self._thread:
             return None
-        t1 = time.monotonic()
+        t1 = time.perf_counter()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
         with self.gate.candidate(img, t) as (keep, changed, score):
@@ -64,7 +64,7 @@ class Capturer:
                     newest.meta["verified_t"] = t
                 return None
             jpeg = encode_jpeg(img, self.jpeg_quality)
-            self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
+            self.stats["encode_ms"] = round((time.perf_counter() - t1) * 1000, 1)
             frame = Frame(
                 jpeg=jpeg,
                 width=img.width,

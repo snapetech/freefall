@@ -126,6 +126,48 @@ def test_url_is_not_compared_to_the_frontmost_app_name():
     assert not backend.posted
 
 
+@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize(
+    "kind, changed, dry, hint",
+    [
+        ("url", False, False, True),
+        ("url", True, False, False),
+        ("url", False, True, False),
+        (None, False, False, False),
+    ],
+)
+def test_open_link_feedback_needs_an_ack_and_no_visible_change(background, kind, changed, dry, hint):
+    from freefall.types import Frame
+
+    address = "https://example.org/page"
+    brain, provider, backend, _ = make(
+        [f'open "{address}"\n', 'say "Where is the page?"\n'],
+        platform="macos",
+        app_client=True,
+        background=background,
+        dry_run=dry,
+        app_response_timeout_s=0,
+        early_done_threshold=None,
+    )
+    send = brain.executor.execute
+
+    async def execute(cmd, frame):
+        result = await send(cmd, frame)
+        if cmd.verb == "open":
+            result.opened_kind = kind
+            if changed:
+                brain.ring.push(Frame(b"changed", frame.width, frame.height, brain.clock.now(), display=frame.display))
+        return result
+
+    brain.executor.execute = execute
+    asyncio.run(brain.run("Read the page heading"))
+    context = provider.calls[1]["messages"][1].content
+    feedback = next((line for line in context.splitlines() if line.startswith("Feedback: ")), "")
+    assert ("accepted the link request" in feedback) is hint
+    assert address not in feedback
+    assert not backend.posted
+
+
 def test_wire_opens_without_planner_and_refuses_unknown_scheme():
     async def run():
         async with client("dry-run", decider="local") as (ws, session):

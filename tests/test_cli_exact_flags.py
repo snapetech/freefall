@@ -27,3 +27,22 @@ def test_a_flag_prefix_is_an_error(argv, capsys):
 def test_whole_flags_still_parse():
     args = build_parser().parse_args(["run", "--text", "x", "--live", "--yes-live", "--no-confirm"])
     assert args.live and args.yes_live and args.text == "x"
+
+
+@pytest.mark.parametrize(
+    "argv, flag",
+    [
+        (["bench", "-n", "0"], "-n"),
+        (["bench", "-n", "-2"], "-n"),
+        (["bench", "--provider", "fake:demo", "--provider-n", "0"], "--provider-n"),
+    ],
+)
+def test_capture_benchmark_rejects_empty_work_before_setup(monkeypatch, capsys, argv, flag):
+    from freefall import cli
+
+    def unexpected_config(_):
+        pytest.fail("empty benchmarks must stop before configuration or capture")
+
+    monkeypatch.setattr(cli, "_config_from_args", unexpected_config)
+    assert cli.main(argv) == 2
+    assert f"{flag} must be at least 1" in capsys.readouterr().err

@@ -61,6 +61,11 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[A-Za-z][\w.-]*")
 EMAIL_OK = re.compile(r"@(example\.(com|org|net)|users\.noreply\.github\.com)$")
 _EMAIL_LOCAL_CHAR = re.compile(r"[\w.+-]")
 SKIP_DIRS = ("docs/",)  # the website: generated from a template the export already scanned
+# This checked-in Unicode corpus is generated from adversarial gate inputs,
+# including synthetic Windows paths and address-shaped strings. It contains no
+# machine or account data, and scanning its encoded examples as source text
+# produces false positives.
+SYNTHETIC_LEAK_FIXTURES = {"clients/brain/gate/tests/fixtures/gate_cases.json"}
 
 
 def _iter_emails(line: str):
@@ -100,6 +105,8 @@ def leaks() -> list[str]:
         except UnicodeDecodeError:
             continue  # binary
         rel = p.relative_to(ROOT)
+        if rel.as_posix() in SYNTHETIC_LEAK_FIXTURES:
+            continue
         for i, line in enumerate(text.splitlines(), start=1):
             if MACHINE_PATH.search(line):
                 problems.append(f"{rel}:{i}: machine path: {line.strip()[:160]}")

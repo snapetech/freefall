@@ -101,6 +101,23 @@ def _chain(exc: BaseException):
         e = e.__cause__ or e.__context__
 
 
+def _request_refusal(exc: BaseException) -> ProviderError | None:
+    """Identify the current HTTP refusal, looking through adapter wrappers."""
+    for e in _chain(exc):
+        if isinstance(e, ProviderError):
+            if e.status is not None:
+                return e if e.status in (401, 403) else None
+            if getattr(e, "code", None) is not None:
+                break  # An in-stream error is not an HTTP refusal.
+            # Older adapters supplied only this prefix. A quoted status in
+            # a parser error does not describe the current request.
+            if m := re.match(r"HTTP ([0-9]{3}) from \S+(?:: |$)", str(e)):
+                return e if m[1] in ("401", "403") else None
+        elif _network(e):
+            break
+    return None
+
+
 def _status(e: BaseException) -> int | None:
     status = getattr(e, "status", None) if isinstance(e, ProviderError) else None
     if status is None and isinstance(e, ProviderError):
@@ -122,7 +139,10 @@ def _network(e: BaseException) -> bool:
 def blip_delay(exc: BaseException) -> float | None:
     """Seconds to wait before planning the turn once more, or None when the
     failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
+    refusal = _request_refusal(exc)
     for e in _chain(exc):
+        if e is refusal:
+            return None  # An earlier network failure does not undo a refusal.
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
@@ -141,9 +161,34 @@ def next_step(exc: BaseException) -> str | None:
             return "Wait a minute or pick another model."
         if status in BLIP_STATUS:
             return "Try again in a minute or pick another model."
+        if _refused_on_this_computer(e):
+            return (
+                "Start your local model server (for Ollama: open the Ollama app or run `ollama serve`), then try again."
+            )
         if _network(e):
             return "Check your connection or proxy, then try again."
     return None
+
+
+def _refused_on_this_computer(e: BaseException) -> bool:
+    # Nothing listens at a loopback model server (Ollama, LM Studio, vLLM):
+    # the network and any proxy are not the cause.
+    import ipaddress
+
+    import httpx
+
+    if not isinstance(e, httpx.ConnectError):
+        return False
+    try:
+        host = e.request.url.host
+    except RuntimeError:  # raised without a request
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def unreadable_reply(exc: BaseException) -> bool:
@@ -156,6 +201,8 @@ def unreadable_reply(exc: BaseException) -> bool:
     work. Any other provider error is not this."""
     if not isinstance(exc, ProviderError):
         return False
+    if _request_refusal(exc) is not None:
+        return False  # The request was refused, even if the message quotes a parser error.
     text = str(exc).lower()
     return "xml syntax error" in text or "tool call parsing failed" in text
 
@@ -170,9 +217,9 @@ FAILED_REASONS = frozenset({"insufficient_system_resource", "error"})
 
 @dataclass
 class StreamTiming:
-    """Wall-clock marks (time.monotonic seconds) for one streamed request."""
+    """Marks for one streamed request, on SessionClock's clock (time.perf_counter seconds)."""
 
-    request_start: float = field(default_factory=time.monotonic)
+    request_start: float = field(default_factory=time.perf_counter)
     headers_at: float | None = None  # response headers received (transport done)
     first_token_at: float | None = None  # first non-empty text delta
     done_at: float | None = None
@@ -206,14 +253,14 @@ class StreamTiming:
 
     def mark_headers(self) -> None:
         if self.headers_at is None:
-            self.headers_at = time.monotonic()
+            self.headers_at = time.perf_counter()
 
     def mark_token(self) -> None:
         if self.first_token_at is None:
-            self.first_token_at = time.monotonic()
+            self.first_token_at = time.perf_counter()
 
     def mark_done(self) -> None:
-        self.done_at = time.monotonic()
+        self.done_at = time.perf_counter()
 
 
 @runtime_checkable

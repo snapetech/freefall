@@ -58,6 +58,9 @@ _POLITE = re.compile(
     r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+|por\s+favor[,\s]+|pode\s+)+",
     re.I,
 )
+# "open up Chrome" is "open Chrome", and "open it up" is "open it". A capital
+# Up may begin a name ("open Up Next"), so it stays.
+_OPEN_UP = re.compile(r"^(open)\s+(?:(it)\s+up\b|(?-i:up)(?=\s))", re.I)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\s(?:please|por\s+favor)[.!]*$", re.I)
@@ -145,8 +148,6 @@ _BROWSER_NAMES = frozenset(
         "mullvadbrowser",
         "duckduckgo",
         "librewolf",
-        "tor browser",
-        "mullvad browser",
         "waterfox",
         "floorp",
         "vivaldi",
@@ -292,6 +293,7 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    request = _OPEN_UP.sub(r"\1 \2", request)
     if match_open := re.fullmatch(r"(?:open|abrir)\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
@@ -621,3 +623,13 @@ def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, 
     if not (0 <= lx < w_pt and 0 <= ly < h_pt):
         return None
     return int(lx * frame.width / w_pt), int(ly * frame.height / h_pt)
+
+
+if __name__ == "__main__":
+    # Windows MSI preflight. This is the first turn, before any frame,
+    # frontmost-app report or scroll history. Only classify, never execute.
+    import sys
+
+    request = sys.stdin.buffer.read().decode("utf-8")
+    if match(request, platform="windows", app=sys.argv[1] or None) is not None:
+        sys.stdout.buffer.write(b"instant")

@@ -49,8 +49,10 @@ def serve_config(env, *argv):
     """The Config `freefall serve ARGV` would listen with (the server is not started)."""
     seen = {}
 
-    async def fake_serve(host, port, cfg):
+    async def fake_serve(host, port, cfg, *, on_listening=None):
         seen["cfg"] = cfg
+        if on_listening is not None:
+            on_listening()
 
     env.setattr(server_mod, "serve", fake_serve)
     args = cli.build_parser().parse_args(["serve", "--provider", PLANNER, *argv])
@@ -101,8 +103,10 @@ def test_the_apps_brain_without_an_openai_key_reports_no_openai_job(env, capsys)
     env.setenv("FREEFALL_APP_KEYS", "OPENROUTER_API_KEY")
     seen = {}
 
-    async def fake_serve(host, port, cfg):
+    async def fake_serve(host, port, cfg, *, on_listening=None):
         seen["cfg"] = cfg
+        if on_listening is not None:
+            on_listening()
 
     env.setattr(server_mod, "serve", fake_serve)
     args = cli.build_parser().parse_args(["serve", "--provider", "openrouter:google/gemini-3.1-flash-lite"])
@@ -119,8 +123,10 @@ def test_speech_to_text_turned_off_stays_off_with_a_deepseek_planner(env):
     assert cli._key_vendor("off") is None
     seen = {}
 
-    async def fake_serve(host, port, cfg):
+    async def fake_serve(host, port, cfg, *, on_listening=None):
         seen["cfg"] = cfg
+        if on_listening is not None:
+            on_listening()
 
     env.setattr(server_mod, "serve", fake_serve)
     args = cli.build_parser().parse_args(["serve", "--provider", "deepseek:deepseek-v4", "--only-named-hosted"])

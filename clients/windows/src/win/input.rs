@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -86,6 +87,23 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+/// Post one key or character to `h`.
+fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
+    // SAFETY: a pure mapping call.
+    let scan = |vk: u16| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+    match *m {
+        Msg::Key { msg, vk } => {
+            let extended = keys::EXTENDED_VKS.contains(&vk);
+            post(h, msg, vk as usize, background::key_lparam(msg, scan(vk), extended))
+        }
+        Msg::TypedKey { vk } => background::typed_key(vk, scan(vk))
+            .into_iter()
+            .try_for_each(|(msg, w, l)| post(h, msg, w, l)),
+        Msg::Char { unit } => post(h, background::WM_CHAR, unit as usize, 1),
+        _ => Ok(()),
+    }
+}
+
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
@@ -125,22 +143,12 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     background::point_lparam(screen.x, screen.y),
                 )?;
             }
-            Msg::Key { msg, vk } => {
+            Msg::Key { .. } | Msg::TypedKey { .. } | Msg::Char { .. } => {
                 let h = match focus {
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
-                // SAFETY: a pure mapping call.
-                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
-                let extended = keys::EXTENDED_VKS.contains(&vk);
-                post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
-            }
-            Msg::Char { unit } => {
-                let h = match focus {
-                    Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
-                };
-                post(h, background::WM_CHAR, unit as usize, 1)?;
+                post_typed(h, &m)?;
             }
             Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
         }
@@ -148,7 +156,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
     Ok("pid-events")
 }
 
-fn input(r: &Record) -> Option<INPUT> {
+fn input(r: &Record, swapped: bool) -> Option<INPUT> {
     Some(match *r {
         Record::Mouse { dx, dy, data, flags } => INPUT {
             r#type: INPUT_MOUSE,
@@ -157,7 +165,7 @@ fn input(r: &Record) -> Option<INPUT> {
                     dx,
                     dy,
                     mouseData: data as u32,
-                    dwFlags: MOUSE_EVENT_FLAGS(flags),
+                    dwFlags: MOUSE_EVENT_FLAGS(if swapped { keys::swap_buttons(flags) } else { flags }),
                     time: 0,
                     dwExtraInfo: EXTRA_INFO,
                 },
@@ -181,7 +189,9 @@ fn input(r: &Record) -> Option<INPUT> {
 
 /// One SendInput call; returns how many records Windows accepted.
 fn send(records: &[Record]) -> usize {
-    let inputs: Vec<INPUT> = records.iter().filter_map(input).collect();
+    // SAFETY: a plain system metric read, at each send so a setting change applies immediately.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let inputs: Vec<INPUT> = records.iter().filter_map(|r| input(r, swapped)).collect();
     if inputs.is_empty() {
         return records.len();
     }
@@ -333,5 +343,85 @@ impl WinInput {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+
+    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GetMessageW, IsWindowVisible,
+        MSG, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXT, WS_POPUP,
+    };
+    use windows::core::{PCWSTR, w};
+
+    use super::*;
+
+    /// A text control that is never shown, in this process, on a thread with
+    /// an ordinary message loop that spends `each` on every message.
+    fn editor(class: PCWSTR, each: Duration) -> HWND {
+        let class = class.0 as usize;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let style = WS_POPUP | WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32);
+            // SAFETY: a window of this thread, with its message loop; the class name is static.
+            unsafe {
+                let _ = LoadLibraryW(w!("msftedit.dll"));
+                let class = PCWSTR(class as *const u16);
+                let ex = WINDOW_EX_STYLE(0);
+                let h = CreateWindowExW(ex, class, w!(""), style, 0, 0, 400, 200, None, None, None, None).unwrap();
+                assert!(!IsWindowVisible(h).as_bool());
+                tx.send(h.0 as isize).unwrap();
+                let mut m = MSG::default();
+                while GetMessageW(&mut m, None, 0, 0).as_bool() {
+                    std::thread::sleep(each);
+                    // No key is down for this thread, whatever is held on the real
+                    // keyboard: with Ctrl, a Return or Tab becomes something else.
+                    let _ = SetKeyboardState(&[0; 256]);
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+        });
+        HWND(rx.recv().unwrap() as *mut _)
+    }
+
+    /// The text once the app has all `n` characters (or 30 s went by).
+    fn arrived(h: HWND, n: usize) -> String {
+        let start = Instant::now();
+        loop {
+            let mut b = vec![0u16; 4096];
+            let (len, at) = (WPARAM(b.len()), LPARAM(b.as_mut_ptr() as isize));
+            // SAFETY: the buffer outlives the call and its length is passed.
+            let got = unsafe { SendMessageW(h, WM_GETTEXT, Some(len), Some(at)) }.0 as usize;
+            let text = String::from_utf16_lossy(&b[..got]).replace("\r\n", "\n");
+            if text.chars().count() >= n || start.elapsed() > Duration::from_secs(30) {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn background_typing_keeps_line_breaks_and_tabs_in_place() {
+        // Typed as separate lines, one right behind the other.
+        let mail = ["The report is ready. ", "Dear team,\n\nThanks,\n\tMe", " and you\n"];
+        for each in [Duration::ZERO, Duration::from_millis(1)] {
+            for (name, class) in [("EDIT", w!("EDIT")), ("rich edit", w!("RICHEDIT50W"))] {
+                for lines in [&["one line"][..], &["line one\nline two"], &["Name\tValue"], &mail] {
+                    let h = editor(class, each);
+                    for line in lines {
+                        let msgs = background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap();
+                        msgs.iter().for_each(|m| post_typed(h, m).unwrap());
+                    }
+                    let want = lines.concat();
+                    assert_eq!(arrived(h, want.chars().count()), want, "{name}, {each:?} a message");
+                }
+            }
+        }
     }
 }

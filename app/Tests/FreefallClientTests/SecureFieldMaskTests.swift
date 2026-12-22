@@ -306,6 +306,28 @@ import Testing
         #expect(logs.count == 1 && logs[0].contains("stopped at its limit"))
     }
 
+    // MARK: Manual accessibility lifetime
+
+    @Test func aFlippedAppLeftIdleIsTakenBackAndAskedAgainLater() {
+        typealias Ledger = SecureFieldMask.ManualLedger
+        let left = ProcessIdentity(pid: 41, startSec: 1, startUsec: 0)
+        let front = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        var ledger = Ledger()
+        #expect(ledger.record(left, .flipped, now: 0))
+        #expect(ledger.record(front, .flipped, now: 0))
+        // Still checked recently: nothing is taken back yet.
+        ledger.touch(front, now: Ledger.idleRestoreAfter)
+        #expect(ledger.takeIdle(except: front, now: Ledger.idleRestoreAfter - 1).isEmpty)
+        // Left idle past the limit while another app is checked: taken back.
+        #expect(ledger.takeIdle(except: front, now: Ledger.idleRestoreAfter) == [left])
+        #expect(ledger.flipped == [front])
+        // Forgotten, so capture asks again if it returns to that app.
+        #expect(ledger.due(left, now: Ledger.idleRestoreAfter))
+        // The app being checked is never taken back however long it runs.
+        #expect(ledger.takeIdle(except: front, now: Ledger.idleRestoreAfter * 100).isEmpty)
+        #expect(ledger.flipped == [front])
+    }
+
     // MARK: A hung app
 
     @Test func aHungProbeNeverStallsCapture() {

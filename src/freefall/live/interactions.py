@@ -48,7 +48,7 @@ from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..redact import redact
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage, resample_pcm16
+from .base import LiveEvent, MissingLiveKey, Usage, resample_pcm16
 
 DEFAULT_MODEL = "gemini-live-duplex-1"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -133,7 +133,7 @@ class GeminiInteractionsBackend:
         connector=connect,
     ):
         if not api_key:
-            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+            raise MissingLiveKey("Gemini", "GEMINI_API_KEY")
         self.model = model.removeprefix("models/")
         self.name = f"gemini-duplex:{self.model}"
         self._key = api_key

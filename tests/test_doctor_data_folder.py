@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 
 import pytest
@@ -51,11 +52,37 @@ def test_a_notes_file_that_cannot_be_read_is_named(tmp_path):
     assert "freefall notes clear" in text
 
 
+@pytest.mark.parametrize(
+    ("contents", "problem"),
+    [(b"\xff", "not valid UTF-8"), (b"", "not valid JSON"), (b'{"version": 2, "apps": {}}', "unsupported version")],
+)
+def test_doctor_reports_unusable_notes_and_still_checks_other_stores(tmp_path, contents, problem):
+    (tmp_path / "app-notes.json").write_bytes(contents)
+    (tmp_path / "runs").mkdir()
+    text = joined(datadir.report(tmp_path))
+    assert "app-notes.json" in text and problem in text and "freefall notes clear" in text
+    assert "runs/" in text
+
+
 def test_a_task_store_that_is_not_a_database_is_named(tmp_path):
     (tmp_path / "tasks.sqlite").write_bytes(b"not a database at all\n" * 40)
     text = joined(datadir.report(tmp_path))
     assert "tasks.sqlite" in text
     assert "cannot be" in text
+
+
+def test_a_task_store_in_a_uri_sensitive_profile_is_read_correctly(tmp_path):
+    profile = tmp_path / "Profile #1 %23"
+    profile.mkdir()
+    path = profile / "tasks.sqlite"
+    db = sqlite3.connect(path)
+    try:
+        db.execute("CREATE TABLE tasks (id INTEGER)")
+    finally:
+        db.close()
+    items = datadir.stores(profile)
+    assert len(items) == 1 and items[0].name == "tasks.sqlite" and items[0].problem == ""
+    assert list(tmp_path.iterdir()) == [profile]
 
 
 def test_a_catalog_file_that_is_not_json_is_named(tmp_path):

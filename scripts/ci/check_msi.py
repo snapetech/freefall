@@ -33,6 +33,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+from typing import TextIO
 
 UPGRADE_CODE = "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"
 # Paths under the install folder, compared without case.
@@ -287,6 +288,14 @@ def runtime_imports(data: bytes) -> list[str]:
     return [n for n in pe_imports(data) if VC_RUNTIME.match(n)]
 
 
+def _print_result(message: str, stream: TextIO) -> None:
+    """Keep filenames readable when a redirected stream uses a legacy encoding."""
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        message = message.encode(encoding, errors="backslashreplace").decode(encoding)
+    print(message, file=stream)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3 or argv[1] not in ("tables", "imports"):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
@@ -299,9 +308,12 @@ def main(argv: list[str]) -> int:
         found = [f"needs {n}, which a clean Windows does not have" for n in runtime_imports(target.read_bytes())]
         what = f"{target.name}: the client"
     for p in found:
-        print(f"{what}: {p}", file=sys.stderr)
+        _print_result(f"{what}: {p}", sys.stderr)
     if not found:
-        print(f"{what} is complete" if argv[1] == "tables" else f"{what} needs no Visual C++ runtime DLL")
+        _print_result(
+            f"{what} is complete" if argv[1] == "tables" else f"{what} needs no Visual C++ runtime DLL",
+            sys.stdout,
+        )
     return 1 if found else 0
 
 

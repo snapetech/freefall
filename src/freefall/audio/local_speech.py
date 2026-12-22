@@ -29,9 +29,13 @@ from typing import Callable, Iterable
 
 import httpx
 
+from .utterance import heard_speech
+from .vad import rms_dbfs
+
 RATE = 16_000
 THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
+WHISPER_S = 30  # onnx-asr gives Whisper the first 30 s of a recording and drops the rest without an error
 
 
 if sys.platform == "win32":
@@ -77,19 +81,19 @@ MODELS = {
     "parakeet:v3": LocalModel(
         "parakeet-tdt-0.6b-v3-int8",
         "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        "2b137ccbd5ba5421c1e1391a227af0ab94a9beb5",
         {
-            "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
+            "config.json": ("config.json", 221, "eaab520009b972fb278a2ecdadb80661031aac7d14cda8b23b6a89eefe1ddd1c"),
             "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
             "decoder_joint-model.int8.onnx": (
                 "decoder_joint-model.int8.onnx",
-                18202004,
-                "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+                23543873,
+                "d72f8bc415771d70a03ce0bc5cb4d585ea1affb38d6c8177b44552915e5863b6",
             ),
             "encoder-model.int8.onnx": (
                 "encoder-model.int8.onnx",
-                652183999,
-                "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+                636386400,
+                "e8d4ad9e39f32d3fa75d7b688bd125fb9e4e471f84ef633254d8407982c80642",
             ),
         },
         "nemo-conformer-tdt",
@@ -100,19 +104,19 @@ MODELS = {
     "canary:180m-flash": LocalModel(
         "canary-180m-flash-mix",
         "istupakov/canary-180m-flash-onnx",
-        "a9b578f6113a23995e1e75224ead44db1582e74b",
+        "a5a8427ca53ed2a2f3e7ef61b7bb5fe9c77b50cb",
         {
             "config.json": ("config.json", 193, "9aaa81c1b2c812b338e9ad4fbe008ce5e8f0dea54adcf7730b5409af0e494734"),
             "vocab.txt": ("vocab.txt", 53555, "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77"),
             "decoder-model.mix.onnx": (
                 "decoder-model.int8.onnx",
-                85218444,
-                "e606b2a5560c1d6f2438c81bca47788ba2a23fa084d2175bb3671d164dc80a2a",
+                85230868,
+                "ee46ef52e0c998483814808e6fac5e7bb004e1356aadd478b237fb15798fc5bd",
             ),
             "encoder-model.mix.onnx": (
                 "encoder-model.onnx",
-                497039619,
-                "412ba7a5e2c8c4b925ac3a3d7c2447e631c4d19c7908311a0709c3db36eb051f",
+                497185209,
+                "26bb3b5d51019dc52ab2896204e39544b1df38612c36a9f653db44380fa37bff",
             ),
         },
         "nemo-conformer-aed",
@@ -261,8 +265,16 @@ def install(
     done = 0
     client = http or httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0))
     try:
+        copy_roots = tuple(other_copies() if copies is None else copies)
         for name, (remote, size, sha) in model.files.items():
             target = folder / name
+            if target.is_file() and target.stat().st_size == size:
+                with target.open("rb") as current:
+                    verified = hashlib.file_digest(current, "sha256").hexdigest() == sha
+                if verified:
+                    done += size
+                    progress(done / total)
+                    continue
 
             # The helper runs within this iteration with these file values.
             def save(chunks: Iterable[bytes], target=target, size=size, sha=sha, done=done) -> bool:
@@ -290,7 +302,7 @@ def install(
                     while chunk := f.read(CHUNK):
                         yield chunk
 
-            sources = [target, *(d / model.folder / remote for d in (other_copies() if copies is None else copies))]
+            sources = (d / model.folder / remote for d in copy_roots)
             try:
                 ok = any(p.is_file() and p.stat().st_size == size and save(read(p)) for p in sources)
                 if not ok:
@@ -299,6 +311,15 @@ def install(
                     ) as resp:
                         resp.raise_for_status()
                         ok = save(resp.iter_bytes(CHUNK))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    raise LocalSpeechError(
+                        f"Download failed: the files for {spec} are no longer at the pinned revision. "
+                        "They moved upstream. Pick another speech model in Settings > Voice for now."
+                    ) from exc
+                raise LocalSpeechError(
+                    f"Download failed ({type(exc).__name__}). Check your connection and try again."
+                ) from exc
             except httpx.HTTPError as exc:
                 raise LocalSpeechError(
                     f"Download failed ({type(exc).__name__}). Check your connection and try again."
@@ -393,6 +414,28 @@ class Model:
         return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
 
 
+def whisper_pieces(pcm: bytes, rate: int) -> list[bytes]:
+    """The recording in pieces Whisper hears to the end, each cut in a pause.
+
+    A cut goes in the quietest 0.1 s of a 5 s stretch that ends by the limit.
+    What is left is halved once it fits in two pieces: Whisper guesses the
+    language and the words badly from a second or two of sound. A piece without
+    any sound is left out, because Whisper writes words for silence too."""
+    pcm = pcm[: len(pcm) // 2 * 2]
+    limit = WHISPER_S * rate * 2
+    if len(pcm) <= limit:
+        return [pcm]
+    window, half_search = rate // 10 * 2, rate * 5 // 2 * 2
+    pieces = []
+    while len(pcm) > limit:
+        middle = min(len(pcm) // 4 * 2, limit - half_search)
+        starts = range(middle - half_search, middle + half_search - window + 1, window // 4 * 2)
+        cut = min(starts, key=lambda i: rms_dbfs(pcm[i : i + window])) + window // 4 * 2
+        pieces.append(pcm[:cut])
+        pcm = pcm[cut:]
+    return [piece for piece in (*pieces, pcm) if heard_speech(piece, rate)]
+
+
 _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
@@ -405,7 +448,10 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
                 raise LocalSpeechError(why)
             _model = None  # free the other one first
             _model = Model(spec)
-        return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
+        if pcm is None:
+            return ""
+        pieces = whisper_pieces(pcm, rate) if MODELS[spec].kind == "whisper" else [pcm]
+        return " ".join(filter(None, (_model.transcribe(piece, rate, language_hint) for piece in pieces)))
 
 
 def preload(spec: str) -> None:

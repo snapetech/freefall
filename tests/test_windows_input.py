@@ -24,7 +24,7 @@ def backend(monkeypatch):
 
     monkeypatch.setattr("freefall.act.windows.time", SimpleNamespace(sleep=lambda _s: None))
     instance = WindowsBackend.__new__(WindowsBackend)
-    instance._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 30)
+    instance._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 30, GetSystemMetrics=lambda index: 0)
     instance._virtual_screen = lambda: (0, 0, 1920, 1080)
     sent: list = []
     instance._dispatch = sent.append
@@ -145,6 +145,22 @@ def test_mouse_buttons_and_double_click(backend):
     assert [i.mi.dwFlags for i in sent[-1]] == [W.MOUSEEVENTF_RIGHTUP]
     b.post(OSEvent("mouse_move", 30, 40))  # move with a held button is a drag on Windows too
     assert [i.mi.dwFlags for i in sent[-1]] == [W.MOUSEEVENTF_MOVE | W.MOUSEEVENTF_ABSOLUTE | W.MOUSEEVENTF_VIRTUALDESK]
+
+
+def test_swapped_mouse_buttons_send_the_users_left_click(backend):
+    from freefall.act import windows as W
+    from freefall.act.events import OSEvent
+
+    b, sent = backend
+    b._user32.GetSystemMetrics = lambda index: int(index == W.SM_SWAPBUTTON)
+    for button, down, up in (
+        ("left", W.MOUSEEVENTF_RIGHTDOWN, W.MOUSEEVENTF_RIGHTUP),
+        ("right", W.MOUSEEVENTF_LEFTDOWN, W.MOUSEEVENTF_LEFTUP),
+        ("middle", W.MOUSEEVENTF_MIDDLEDOWN, W.MOUSEEVENTF_MIDDLEUP),
+    ):
+        b.post(OSEvent("mouse_down", button=button))
+        b.post(OSEvent("mouse_up", button=button))
+        assert [i.mi.dwFlags for i in sent[-2] + sent[-1]] == [down, up]
 
 
 def test_scroll_directions_and_wheel_units(backend):

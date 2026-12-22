@@ -263,11 +263,8 @@ impl UiaAct {
 /// typed text is appended to it. `background` is the session mode: in
 /// Background mode the client must not steal foreground focus (#747), so
 /// actions whose whole point is focusing are refused with a recoverable
-/// `background_focus` error the planner can work around (invoke by
-/// coordinate, or switch modes). Invoke/SetValue still run: refusing
-/// them would break background element work entirely, and whether the
-/// target window incidentally activates is the app's doing, reported
-/// honestly in the issue thread for the maintainer's call.
+/// `background_focus` error. WinAx disables UIA's automatic focus before
+/// pattern actions. A control can still take focus while handling an action.
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
     if e.is_password {
         return Err("bad_command: secure text fields are never read or typed by element".into());

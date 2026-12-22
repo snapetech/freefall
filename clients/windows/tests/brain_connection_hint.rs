@@ -14,27 +14,27 @@ fn run(url: &str) -> (Option<i32>, String) {
 }
 
 #[test]
-fn a_refused_brain_says_how_to_start_one() {
+fn only_a_refused_connection_suggests_starting_the_brain() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
-    drop(listener);
+    let (closed, peer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (connection, _) = listener.accept().unwrap();
+        connection.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(listener);
+        closed.send(()).unwrap();
+    });
+    let (code, error) = run(&url);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("handshake failed:"), "{error}");
+    assert!(!error.contains("freefall-brain.cmd"), "{error}");
+
+    // A second test could bind the port freed by the refusal check. Reuse
+    // this address only after our peer has closed its listener.
+    peer.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the client did not reach the test listener");
     let (code, error) = run(&url);
     assert_eq!(code, Some(1));
     assert!(error.contains("cannot reach the brain:"), "{error}");
     assert!(error.contains("freefall-brain.cmd"), "{error}");
-}
-
-#[test]
-fn a_failed_handshake_keeps_its_own_error() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
-    let peer = std::thread::spawn(move || {
-        let (connection, _) = listener.accept().unwrap();
-        connection.shutdown(std::net::Shutdown::Both).unwrap();
-    });
-    let (code, error) = run(&url);
-    peer.join().unwrap();
-    assert_eq!(code, Some(1));
-    assert!(error.contains("handshake failed:"), "{error}");
-    assert!(!error.contains("freefall-brain.cmd"), "{error}");
 }

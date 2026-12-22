@@ -29,6 +29,7 @@ SUMS_NAME=SHA256SUMS
 TMP=""
 MNT=""
 STAGE=""
+PUBLISHED=0
 
 say() { printf '%s\n' "$*"; }
 fail() {
@@ -40,8 +41,19 @@ cleanup() {
   if [ -n "$MNT" ]; then
     hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT" >/dev/null 2>&1 || true
   fi
-  if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+  if [ -n "$STAGE" ]; then cleanup_stage; fi
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
+}
+
+cleanup_stage() {
+  previous="$STAGE/previous.app"
+  if [ "$PUBLISHED" = 0 ] && { [ -e "$previous" ] || [ -L "$previous" ]; }; then
+    if [ -e "$app" ] || [ -L "$app" ] || ! mv "$previous" "$app"; then
+      printf 'Previous Freefall.app preserved at %s\n' "$previous" >&2
+      return
+    fi
+  fi
+  rm -rf "$STAGE"
 }
 
 release_base() {
@@ -129,15 +141,26 @@ install_macos() {
 
   mkdir -p "$DEST" || fail "cannot create $DEST"
   [ -w "$DEST" ] || fail "cannot write to $DEST"
-  STAGE=$(mktemp -d "$DEST/.Freefall.app.installing.XXXXXX") || fail "cannot create a staging directory in $DEST"
-  ditto "$MNT/Freefall.app" "$STAGE/Freefall.app" || fail "could not copy Freefall.app to $DEST"
+  app="$DEST/Freefall.app"
+  work="$DEST/.Freefall.app.installing"
+  # A fixed staging directory serializes installs; an existing one may hold
+  # the previous app from a failed update and must be reviewed before retrying.
+  mkdir "$work" || fail "could not create $work; check for another install or a preserved app there"
+  STAGE="$work"
+  ditto "$MNT/Freefall.app" "$STAGE/staged.app" || fail "could not copy Freefall.app to $DEST"
   hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT" >/dev/null 2>&1 || true
   MNT=""
 
-  if [ -e "$DEST/Freefall.app" ]; then
-    rm -rf "$DEST/Freefall.app" || fail "could not replace $DEST/Freefall.app"
+  if [ -e "$app" ] || [ -L "$app" ]; then
+    mv "$app" "$STAGE/previous.app" || fail "could not move the previous Freefall.app aside"
   fi
-  mv "$STAGE/Freefall.app" "$DEST/Freefall.app" || fail "could not move Freefall.app into $DEST"
+  if [ -e "$app" ] || [ -L "$app" ]; then
+    fail "another Freefall.app appeared at $app during installation"
+  fi
+  mv "$STAGE/staged.app" "$app" || fail "could not move Freefall.app into $DEST"
+  PUBLISHED=1
+  cleanup_stage
+  STAGE=""
   # Only this app, and only after its checksum matched.
   xattr -dr com.apple.quarantine "$DEST/Freefall.app" 2>/dev/null || true
   say "Installed $DEST/Freefall.app"

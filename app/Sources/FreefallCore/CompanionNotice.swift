@@ -77,6 +77,15 @@ public struct CompanionNotice: Equatable, Sendable {
     static let networkStep = "Check your connection or proxy, then try again."
 
     static func modelProblem(_ lower: String) -> (short: String, step: String)? {
+        // Only the reason describes the error. Model tags can contain dates
+        // like 20240401, which would otherwise look like an HTTP 401.
+        var lower = lower[...]
+        if lower.hasPrefix("model call failed (") {
+            guard let end = lower.range(of: "): ") else { return nil }
+            lower = lower[end.upperBound...]
+            let start = "Start your local model server"
+            if lower.hasPrefix(start.lowercased() + " ") { return (start, start) }
+        }
         if lower.contains("401") || lower.contains("403") || lower.contains("api key") || lower.contains("unauthorized") {
             return ("The model refused the key", keyStep)
         } else if lower.contains("429") || lower.contains("quota") || lower.contains("rate limit") {
@@ -95,7 +104,7 @@ public struct CompanionNotice: Equatable, Sendable {
         let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
                      "audio", "audio_busy", "audio_empty", "capture_start"]
         guard !named.contains(code), let step = modelProblem(full.lowercased())?.step else { return full }
-        let known = [keyStep, quotaStep, slowStep, networkStep, "Re-enter the key", "Wait a minute",
+        let known = [step, keyStep, quotaStep, slowStep, networkStep, "Re-enter the key", "Wait a minute",
                      "Try again in a minute", "Check your connection"]
         if known.contains(where: { full.contains($0) }) { return full }
         return full + (full.hasSuffix(".") ? " " : ". ") + step

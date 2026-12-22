@@ -131,7 +131,8 @@ extension OnboardingView {
                 Text("No signed-in agent found on this Mac. Set one up below.")
                     .font(.callout).foregroundStyle(OB.ink2)
                     .obLabel("No signed-in agent found on this Mac. Set one up below.")
-            } else {
+            }
+            if !signedInCLIs.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(Array(signedInCLIs.enumerated()), id: \.element) { i, cli in
                         if i > 0 { Rectangle().fill(OB.line).frame(height: 1).padding(.leading, 58) }
@@ -141,7 +142,7 @@ extension OnboardingView {
                 .background(RoundedRectangle(cornerRadius: 14).fill(OB.card))
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(OB.line, lineWidth: 1))
             }
-            if !checkingAccounts, [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
+            if [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Codex is on this Mac but not signed in with ChatGPT. Sign in to use your ChatGPT plan, with no API key.")
                         .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
@@ -200,6 +201,7 @@ extension OnboardingView {
     }
 
     func use(_ cli: AgentCLI) {
+        guard state.agentAccounts[cli] == .signedIn else { return }
         switch cli.route {
         case .provider(let name): pick(name)
         case .manual(let name):

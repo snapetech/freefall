@@ -150,7 +150,7 @@ flowchart LR
 - **Native macOS app.** A menu-bar app with push to talk (hold the talk shortcut, ⌃Space by default), an on-screen companion that shows where it is about to act, and four input modes: Dry-run, Background (works inside another app while your pointer stays put), Drive, and Guide (explains, points and draws, never acts). See [The macOS app](#the-macos-app).
 - **Spoken replies, off by default.** Answers are written on screen. Turn on Speak replies (Settings > Voice) and every reply is spoken as it arrives, on your Mac with no key and no network. An OpenAI voice is optional. The talk shortcut (⌃Space by default) or Esc stops it at once.
 - **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. Or your ChatGPT plan, with no API key, through the Codex CLI you already signed in with. No vendor SDKs; every adapter is a thin HTTP client.
-- **The best model by default.** On first launch Freefall picks the best working model from the public benchmark ([BENCHMARKS.md](BENCHMARKS.md)), one that passed every safety check, and keeps that pick. A model you choose always wins.
+- **The best model by default.** On first launch Freefall picks the best working model from the public benchmark ([BENCHMARKS.md](BENCHMARKS.md)), one that passed every safety check, and keeps that pick. On Mac, automatic selection can finish as soon as Codex confirms a ChatGPT plan, without waiting for Ollama’s model list. A model you choose always wins.
 - **Sign in with ChatGPT (Mac).** One click runs the Codex sign-in and switches to your ChatGPT plan, with the usual disclosure first.
 - **Full-duplex Live voice (opt-in).** Google's gemini-live-duplex-1 listens while it talks: talk over it and its voice and running actions stop; say "stop" and the work stops. See [Live mode](#live-mode-preview).
 - **Consent before the first frame on Windows and Linux.** The client names every hosted service that gets your screen and sends nothing until you agree.
@@ -234,6 +234,15 @@ freefall notes                                                         # list th
 freefall notes remove Mail                                             # or: freefall notes clear
 ```
 
+## Search local CLI tasks
+
+`freefall history "release" --status done --limit 5` finds the five newest matching
+tasks created by `freefall run`. Matching ignores case and treats the query as literal
+text in titles or attached notes. Omit the query to browse. Use `--json` for an array of
+IDs, titles and stored states. Titles may be private. Note bodies stay out of the output.
+This reads the configured profile’s `tasks.sqlite` without creating it. The stored state
+does not indicate that a process is still running. App and MCP sessions have separate stores.
+
 ## Live mode (preview)
 
 Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
@@ -244,6 +253,8 @@ Live mode keeps one realtime multimodal model connected: it hears you continuous
 - **Providers.** `live_provider` in `freefall.toml`: `gemini-live:<model>` (default) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
 
 Turn it on with **Live** in the app's popover, or headless with `app/build/freefall-client connect --target-app FixtureApp --mode background --live`. The headless client sends no microphone audio: Live sees the screen but does not hear you, so it is for tests and benchmarks, and its optional overlay never shows Listening. To talk to Live, use the app. `freefall bench live` compares Live mode with the planner loop on `FixtureApp`. It reports the runs, success rate, and median and p95 latencies. For the first action it also splits the time into capture to model response, model response to input posted, and posted to result back. Add `--clients headless,overlay` to run the same requests with the companion overlay the app shows. Every run, failures included, goes to `results.json`.
+
+With OpenAI Realtime, Live uses recent speech item IDs to keep a late transcription from replacing the current caption.
 
 Live mode is a preview. Results with real models are still being measured, and the OpenAI Realtime backend has not been run against the live API yet.
 
@@ -296,7 +307,11 @@ The on-device Canary model uses this setting for English (`en`), French (`fr`), 
 | Microphone | push to talk, open only while the talk shortcut (⌃Space by default) is held |
 | Input Monitoring | only if macOS refuses the listen-only input tap without it |
 
+If Settings or onboarding shows **Frame received**, a recent frame reached Freefall but macOS has not confirmed Screen Recording access. The button opens System Settings so you can check the grant.
+
 If screen capture cannot start, the overlay says why. Check Screen Recording for Freefall under System Settings > Privacy & Security; after granting it, quit and reopen Freefall, since macOS applies the permission only to a new launch. In Private mode, select an app and keep its window visible on the current desktop, then reconnect. Private mode never falls back to sharing your whole display.
+
+On macOS, if AppKit reports an invalid process ID for a running app such as Device Hub, Freefall checks the owners of visible windows. It uses a process only if exactly one owner matches the running app. If identification fails, bring the target window onto the current desktop and retry.
 
 **Four modes.** Pick one in the popover.
 
@@ -381,7 +396,16 @@ Tools:
 
 Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
 
+If the app connects during a local dry run, `freefall_tasks` lists the local session while it is busy. Poll `freefall_task_status` with the original ID to read the outcome. Once the run finishes, a new successful app list or lookup of a different app task can close the idle local session. A reply to an older query leaves newer local results available.
+
 ## Use any model
+
+To shortlist planners before going offline, run `freefall models --provider openrouter --refresh`
+(or use `vercel`). Later, run `freefall models --provider openrouter --offline --vision --tools --min-context 32000`.
+This reads only the saved catalog, shows its age via the fetch date and excludes unknown window sizes.
+A missing or unusable cache gives an error without a network request. Add `--json` for scripts.
+Use `--tested` to restrict results to the packaged benchmark list, which may be empty.
+The shortlist does not change the provider or make a hosted model run offline.
 
 | Provider string | Uses |
 |---|---|

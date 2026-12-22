@@ -501,6 +501,44 @@ import Testing
         #expect(refused([base], 50, 50))
     }
 
+    @Test func dockFullscreenWindowDoesNotBlock() {
+        let target: Int32 = 500, dock: Int32 = 600, other: Int32 = 601
+        let display = CGRect(x: 0, y: 0, width: 3008, height: 1692)
+        func refused(_ info: [[String: Any]], _ x: Double, _ y: Double) -> Bool {
+            let stack = Executor.clickStack(info, target: target, own: 700, ownClickThrough: [], ownTakingClicks: [],
+                                            dockPids: [dock], displays: [display])
+            return CaptureSource.offWindow([OSEvent(.mouseDown, x: x, y: y)], stack: stack, pointer: (0, 0)) != nil
+        }
+        let finder = row(target, layer: 0, 1044, 314, 920, 436)
+        let dockWindow = [row(dock, layer: 20, 0, 0, 3008, 1692, name: "Dock"), finder]
+        #expect(!refused(dockWindow, 1504, 532))
+        #expect(!refused(dockWindow, 1100, 350))
+        let spotlight = [row(other, layer: 20, 0, 0, 3008, 1692, name: "Spotlight"), finder]
+        #expect(refused(spotlight, 1504, 532))
+        let under = row(target, layer: 0, 1200, 1400, 600, 200)
+        #expect(refused([row(dock, layer: 20, 0, 1452, 3008, 240, name: "Dock"), under], 1500, 1500))
+        #expect(refused(dockWindow, 100, 100))
+    }
+
+    @Test func dockWindowSpanningDisplaysOnlySkipsWhereItCoversWholeDisplays() {
+        let target: Int32 = 500, dock: Int32 = 600
+        let main = CGRect(x: 0, y: 0, width: 3008, height: 1692)
+        let side = CGRect(x: -1600, y: 0, width: 1600, height: 900)
+        func refused(_ info: [[String: Any]], _ x: Double, _ y: Double) -> Bool {
+            let stack = Executor.clickStack(info, target: target, own: 700, ownClickThrough: [], ownTakingClicks: [],
+                                            dockPids: [dock], displays: [side, main])
+            return CaptureSource.offWindow([OSEvent(.mouseDown, x: x, y: y)], stack: stack, pointer: (0, 0)) != nil
+        }
+        let finderMain = row(target, layer: 0, 1044, 314, 920, 436)
+        let finderSide = row(target, layer: 0, -1500, 100, 800, 300)
+        let spanning = [row(dock, layer: 20, -1600, 0, 4608, 900, name: "Dock"), finderSide, finderMain]
+        #expect(refused(spanning, -800, 250))
+        #expect(refused(spanning, 1504, 532))
+        let covering = [row(dock, layer: 20, -1600, 0, 4608, 1692, name: "Dock"), finderSide, finderMain]
+        #expect(!refused(covering, -800, 250))
+        #expect(!refused(covering, 1504, 532))
+    }
+
     /// End to end through the executor: a floating panel from another pid
     /// on layer 3 over the target posts nothing.
     @Test func driveRefusesClicksUnderAnotherAppsFloatingPanel() {
@@ -526,6 +564,58 @@ import Testing
         #expect(gap.localNote == nil)
         #expect(poster.log.isEmpty && ex.held.isEmpty)
         #expect(ex.execute(.click(x: 400, y: 300, button: .left, count: 1), mapping: m).ok)
+    }
+
+    @Test func driveAllowsClicksThroughThirdPartyClickThroughOverlayWhenSystemHitMatchesTarget() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        let targetPID: pid_t = 500
+        let overlayPID: pid_t = 900
+        let slackPID: pid_t = 600
+        let info = [
+            row(overlayPID, layer: 1000, 0, 0, 1000, 1000, name: "OverlayHUD"),
+            row(0, layer: 24, 0, 0, 1000, 24, name: "Window Server"),
+            row(slackPID, layer: 0, 350, 100, 200, 200, name: "Slack"),
+            row(targetPID, layer: 0, 0, 0, 500, 500, name: "FixtureApp"),
+        ]
+        ex.clickTargetPID = { targetPID }
+        ex.windowStack = {
+            Executor.clickStack(info, target: targetPID, own: 700, ownClickThrough: [],
+                                ownTakingClicks: [CGRect(x: 180, y: 180, width: 60, height: 40)])
+        }
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+
+        // Click-through overlay over target: WindowServer routes hit directly to target -> allowed.
+        ex.systemHitPID = { _ in targetPID }
+        let through = ex.execute(.click(x: 100, y: 100, button: .left, count: 1), mapping: m)
+        #expect(through.ok)
+
+        // Window Server menu bar under an overlay is never bypassed even if target covers y=0.
+        let menuBar = ex.execute(.click(x: 40, y: 10, button: .left, count: 1), mapping: m)
+        #expect(!menuBar.ok && menuBar.error == "off_target_window: blocked by another app's window")
+
+        // Freefall's own clickable region (confirmation pill) is never bypassed.
+        let ownPill = ex.execute(.click(x: 200, y: 200, button: .left, count: 1), mapping: m)
+        #expect(!ownPill.ok && ownPill.localNote == "Blocked by Freefall")
+
+        // Point outside any target window (desktop under overlay) stays refused even if hit-test returns targetPID.
+        let outside = ex.execute(.click(x: 800, y: 800, button: .left, count: 1), mapping: m)
+        #expect(!outside.ok && outside.error == "off_target_window: blocked by another app's window")
+
+        // Opaque app underneath overlay: WindowServer routes hit to Slack -> refused.
+        ex.systemHitPID = { _ in slackPID }
+        let opaque = ex.execute(.click(x: 400, y: 150, button: .left, count: 1), mapping: m)
+        #expect(!opaque.ok && opaque.error == "off_target_window: blocked by another app's window")
+
+        // AX hit-test failure (nil) fails closed -> refused.
+        ex.systemHitPID = { _ in nil }
+        let axFail = ex.execute(.click(x: 100, y: 100, button: .left, count: 1), mapping: m)
+        #expect(!axFail.ok && axFail.error == "off_target_window: blocked by another app's window")
+
+        // Drag whose start is clear through the overlay but whose end hits an opaque window is refused.
+        ex.systemHitPID = { p in p.x < 300 ? targetPID : slackPID }
+        let blockedDrag = ex.execute(.drag(x1: 100, y1: 100, x2: 400, y2: 150), mapping: m)
+        #expect(!blockedDrag.ok && blockedDrag.error == "off_target_window: blocked by another app's window")
     }
 
     /// The blocker is the first window under the point, including

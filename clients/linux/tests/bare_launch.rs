@@ -19,3 +19,21 @@ fn a_run_without_text_builds_no_screen_backend() {
     assert!(stderr.contains("cannot reach the brain"), "{stderr}");
     assert!(!stderr.contains("Freefall is sharing"), "{stderr}");
 }
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_text_returns_a_usage_error() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let out = Command::new(env!("CARGO_BIN_EXE_freefall-linux"))
+        .args(["--fake", "--text"])
+        .arg(OsStr::from_bytes(b"task-\xff"))
+        .args(["--seconds", "0"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert_eq!(stderr.trim(), "error: command-line arguments must be valid Unicode");
+    assert!(out.stdout.is_empty());
+}

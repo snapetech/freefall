@@ -193,15 +193,6 @@ def command(args: dict) -> str:
         parts.append(f"--scenario {args['scenario']}")
     if args.get("runs", 30) != 30:
         parts.append(f"--runs {args['runs']}")
-    # The stand-in times, when a run changed them (bench_speed.py's defaults).
-    for flag, key, default in (
-        ("--stt-ms", "stt_ms", 300),
-        ("--ttft-ms", "ttft_ms", 1200),
-        ("--decide-ms", "decide_ms", 400),
-        ("--jitter", "jitter", 0.15),
-    ):
-        if key in args and float(args[key]) != default:
-            parts.append(f"{flag} {float(args[key]):g}")
     if args.get("seed", 1) != 1:
         parts.append(f"--seed {args['seed']}")
     if args.get("endpoint", "vad") != "vad":
@@ -317,6 +308,12 @@ def model_picks(runs_dir: Path) -> dict:
     scores = []
     for provider in sorted({r["provider"] for r in rows}):
         group = [r for r in rows if r["provider"] == provider]
+        for row in group:
+            # True and 1.0 both compare equal to run 1. Check before building the coverage set.
+            if type(row.get("run")) is not int:
+                raise ValueError(f"Invalid run ID for {provider}")
+            if not isinstance(row.get("ok"), bool):
+                raise ValueError(f"Invalid ok flag for {provider}")
         expected = {(f"t{i:02}", j) for i in range(1, 12) if i != 6 for j in range(1, 4)}
         if len(group) != len(expected) or {(r["task"], r["run"]) for r in group} != expected:
             raise ValueError(f"Incomplete or duplicate fixture runs for {provider}")

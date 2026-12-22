@@ -51,6 +51,29 @@ import Testing
         #expect(CompanionNotice.error(code: "task", message: "Blocked for safety").full == "Blocked for safety")
     }
 
+    @Test func aDateInTheModelNameIsNotAnHTTPStatus() {
+        let quota = "Model call failed (ollama:chat-20240401): HTTP 429 from localhost: too many requests"
+        let busy = CompanionNotice.error(code: "error", message: quota)
+        #expect(busy.short == "The model is busy or out of quota")
+        #expect(busy.full == quota + ". Wait a minute or pick another model.")
+
+        let net = "Model call failed (ollama:chat-20240429): ConnectError: connection refused"
+        let lost = CompanionNotice.error(code: "error", message: net)
+        #expect(lost.short == "Could not reach the model")
+        #expect(lost.full == net + ". Check your connection or proxy, then try again.")
+    }
+
+    @Test func theLocalServerHintDoesNotGetProxyAdvice() {
+        let local = "Model call failed (ollama:chat): Start your local model server (for Ollama: open the Ollama app "
+            + "or run `ollama serve`), then try again. (the model call failed after one retry: ConnectError: connection refused)"
+        let notice = CompanionNotice.error(code: "error", message: local)
+        #expect(notice.short == "Start your local model server")
+        #expect(notice.full == local)
+
+        let quoted = "Model call failed (remote:test): ConnectError: server quoted Start your local model server earlier"
+        #expect(CompanionNotice.error(code: "error", message: quoted).full.hasSuffix("Check your connection or proxy, then try again."))
+    }
+
     @Test func aShortErrorIsShownAsItIs() {
         let n = CompanionNotice.error(code: "audio_empty", message: "No audio: hold the talk keys")
         #expect(n.short == "No audio: hold the talk keys" && n.full == n.short)

@@ -66,6 +66,31 @@ def test_bridge_reads_the_endpoint_or_falls_back(tmp_path):
     asyncio.run(run())
 
 
+def test_slow_windows_endpoint_read_leaves_the_event_loop_responsive(monkeypatch, tmp_path):
+    import threading
+    from pathlib import Path
+
+    path = tmp_path / "control.json"
+    path.write_text("{}", encoding="utf-8")
+    read_text = Path.read_text
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+
+        def slow_read(self, *args, **kwargs):
+            if self == path:
+                # Only the loop can unblock the read. The timeout bounds a regression.
+                loop.call_soon_threadsafe(release.set)
+                assert release.wait(2), "endpoint read blocked the event loop"
+            return read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", slow_read)
+        assert await Bridge._open_windows(path) is None  # missing port
+
+    asyncio.run(run())
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only end to end")
 def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
     import freefall.mcp as mcp

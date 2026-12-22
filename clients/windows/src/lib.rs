@@ -60,8 +60,7 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let a = match runner::args_from_env().and_then(|args| runner::parse_args(&args)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -143,6 +142,10 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        is_instant: std::env::current_exe()
+            .ok()
+            .and_then(|exe| brain::bundled_python(&exe))
+            .map(brain::instant_check),
         owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
@@ -154,6 +157,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
+        is_instant: None,
         owner_token,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
@@ -188,7 +192,8 @@ mod tests {
         let explained = explain(refused.clone());
         assert!(explained.starts_with(&refused));
         assert!(explained.contains("freefall-brain.cmd"), "{explained}");
-        assert!(explained.contains("--port"), "{explained}");
+        assert!(explained.contains("freefall serve"), "{explained}");
+        assert!(explained.contains("--host ::1 --port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);
     }

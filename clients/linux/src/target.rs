@@ -53,6 +53,32 @@ pub fn resolve_waiting(
     }
 }
 
+fn requested_pid(query: &str) -> Result<Option<u32>, String> {
+    query
+        .trim()
+        .strip_prefix("pid:")
+        .map(|s| s.parse().map_err(|_| "pid:N needs a number".to_string()))
+        .transpose()
+}
+
+/// A name lookup needs all applications. For pid:N, keep checking every
+/// connection's pid but avoid a blocking Name call to unrelated applications.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn registered_apps(src: &mut dyn crate::atspi::Source, query: Option<&str>) -> Vec<(u32, String)> {
+    let wanted = query.and_then(|s| requested_pid(s).ok().flatten());
+    let mut out = Vec::new();
+    for app in src.apps().unwrap_or_default() {
+        let Some(pid) = src.pid(&app.bus) else { continue };
+        if wanted.is_some_and(|n| n != pid) {
+            continue;
+        }
+        if let Some(name) = src.app_name(&app) {
+            out.push((pid, name));
+        }
+    }
+    out
+}
+
 /// The instances `query` names, sorted and without duplicates.
 fn hits(query: &str, candidates: &[Candidate]) -> Result<Vec<TargetBinding>, String> {
     let q = query.trim();
@@ -60,8 +86,7 @@ fn hits(query: &str, candidates: &[Candidate]) -> Result<Vec<TargetBinding>, Str
         return Err("--private needs an app name".into());
     }
     let mut hits: Vec<TargetBinding> = Vec::new();
-    if let Some(pid) = q.strip_prefix("pid:") {
-        let pid: u32 = pid.parse().map_err(|_| "pid:N needs a number")?;
+    if let Some(pid) = requested_pid(q)? {
         hits.extend(candidates.iter().filter(|c| c.binding.pid == pid).map(|c| c.binding));
     } else {
         let q = q.to_lowercase();
@@ -138,6 +163,37 @@ mod tests {
     }
 
     const POLL: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn pid_lookup_only_asks_matching_connections_for_their_app_name() {
+        use crate::atspi::tests::{FakeBus, obj};
+
+        let mut bus = FakeBus::fixture();
+        let root = "/org/a11y/atspi/accessible/root";
+        let app = obj(":1.5", root);
+        let second = obj(":1.7", root);
+        let copy = bus.nodes[&app].clone();
+        bus.nodes.insert(second.clone(), copy);
+        let found = registered_apps(&mut bus, Some("  pid:010  "));
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|(pid, _)| *pid == 10));
+        assert_eq!(bus.info_reads, [app, second]);
+
+        bus.info_reads.clear();
+        assert!(registered_apps(&mut bus, Some("pid:99")).is_empty());
+        assert!(bus.info_reads.is_empty());
+    }
+
+    #[test]
+    fn named_lookup_still_reads_all_registered_applications() {
+        use crate::atspi::tests::FakeBus;
+
+        let mut bus = FakeBus::fixture();
+        let all = registered_apps(&mut bus, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(registered_apps(&mut bus, Some("other")), all);
+        assert_eq!(registered_apps(&mut bus, Some("PID:10")), all);
+    }
 
     #[test]
     fn waits_for_an_app_that_registers_late() {

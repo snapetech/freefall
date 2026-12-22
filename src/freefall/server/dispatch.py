@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
@@ -10,6 +11,7 @@ from io import BytesIO
 from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
+from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
@@ -86,6 +88,10 @@ def stale(cmd, frame, latest, now):
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
+    if cmd.verb == "copy":
+        # Its picture is cut from the turn's own frame too. Unlike inspect, a
+        # copy the client fails still interrupts the turn: a paste may follow.
+        return False
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
         return False
@@ -279,6 +285,9 @@ class WireSink(Executor):
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
+        # A Guide reply may have become stale while the model was writing it.
+        if s.mode == "guide" and s.frame_hold(frame) is not None:
+            return ExecResult(cmd, error=s.held_message())
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
@@ -415,6 +424,7 @@ def client_to_session(at, frame):
 
 
 class SessionBrain(Brain):
+    user_instant = False
     recording: Recording | None = None
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
@@ -523,7 +533,7 @@ class SessionBrain(Brain):
         if self.refuses_long_type(cmd, timing, assessment):
             return  # too long for Windows Drive: no command id, the model splits it next turn
         if not s.local:
-            self.executor.held.keys = list(s.state.get("held", []))
+            sync_held(self.executor.held, s.state.get("held", []))
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate
@@ -535,8 +545,14 @@ class SessionBrain(Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
+        one_shot = self.user_instant and not self._releasing
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
+            # Report the refusal now. Keep the next request off this frame even if reporting stalls.
+            if one_shot and timing.extra.get("error") == "stale_target" and s.fresh_after is None:
+                latest = s.ring.newest()
+                if latest is None or latest.seq <= frame.seq:
+                    s.fresh_after = s.clock.now()
         finally:
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,
@@ -552,6 +568,14 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if error and self.cfg.guide and s.sent_cmd_id != cmd_id and s.frame_hold(frame) is not None:
+            # This reply never left the brain. A capture hold is not an
+            # optional drawing failure that can complete a Guide turn.
+            if cmd.verb in ("say", "answer", "el_answer") and self.said and self.said[-1] == cmd.args.get("text"):
+                self.said.pop()
+            reason = s.held_message() if s.frames_held else "the screen paused before the reply could be delivered"
+            self.killswitch.trigger(reason)
+            return
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
@@ -564,6 +588,8 @@ class SessionBrain(Brain):
             self._refused_turn = True
             self.interrupt("command rejected")
             if error == "stale_target":
+                if one_shot:
+                    return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
@@ -660,10 +686,19 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
-        # The table read for this frame, as a planner turn waits for it
-        # (BrainLoop._turn): the client sends it just after the frame.
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
-        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+
+        def parse(table=None):
+            return [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+
+        # A batch of spoken text has no element references or input targets.
+        # Keep the initial table and each per-line refresh for mixed batches.
+        table = None
+        commands = parse()
+        spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
+        if self.elements and not spoken:
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
+            if table is not None:
+                commands = parse(table)
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
@@ -678,7 +713,10 @@ class SessionBrain(Brain):
             self._planned_held = set(self.gate.held)
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements:
+                    if self.elements and spoken:
+                        # Let a queued Stop run before the next line is announced.
+                        await asyncio.sleep(0)
+                    elif self.elements:
                         # The gate names what a pixel click lands on from this
                         # table (`_plan`, then the name and dialog floors). A
                         # direct command has no task words for the offline

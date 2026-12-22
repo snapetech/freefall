@@ -15,10 +15,13 @@ the screen; its function calls become Freefall line commands.
 from __future__ import annotations
 
 import asyncio
+from asyncio import to_thread as _to_thread
 import json
 import re
 import sys
 import time
+from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -29,9 +32,26 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..redact import redact_provider_text
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
+
+# On a Mac, open "Name" opens or switches apps. Spotlight and cmd+tab are
+# system-wide: the text typed after them goes to whatever app is in front.
+_LIVE_OPEN_VERB = (
+    ""
+    if sys.platform == "win32"
+    else '\n    open "Name"        (open an app or folder, or switch to it: open "Calculator")'
+)
+_LIVE_OPEN_RULE = (
+    ""
+    if sys.platform == "win32"
+    else (
+        '\n  To open or switch to an app, use open "Name". Never cmd+space (Spotlight) or cmd+tab: '
+        "keys go to the app in front, so the text typed next lands in the wrong window."
+    )
+)
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -40,9 +60,9 @@ Act with tools as soon as the request is clear, even mid-sentence; harmless step
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300{_LIVE_OPEN_VERB}
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
-  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  To fill a field: click @"the field", then type "text", then press enter if it should submit.{_LIVE_OPEN_RULE}
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -126,6 +146,11 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+TRACE_KEPT = 256
+METRICS_KEPT = 100
+REFS_KEPT = 512
+TRANSCRIPT_CHARS = 400
+SAMPLE_CACHE_MAX_PIXELS = 1_000_000
 
 
 @dataclass
@@ -135,13 +160,14 @@ class LiveMetrics:
     frames_skipped: int = 0
     crops_sent: int = 0
     audio_s: float = 0.0
-    tool_calls: list[dict] = field(default_factory=list)
+    tool_calls_total: int = 0
+    tool_calls: deque[dict] = field(default_factory=lambda: deque(maxlen=METRICS_KEPT))
     usage: Usage = field(default_factory=Usage)
     decisions: int = 0
     decision_tokens: int = 0
     interrupts: int = 0
-    errors: list[str] = field(default_factory=list)
-    speech_events: list[tuple[float, bool]] = field(default_factory=list)
+    errors: deque[str] = field(default_factory=lambda: deque(maxlen=5))
+    speech_events: deque[tuple[float, bool]] = field(default_factory=lambda: deque(maxlen=METRICS_KEPT))
 
 
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
@@ -166,14 +192,41 @@ def diff_box(
     h = max(1, round(cur.height * w / cur.width))
     a = prev.convert("L").resize((w, h))
     b = cur.convert("L").resize((w, h))
-    d = ImageChops.difference(a, b).point(lambda v: 255 if v > threshold else 0)
+    return _box_from_samples(b, a, cur.size, threshold)
+
+
+def _box_from_samples(
+    current: Image.Image, previous: Image.Image, size: tuple[int, int], threshold: int
+) -> tuple[float, tuple[int, int, int, int] | None]:
+    w, h = current.size
+    d = ImageChops.difference(previous, current).point(lambda v: 255 if v > threshold else 0)
     box = d.getbbox()
     if box is None:
         return 0.0, None
-    sx, sy = cur.width / w, cur.height / h
+    sx, sy = size[0] / w, size[1] / h
     full = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
     frac = (box[2] - box[0]) * (box[3] - box[1]) / (w * h)
     return frac, full
+
+
+def _sampled_diff_box(
+    prev: Image.Image | None,
+    cur: Image.Image,
+    previous_sample: Image.Image | None,
+    threshold: int = 24,
+) -> tuple[float, tuple[int, int, int, int] | None, Image.Image | None, Image.Image | None]:
+    """Diff a frame and return a reusable sample for the accepted baseline."""
+    if prev is None or prev.size != cur.size:
+        return 1.0, (0, 0, cur.width, cur.height), None, None
+    w = 160
+    h = max(1, round(cur.height * w / cur.width))
+    size = (w, h)
+    a = previous_sample if previous_sample is not None else prev.convert("L").resize(size)
+    b = cur.convert("L").resize(size)
+    frac, box = _box_from_samples(b, a, cur.size, threshold)
+    if w * h > SAMPLE_CACHE_MAX_PIXELS:
+        return frac, box, None, None
+    return frac, box, a, b
 
 
 QUEUED_AFTER_DENY = "skipped: an earlier action was denied, so this one did not run"
@@ -284,11 +337,14 @@ class LiveAgent:
         self.speak = speak
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
-        self.trace: list[dict[str, Any]] = []
+        full_trace = getattr(session, "bench_live_trace", False) is True
+        self.trace: deque[dict[str, Any]] = deque(maxlen=None if full_trace else TRACE_KEPT)
         self.metrics = LiveMetrics()
-        self.refs: dict[str, Found] = {}
+        self.refs: OrderedDict[str, Found] = OrderedDict()
+        self._ref_seq = 0
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
+        self._queued: dict[asyncio.Task, bool] = {}  # not started yet -> stopped locally
         self._cancelled_calls: set[str] = set()
         # Answers to finished calls by id (the newest 64): a call the
         # server delivers again, after a reconnect, gets its answer again
@@ -310,6 +366,9 @@ class LiveAgent:
         self.duplex = getattr(backend, "full_duplex", False) is True
         self.playing_until = NOT_PLAYING  # session clock: estimated end of the voice sent
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
+        self._frame_sample: Image.Image | None = None
+        self._prepared_baseline_sample: Image.Image | None = None
+        self._prepared_sample: Image.Image | None = None
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
@@ -319,10 +378,20 @@ class LiveAgent:
         await self.backend.connect(LIVE_PROMPT, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
-            asyncio.create_task(self._events()),
-            asyncio.create_task(self._frames()),
-            asyncio.create_task(self._audio()),
+            asyncio.create_task(self._pump("events", self._events)),
+            asyncio.create_task(self._pump("frames", self._frames)),
+            asyncio.create_task(self._pump("audio", self._audio)),
         ]
+
+    async def _pump(self, name: str, run: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await run()
+        except Exception as exc:
+            # Preserve a useful reason after the same credential redaction
+            # used for provider messages; cap details retained for the session.
+            self.metrics.errors.append(redact_provider_text(f"{name} worker: {type(exc).__name__}: {exc}")[:200])
+        if self.s.live is self:
+            await self.s.live_stop(disconnected=True)
 
     async def close(self) -> None:
         self.closed = True
@@ -342,7 +411,11 @@ class LiveAgent:
         caller = asyncio.current_task()
         cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
         for t in cancelled:
-            t.cancel()
+            if not self.closed and t in self._queued:
+                # Cancelling before the first turn skips _tool's cancellation reply.
+                self._queued[t] = True
+            else:
+                t.cancel()
         return cancelled
 
     def feed_audio(self, pcm: bytes) -> None:
@@ -384,7 +457,7 @@ class LiveAgent:
         """Change-gated frames at <= the backend's fps (paced by activity);
         crops of small changes for backends that bill each image separately."""
         ring = self.s.ring
-        last_seq, last_sent, prev = 0, -1e9, None
+        last_seq, last_sent, prev, prev_sample = 0, -1e9, None, None
         while True:
             f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
             if f is None:
@@ -404,23 +477,53 @@ class LiveAgent:
             if self.frame_held(f):
                 self.metrics.frames_skipped += 1
                 continue
-            try:
-                with Image.open(BytesIO(f.jpeg)) as im:
-                    img = im.convert("RGB")
-            except Exception:
+            self._frame_sample = prev_sample
+            self._prepared_baseline_sample = prev_sample
+            self._prepared_sample = None
+            prepared = await _to_thread(self._prepare_frame, f, prev)
+            prev_sample = self._prepared_baseline_sample
+            if prepared == "invalid":
                 continue
-            frac, box = diff_box(prev, img)
-            if box is None:
+            if prepared is None:
                 self.metrics.frames_skipped += 1
                 continue
-            send, note = f, ""
-            if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
-                send, note = self._crop(f, img, box)
+            img, send, note, is_crop = prepared
+            # Re-check after the worker thread returns in case a hold started mid-decode.
+            if self.frame_held(f):
+                self.metrics.frames_skipped += 1
+                continue
+            if is_crop:
                 self.metrics.crops_sent += 1
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
                 prev = img
+                prev_sample = self._prepared_sample
+
+    def _prepare_frame(self, f: Frame, prev: Image.Image | None) -> tuple[Image.Image, Frame, str, bool] | str | None:
+        """Decode, diff and optionally crop a frame off the event loop thread.
+
+        Returns `(img, outgoing_frame, note, is_crop)`, `None` when unchanged,
+        or `"invalid"` when the JPEG cannot be decoded.
+        """
+        try:
+            with Image.open(BytesIO(f.jpeg)) as im:
+                if im.mode == "RGB":
+                    img = Image.frombytes("RGB", im.size, im.tobytes())
+                else:
+                    img = im.convert("RGB")
+        except Exception:
+            return "invalid"
+        frac, box, baseline, sample = _sampled_diff_box(prev, img, self._frame_sample)
+        self._prepared_baseline_sample = baseline
+        self._prepared_sample = sample
+        if box is None:
+            return None
+        send, note, is_crop = f, "", False
+        if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
+            send, note = self._crop(f, img, box)
+            is_crop = True
+        return img, send, note, is_crop
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box
@@ -443,8 +546,6 @@ class LiveAgent:
             except Exception as exc:
                 self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
             if ev.kind == "closed":
-                if self.s.live is self:
-                    await self.s.live_stop(disconnected=True)
                 return
 
     async def _on_event(self, ev: LiveEvent) -> None:
@@ -466,9 +567,11 @@ class LiveAgent:
             self.tasks.add(t)
             if ev.call_id:
                 self._tool_tasks[ev.call_id] = t
+                self._queued[t] = False
 
             def _done(task: asyncio.Task, cid: str = ev.call_id) -> None:
                 self.tasks.discard(task)
+                self._queued.pop(task, None)
                 if cid:
                     self._cancelled_calls.discard(cid)
                     self._barged.discard(cid)
@@ -486,16 +589,16 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
+            self.user_text = (ev.text if ev.final else self.user_text + ev.text)[-TRANSCRIPT_CHARS:]
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
-            await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+            await s.emit("live.transcript", role="user", text=self.user_text, final=ev.final)
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
-            self.agent_text += ev.text
-            await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
+            self.agent_text = (self.agent_text + ev.text)[-TRANSCRIPT_CHARS:]
+            await s.emit("live.transcript", role="agent", text=self.agent_text, final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
                 now = s.clock.now()
@@ -519,7 +622,7 @@ class LiveAgent:
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
-                await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+                await s.emit("live.transcript", role="agent", text=self.agent_text, final=True)
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
@@ -569,6 +672,9 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
+            task = asyncio.current_task()
+            if task is not None and self._queued.pop(task, False):
+                raise asyncio.CancelledError
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
             if ev.call_id in self._cancelled_calls:
@@ -585,6 +691,7 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        self.metrics.tool_calls_total += 1
         self.metrics.tool_calls.append(
             {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
         )
@@ -604,9 +711,19 @@ class LiveAgent:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
     def _ref(self, found: Found) -> str:
-        key = f"t{len(self.refs) + 1}"
+        self._ref_seq += 1
+        key = f"t{self._ref_seq}"
         self.refs[key] = found
+        if len(self.refs) > REFS_KEPT:
+            self.refs.popitem(last=False)
         return key
+
+    def _touch_refs(self, line: str) -> None:
+        # Resolve a drag's two refs before eviction can remove its first endpoint.
+        for m in REF.finditer(line):
+            key = m.group(3)
+            if key in self.refs:
+                self.refs.move_to_end(key)
 
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
@@ -626,7 +743,10 @@ class LiveAgent:
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        matched: list[str] = []
+        self._last_resolved_targets = matched
         if verb in REF_VERBS and REF.search(resolved):
+            self._touch_refs(line)
             parts: list[str] = []
             pos = 0
             target_at = len(line) - len(line[m_verb.end() :].lstrip())
@@ -644,6 +764,7 @@ class LiveAgent:
                     f = self.refs.get(m.group(3))
                     if f is None:
                         return None, f"unknown ref {m.group(3)}"
+                matched.append(f"{f.label} ({f.x},{f.y})")
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -653,7 +774,12 @@ class LiveAgent:
         if isinstance(p, Rejected):
             return None, f"bad line {line!r}: {p.reason}"
         if p is None:
-            return None, f"not a command: {line!r}"
+            hint = (
+                ' (use @"description", a find ref like @t1, or open "App Name" to focus an app)'
+                if re.search(r"@\d", line)
+                else ""
+            )
+            return None, f"not a command: {line!r}{hint}"
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -665,7 +791,10 @@ class LiveAgent:
                     abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
                 )
                 if not near:
-                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
+                    return (
+                        None,
+                        f'{line!r}: use @"description", a find ref like @t1, or open "App Name" to focus an app — not raw coordinates',
+                    )
         return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
@@ -680,6 +809,7 @@ class LiveAgent:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
         done: list[str] = []
+        targets: list[str] = []
         denials = self.denials
         async with self.act_lock:
             if self.denials != denials:
@@ -695,9 +825,11 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for line in batch:
+                    self._last_resolved_targets = []
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    targets.extend(self._last_resolved_targets)
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -705,8 +837,14 @@ class LiveAgent:
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
-        return {"ok": True, "done": done}
+                        res: dict[str, Any] = {"ok": False, "done": done, "error": status}
+                        if targets:
+                            res["targets"] = targets
+                        return res
+        res = {"ok": True, "done": done}
+        if targets:
+            res["targets"] = targets
+        return res
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
@@ -808,11 +946,11 @@ class LiveAgent:
             "frames_per_min": round(m.frames_sent / mins, 1),
             "crops_sent": m.crops_sent,
             "audio_s": round(m.audio_s, 1),
-            "tool_calls": len(m.tool_calls),
+            "tool_calls": m.tool_calls_total,
             "usage": json.loads(json.dumps(m.usage.__dict__)),
             "cost_usd": round(m.usage.cost(self.backend.model) + mins * PER_MINUTE.get(self.backend.model, 0.0), 5),
             "resolver": dict(self.resolver.stats),
             "decisions": m.decisions,
             "interrupts": m.interrupts,
-            "errors": m.errors[-5:],
+            "errors": list(m.errors),
         }

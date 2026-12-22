@@ -24,7 +24,8 @@ import FreefallCore
 /// Limits: apps that do not report their fields to Accessibility, custom
 /// controls, a field past the scan's budget or moved since the last scan.
 /// Electron apps and Chromium browsers are asked to expose their tree
-/// (AXManualAccessibility) while capture runs, and set back afterwards.
+/// (AXManualAccessibility) while capture checks them. An app capture has
+/// left idle is set back, and the rest are set back when capture stops.
 /// When a browser reports the page (AXWebArea) as the focused element, the
 /// page is asked for its own focused element, then for the element at the
 /// caret (the start of its selected text marker range). Web pages fail
@@ -819,10 +820,18 @@ public final class SecureFieldMask: @unchecked Sendable {
         /// Checked and not listed (not Electron, not a known Chromium browser).
         var skipped = Set<ProcessIdentity>()
         var failedAt: [ProcessIdentity: Double] = [:]
-        /// Turned on by this app: set back when capture stops and when the app quits.
+        /// Turned on by this app: set back once capture leaves it idle, when
+        /// capture stops and when the app quits.
         var flipped: [ProcessIdentity] = []
+        /// When capture last checked each flipped process.
+        var lastSeen: [ProcessIdentity: Double] = [:]
         /// A process whose set failed is asked again after this many seconds.
         static let retryAfter = 2.0
+        /// A flipped process capture has not checked for this many seconds is
+        /// set back. Long enough that switching away and straight back does
+        /// not make the app rebuild its tree, short enough that an app left
+        /// behind does not stay in accessibility mode for the whole session.
+        static let idleRestoreAfter = 10.0
 
         func due(_ id: ProcessIdentity, now: Double) -> Bool {
             guard !asked.contains(id) else { return false }
@@ -837,11 +846,33 @@ public final class SecureFieldMask: @unchecked Sendable {
                 failedAt[id] = nil
                 guard outcome == .flipped else { return false }
                 flipped.append(id)
+                lastSeen[id] = now
                 return true
             case .failed:
                 failedAt[id] = now
                 return false
             }
+        }
+
+        /// Note that capture is checking `id` now, so it is not idle.
+        mutating func touch(_ id: ProcessIdentity, now: Double) {
+            if flipped.contains(id) { lastSeen[id] = now }
+        }
+
+        /// Take out every flipped process except `current` that capture has
+        /// left idle, so the caller can set it back. Taken out processes are
+        /// forgotten, so capture asks again if it returns to one later.
+        mutating func takeIdle(except current: ProcessIdentity, now: Double) -> [ProcessIdentity] {
+            let idle = flipped.filter {
+                $0 != current && now - (lastSeen[$0] ?? now) >= Self.idleRestoreAfter
+            }
+            guard !idle.isEmpty else { return [] }
+            flipped.removeAll { idle.contains($0) }
+            for id in idle {
+                asked.remove(id)
+                lastSeen[id] = nil
+            }
+            return idle
         }
     }
 
@@ -872,15 +903,30 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// Electron apps and Chromium browsers build their accessibility tree only
     /// when asked, through AXManualAccessibility. That costs the app some
     /// memory and CPU while on, so the value is read first, set only when off,
-    /// and set back afterwards (`restoreManualAccessibility`). Once per
-    /// process, or again after `ManualLedger.retryAfter` when the set failed.
+    /// and set back once capture leaves the app idle or stops
+    /// (`restoreManualAccessibility`). Once per process, or again after
+    /// `ManualLedger.retryAfter` when the set failed.
     /// (AXEnhancedUserInterface is never set: it changes window behaviour.)
     /// `force`: whatever the app (its focused page showed no content).
     static func enableManualAccessibility(pid: pid_t, force: Bool = false) {
         manualLock.lock()
         defer { manualLock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let id = ProcessIdentity.of(pid), manual.due(id, now: now) else { return }
+        guard let id = ProcessIdentity.of(pid) else { return }
+        manual.touch(id, now: now)
+        // Apps capture has moved away from do not stay in accessibility mode
+        // until the session ends. The app being checked now is never taken.
+        let idle = manual.takeIdle(except: id, now: now)
+        for old in idle where ProcessIdentity.stillBound(old, current: ProcessIdentity.of(old.pid)) {
+            let app = AXUIElementCreateApplication(old.pid)
+            AXUIElementSetMessagingTimeout(app, messagingTimeout)
+            AXUIElementSetAttributeValue(app, manualAccessibility, kCFBooleanFalse)
+        }
+        if !idle.isEmpty, let file = manualStateFile {
+            let list = manual.flipped
+            saveQueue.async { saveFlipped(list, to: file) }
+        }
+        guard manual.due(id, now: now) else { return }
         if !force {
             guard !manual.skipped.contains(id) else { return }
             let running = NSRunningApplication(processIdentifier: pid)

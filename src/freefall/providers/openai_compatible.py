@@ -101,9 +101,16 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
+        # A gateway can provide the complete route. Append the suffix to the
+        # path only, preserving proxy prefixes and query parameters.
+        base = urlsplit(self.base_url)
+        path = base.path.rstrip("/")
+        if not path.endswith("/chat/completions"):
+            path += "/chat/completions"
+        endpoint = base._replace(path=path).geturl()
         self.timing = StreamTiming(finished=False)
         async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
+            endpoint,
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,

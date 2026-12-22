@@ -33,6 +33,18 @@ import Testing
         #expect(CommandParser.parse(cmds.cmds[1].line)?.command == .type(text: "Jev"))
     }
 
+    @Test func copyPayloadPreservesBase64AndEscapedText() throws {
+        let bytes = Data(repeating: 0xff, count: 12_288)  // slash-heavy Base64, no clipboard access
+        var copy = WireCommand(cmdID: "c1", line: "copy 0 0 64 48", frameSeq: 7)
+        copy.image = .init(png: bytes.base64EncodedString(), width: 64, height: 48)
+        let text = WireCommand(cmdID: "c2", line: "type \"https://example.invalid/路径/a\\\\b\"")
+        let expected = CommandsEvent(cmds: [copy, text])
+        let env = Envelope(type: EventType.commands, ts: 1, data: try JSONValue.from(expected))
+        let decoded = try env.payload(CommandsEvent.self)
+        #expect(decoded == expected)
+        #expect(decoded.cmds.first?.image.flatMap { Data(base64Encoded: $0.png) } == bytes)
+    }
+
     @Test func taskUpdatedAcceptsIntIDsAndStringNotes() throws {
         let env = try Envelope.decode(#"{"type":"task.updated","id":"e","ts":1,"data":{"task_id":3,"state":"active","title":"Search","notes":"one"}}"#)
         let t = try env.payload(TaskUpdated.self)

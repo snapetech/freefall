@@ -97,7 +97,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "planner.key"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -331,6 +331,9 @@ pub struct AxResult {
 pub struct SessionCreated {
     pub session: String,
     pub brain: String,
+    /// A missing key for planned requests only. Older brains omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_key_error: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -459,6 +462,10 @@ impl BrainEvent {
         fn data<T: serde::de::DeserializeOwned>(env: &Envelope) -> Result<T, String> {
             serde_json::from_value(env.data.clone()).map_err(|e| format!("bad {} data: {e}", env.kind))
         }
+        // Serde also reads structs from positional arrays. Even ignored v1 events require object data.
+        if !env.data.is_object() && BRAIN_TO_CLIENT.contains(&env.kind.as_str()) {
+            return Err(format!("bad {} data: expected an object", env.kind));
+        }
         Ok(match env.kind.as_str() {
             ev::SESSION_CREATED => BrainEvent::SessionCreated(data(&env)?),
             ev::LABEL_UPDATED => BrainEvent::Label(data(&env)?),
@@ -517,6 +524,26 @@ mod tests {
         assert_eq!(platform_of("freefall-test/0.1"), None);
         assert_eq!(platform_of("freefall-windows-evil/0.1"), None);
         assert!(PLATFORMS.contains(&"windows"));
+    }
+
+    #[test]
+    fn label_data_must_be_an_object() {
+        let label = BrainEvent::parse(r#"{"type":"computer.label.updated","data":{"label":"Working"}}"#).unwrap();
+        assert!(matches!(label, BrainEvent::Label(l) if l.label == "Working"));
+        assert!(BrainEvent::parse(r#"{"type":"computer.label.updated","data":["Working"]}"#).is_err());
+    }
+
+    #[test]
+    fn ignored_events_still_need_object_data() {
+        assert_eq!(
+            BrainEvent::parse(r#"{"type":"live.state","data":{"on":true}}"#).unwrap(),
+            BrainEvent::Other("live.state".into())
+        );
+        assert!(BrainEvent::parse(r#"{"type":"live.state","data":[]}"#).is_err());
+        assert_eq!(
+            BrainEvent::parse(r#"{"type":"nope","data":[]}"#).unwrap_err(),
+            "unknown event nope"
+        );
     }
 
     #[test]

@@ -41,6 +41,15 @@ def test_a_changed_screen_does_not_make_inspect_stale():
     assert not stale(parse_line("inspect 250 120 88 60"), old, new, now)
 
 
+def test_a_changed_screen_does_not_make_copy_stale():
+    # `copy` also posts no input: the brain cuts its picture from the turn's
+    # own frame, so a screen that changed since cannot make it copy the wrong
+    # thing. Refusing it as stale dropped the turn's `done`, as in #938.
+    old = Frame(jpeg("white"), 400, 300, 3.312, seq=5)
+    new = Frame(jpeg("black"), 400, 300, 5.531, seq=6)
+    assert not stale(parse_line("copy 250 120 88 60", width=400, height=300), old, new, 6.015)
+
+
 def test_a_failed_inspect_is_feedback_and_the_turn_goes_on(monkeypatch):
     planner = FakeProvider(script=['inspect 2 3 40 30\ndone "it shows 5,332,114"\n', 'done "second turn"'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)

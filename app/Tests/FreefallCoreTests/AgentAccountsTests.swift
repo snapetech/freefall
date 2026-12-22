@@ -159,3 +159,29 @@ import Testing
         }
     }
 }
+
+/// No CLI runs. The trust check refuses every synthetic path.
+@Test func aMissingCLIReportsWhileAnotherCheckIsStillPending() {
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let first = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = AgentAccounts.detect([.codex, .claude], env: ["FREEFALL_CODEX_BIN": "/fixture/codex"], home: "/fixture",
+                                 onResult: { cli, result in
+                                     if cli == .claude && result == .missing { first.signal() }
+                                 }, isTrusted: { path in
+                                     if path == "/fixture/codex" {
+                                         started.signal()
+                                         _ = release.wait(timeout: .now() + 5)
+                                     }
+                                     return false
+                                 })
+        finished.signal()
+    }
+    #expect(started.wait(timeout: .now() + 2) == .success)
+    #expect(first.wait(timeout: .now() + 2) == .success)
+    #expect(finished.wait(timeout: .now()) == .timedOut)
+    release.signal()
+    #expect(finished.wait(timeout: .now() + 2) == .success)
+}

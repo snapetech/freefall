@@ -18,16 +18,16 @@ use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
-use windows::core::BSTR;
+use windows::core::{BSTR, Interface};
 
 use super::probe;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
@@ -67,7 +67,7 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
 }
 
 pub struct WinAx {
-    /// Background mode (#747): focus-stealing UIA actions are refused.
+    /// Background mode (#747) also refuses explicit focus actions in plan_act.
     background: bool,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
@@ -80,8 +80,18 @@ impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
+            // UIA normally focuses the element before actions such as SetValue and Invoke.
+            // CUIAutomation8 exposes IUIAutomation2 so Background can opt out (#747).
+            let class = if background { &CUIAutomation8 } else { &CUIAutomation };
             let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+                CoCreateInstance(class, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+            if background {
+                let options = uia.cast::<IUIAutomation2>().map_err(err("IUIAutomation2"))?;
+                options.SetAutoSetFocus(false).map_err(err("disable UIA auto-focus"))?;
+                if options.AutoSetFocus().map_err(err("read UIA auto-focus"))?.as_bool() {
+                    return Err("uia: automatic focus is still enabled in background mode".into());
+                }
+            }
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -283,5 +293,28 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WinAx;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Accessibility::IUIAutomation2;
+    use windows::core::Interface;
+
+    #[test]
+    fn background_disables_automatic_focus_before_pattern_actions() {
+        // No desktop observation or input. Inspect the actual client used by WinAx.
+        // SAFETY: initialize COM on this test thread and release the client before teardown.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let ax = WinAx::new(true).unwrap();
+            let client = ax.uia.cast::<IUIAutomation2>().unwrap();
+            assert!(!client.AutoSetFocus().unwrap().as_bool());
+            drop(client);
+            drop(ax);
+            CoUninitialize();
+        }
     }
 }

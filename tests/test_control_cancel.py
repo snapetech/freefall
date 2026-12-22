@@ -90,11 +90,13 @@ def test_cancelling_an_mcp_act_stops_the_remaining_lines(monkeypatch):
 
 def test_a_new_act_runs_after_a_cancelled_one():
     async def run():
-        async with control() as (_session, ran, port):
+        async with control() as (session, ran, port):
             _reader, writer = await request(port, op="act", lines=LINES)
             await reached(ran, 1)
             writer.close()
-            await asyncio.sleep(0.3)
+            async with asyncio.timeout(3):
+                while session.job is None or not session.job.done():
+                    await asyncio.sleep(0.01)
             ran.clear()
             reader, writer = await request(port, op="act", lines=["press z"])
             assert json.loads(await reader.readline()) == {"value": ["press z (ok)"]}

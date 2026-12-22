@@ -307,6 +307,12 @@ fn buttons(b: Button) -> (u32, u32) {
     }
 }
 
+/// SendInput button flags are physical. With the primary button set to the
+/// right (SM_SWAPBUTTON), swap left and right down/up bits.
+pub fn swap_buttons(flags: u32) -> u32 {
+    (flags & !0x001E) | ((flags & 0x0006) << 2) | ((flags & 0x0018) >> 2)
+}
+
 /// `dwExtraInfo` of every INPUT record the agent sends: the low-level hooks
 /// see it and the arbiter ignores the agent's own input.
 pub const EXTRA_INFO: usize = freefall_client_core::safety::EVENT_TAG as usize;
@@ -694,7 +700,7 @@ mod tests {
             [Record::Mouse {
                 dx: 0,
                 dy: 0,
-                data: -1080,
+                data: -360,
                 flags: MOUSEEVENTF_WHEEL
             }]
         );
@@ -704,7 +710,7 @@ mod tests {
                 msg: WM_MOUSEWHEEL,
                 x: 64.5,
                 y: 48.5,
-                delta: -1080
+                delta: -360
             }]
         );
         let diagonal = encode("scroll 64 48 80 -120").unwrap();
@@ -714,20 +720,20 @@ mod tests {
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: 360,
+                    data: 120,
                     flags: MOUSEEVENTF_WHEEL
                 },
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: 240,
+                    data: 80,
                     flags: MOUSEEVENTF_HWHEEL
                 },
             ]
         );
-        // 273 lines fit in a signed wheel delta, 274 do not.
-        assert!(encode("scroll 64 48 0 10939").is_ok());
-        assert!(encode("scroll 64 48 0 10940").is_err());
+        // Pixel distances beyond the signed wheel range are refused.
+        assert!(encode("scroll 64 48 0 32760").is_ok());
+        assert!(encode("scroll 64 48 0 32800").is_err());
     }
 
     #[test]
@@ -1510,5 +1516,17 @@ mod tests {
                 unit(b'c', KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    #[test]
+    fn swapped_buttons_trade_left_and_right_only() {
+        for (from, to) in [(0x0002, 0x0008), (0x0004, 0x0010), (0x0008, 0x0002), (0x0010, 0x0004)] {
+            assert_eq!(swap_buttons(from), to);
+        }
+        let move_abs = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        for other in [0x0020, 0x0040, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, move_abs] {
+            assert_eq!(swap_buttons(other), other);
+        }
+        assert_eq!(swap_buttons(move_abs | 0x0002), move_abs | 0x0008);
     }
 }

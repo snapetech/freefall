@@ -3,13 +3,15 @@
 Every prefix with every unit of clients/brain/gate/tests/fixtures/backtracking.json
 (pieces of each alternative of the deny patterns) is repeated n times and to
 the 2,000-character `type` cap. A search must not grow faster than linear and
-must finish in a few ms at the cap. clients/brain/gate/tests/backtracking.rs
-runs the same list on the Rust engine.
+must finish in a few ms at the cap (more on a machine that is slow on plain
+text too). clients/brain/gate/tests/backtracking.rs runs the same list on the
+Rust engine.
 """
 
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -34,6 +36,13 @@ FLOOR_MS = 0.5
 MAX_RATIO = 3.0
 # Python 3.11 to 3.13 on an M-series Mac: the slowest unit takes about 2.5 ms.
 CAP_MS = 10.0
+# A slow or busy machine takes longer on every text, not only adversarial ones
+# (the deny check on plain text at the cap took 3.5 to 12 ms on one Windows 11
+# PC), so adversarial text may also take up to PLAIN_RATIO times as long as the
+# same check on plain text of the same length on this machine. CAP_MS still
+# holds wherever plain text takes less than CAP_MS / PLAIN_RATIO.
+PLAIN_RATIO = 3.0
+PLAIN_UNIT = "Meeting notes for Tuesday, see you at 10. "
 # A search this slow at a small size is exponential: fail before larger ones.
 ABORT_MS = 200.0
 
@@ -69,6 +78,18 @@ def _whole(prefix: str, unit: str, length: int) -> str:
     return prefix + unit * max(1, (length - len(prefix)) // len(unit))
 
 
+def _still_grows(check, prefix: str, unit: str) -> bool:
+    """Whether a pair that grew too fast does so again at 2 and 4 times the
+    cap. Timings near 1 ms can jump past MAX_RATIO on a busy or slow machine;
+    a pattern that is worse than linear only grows faster on longer text."""
+    small, big = (_whole(prefix, unit, DATA["cap"] * k) for k in (2, 4))
+    if any(_ms(check, text, 1) > ABORT_MS for text in (small, big)):
+        return True
+    if bool(check(small)) != bool(check(big)):
+        return True  # a match ends early: nothing to compare, so the flag stands
+    return _grows(check, small, big) is not None
+
+
 # Python cannot interrupt a running regex, so the sweep runs in a child
 # process. The child says "ready" once it has imported the gate (a cold start
 # on a CI runner takes seconds and is not a case), names each case before it
@@ -81,8 +102,18 @@ CASE_S = 10.0
 STALL_S = 120.0
 
 
+def _cap_ms(check) -> float:
+    """CAP_MS, or PLAIN_RATIO times this check on plain text at the cap on this
+    machine, whichever is larger (best of the most runs: noise only adds)."""
+    plain = _whole("", PLAIN_UNIT, DATA["cap"])
+    assert not check(plain), "the plain text must not match: a match ends early"
+    return max(CAP_MS, PLAIN_RATIO * _ms(check, plain, TRIES[-1]))
+
+
 def _sweep(say) -> None:
     say("ready")
+    caps = {name: _cap_ms(check) for name, check in CHECKS.items()}
+    say("caps " + ", ".join(f"{name} {ms:.1f} ms" for name, ms in caps.items()))
     for prefix in DATA["prefixes"]:
         for unit in DATA["units"]:
             for name, check in CHECKS.items():
@@ -102,14 +133,20 @@ def _sweep(say) -> None:
                     pairs.append((half_text, cap_text, "half cap to cap"))
                 for small, big, what in pairs:
                     grown = _grows(check, small, big)
-                    if grown:
+                    if grown and _still_grows(check, prefix, unit):
                         say(f"slow {label}: {what} {grown[0]:.2f} -> {grown[1]:.2f} ms")
-                if all(_ms(check, cap_text, runs) > CAP_MS for runs in TRIES):
-                    say(f"slow {label}: over {CAP_MS} ms at the cap")
+                if all(_ms(check, cap_text, runs) > caps[name] for runs in TRIES):
+                    say(f"slow {label}: over {caps[name]:.1f} ms at the cap")
                 took = time.perf_counter() - start
                 if took > CASE_S:
                     say(f"slow {label}: the case took {took:.1f} s")
     say("done")
+
+
+def test_growth_is_confirmed_for_a_quadratic_search_and_not_for_a_linear_one():
+    quadratic = re.compile("a*b").search  # every start scans to the end
+    assert _still_grows(quadratic, "", "a")
+    assert not _still_grows(re.compile("b").search, "", "a" * 7)
 
 
 def test_every_deny_pattern_stays_linear_on_adversarial_repeats():

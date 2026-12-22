@@ -174,14 +174,22 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     resize(src, w, h)
 }
 
+// Round shared box edges to the nearest pixel boundary, keeping exact
+// ties on the lower side. Flooring both edges can exclude the pixel at
+// the box centre, where Mapping::to_global puts a click. For example,
+// shrinking 4 pixels to 3 should sample [0], [1, 2], [3].
+fn box_edge(i: u32, source: u32, target: u32) -> u64 {
+    (i as u64 * source as u64 + (target as u64 - 1) / 2) / target as u64
+}
+
 fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
     let mut data = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
-        let y0 = y as u64 * src.height as u64 / h as u64;
-        let y1 = ((y as u64 + 1) * src.height as u64 / h as u64).max(y0 + 1);
+        let y0 = box_edge(y, src.height, h);
+        let y1 = box_edge(y + 1, src.height, h);
         for x in 0..w {
-            let x0 = x as u64 * src.width as u64 / w as u64;
-            let x1 = ((x as u64 + 1) * src.width as u64 / w as u64).max(x0 + 1);
+            let x0 = box_edge(x, src.width, w);
+            let x1 = box_edge(x + 1, src.width, w);
             let mut acc = [0u64; 4];
             for sy in y0..y1 {
                 for sx in x0..x1 {
@@ -355,6 +363,22 @@ mod tests {
         }
         .to_global(px, py)
         .unwrap()
+    }
+
+    #[test]
+    fn fitted_pixels_include_the_desktop_pixel_a_click_reaches() {
+        // A one-pixel mark on a QHD display, in both orientations. At 4:3
+        // the centre of output pixel 1000 lands exactly on source pixel 1334.
+        for (w, h, x, y) in [(2560, 1, 1000, 0), (1, 2560, 0, 1000)] {
+            let mut src = Bgra::black(w, h);
+            let region = [-2560.0, -1440.0, w as f64, h as f64];
+            let (gx, gy) = click(region, &fit(src.clone(), MAX_EDGE), x, y);
+            let sx = (gx.floor() - region[0]) as u32;
+            let sy = (gy.floor() - region[1]) as u32;
+            src.data[((sy * w + sx) * 4) as usize] = 240;
+            let out = fit(src, MAX_EDGE);
+            assert_eq!(out.px(x as u32, y as u32)[0], 120, "{w}x{h}");
+        }
     }
 
     #[test]

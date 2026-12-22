@@ -32,6 +32,7 @@ from freefall.providers.gemini_computer_use import (
     denormalize_magnitude,
     denormalize_point,
     normalize_gemini_key,
+    scroll_pixels,
 )
 from freefall.providers.gemini_live import (
     DEFAULT_MODEL as LIVE_DEFAULT_MODEL,
@@ -139,11 +140,33 @@ def test_grid_denormalize_points_and_bounds():
     assert denormalize_magnitude(1, 800) >= 1
     assert denormalize_magnitude(1000, 800) == 800
 
+    # `magnitude_in_pixels` is a distance in pixels, not a grid value.
+    assert scroll_pixels(300, 800) == 300
+    assert scroll_pixels(0, 800) == 1
+    assert scroll_pixels(250.6, 800) == 251
+    assert scroll_pixels(-250, 800) == 250
+    assert scroll_pixels(2000, 1280) == 999  # the documented 0-999 range
+    assert scroll_pixels(2000, 800) == 800  # and never past the axis
+    assert scroll_pixels(999, 300) == 300
+    for bad in (float("nan"), float("inf"), True, "500", None):
+        with pytest.raises(ValueError):
+            scroll_pixels(bad, 800)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        scroll_pixels(300, 0)
+
     for bad in (float("nan"), float("inf"), True, "500"):
         with pytest.raises(ValueError):
             denormalize_coord(bad, 1280)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         denormalize_coord(500, 0)
+    # An int too large for a float is refused, not an OverflowError.
+    for huge in (10**400, -(10**400)):
+        with pytest.raises(ValueError):
+            denormalize_coord(huge, 1280)
+        with pytest.raises(ValueError):
+            denormalize_magnitude(huge, 800)
+        with pytest.raises(ValueError):
+            scroll_pixels(huge, 800)
 
 
 # ---------------------------------------------------------------------------
@@ -175,22 +198,28 @@ def test_grid_denormalize_points_and_bounds():
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "down", "magnitude_in_pixels": 300},
-            ["scroll 640 400 0 240"],
+            ["scroll 640 400 0 300"],
         ),
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "up", "magnitude_in_pixels": 250},
-            ["scroll 640 400 0 -200"],
+            ["scroll 640 400 0 -250"],
         ),
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "right", "magnitude_in_pixels": 250},
-            ["scroll 640 400 320 0"],
+            ["scroll 640 400 250 0"],
         ),
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "left", "magnitude_in_pixels": 250},
-            ["scroll 640 400 -320 0"],
+            ["scroll 640 400 -250 0"],
+        ),
+        (
+            # No magnitude at all: the documented default is 300 pixels.
+            "scroll",
+            {"x": 500, "y": 500, "direction": "down"},
+            ["scroll 640 400 0 300"],
         ),
         (
             "scroll_document",
@@ -249,6 +278,14 @@ def test_action_to_lines_supported_actions(action, args, expected):
         ("press_key", {"key": "HyperKey999"}),
         ("hotkey", {"keys": ["cmd", "NotARealKey"]}),
         ("scroll", {"x": 500, "y": 500, "direction": "diagonal"}),
+        ("scroll", {"x": 500, "y": 500, "direction": "down", "magnitude_in_pixels": "300"}),
+        ("scroll", {"x": 500, "y": 500, "direction": "down", "magnitude_in_pixels": None}),
+        ("scroll", {"x": 500, "y": 500, "direction": "down", "magnitude": float("nan")}),
+        ("scroll", {"x": 500, "y": 500, "direction": "down", "magnitude": None}),
+        ("scroll", {"x": 500, "y": 500, "direction": "down", "magnitude_in_pixels": 10**400}),
+        ("scroll", {"x": 500, "y": 500, "direction": "up", "magnitude_in_pixels": -(10**400)}),
+        ("scroll_document", {"direction": "down", "magnitude": 10**400}),
+        ("click", {"x": 10**400, "y": 5}),
         ("type", {"text": ""}),
     ],
 )

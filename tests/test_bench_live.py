@@ -2,7 +2,8 @@
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -196,6 +197,66 @@ def test_failed_start_restores_session_models(tmp_path, monkeypatch, stage, erro
         session.get_provider, session.get_decider = provider, decider
 
 
+@pytest.mark.parametrize("client", bench_live.CLIENTS)
+@pytest.mark.parametrize(
+    "search_s, open_s, verified",
+    [
+        (0.25, 0.5, True),
+        (0.25, 0.75, False),  # exactly at the deadline
+        (0.25, 0.7504, False),  # rounds to the same ms in reports
+        (1.225, 0.75, False),  # the second read should never start
+    ],
+)
+def test_verification_uses_label_completion_time(monkeypatch, tmp_path, client, search_s, open_s, verified):
+    from freefall.privacy import FrameGuard
+
+    bench = make_bench(tmp_path)
+    now = 0.0
+    reads = []
+    clock = SimpleNamespace(now=lambda: now)
+    session = SimpleNamespace(
+        clock=clock,
+        ring=SimpleNamespace(newest=lambda: SimpleNamespace(jpeg=b"fixture")),
+        receive=AsyncMock(),
+        stop=AsyncMock(),
+        acted=[],
+        action_times=[],
+        job=None,
+        live=None,
+        last_error=None,
+    )
+
+    async def read_label(ident):
+        nonlocal now
+        reads.append(ident)
+        if ident == "result-label":
+            now += search_s
+            return bench_live.EXPECT_SEARCH
+        now += open_s
+        return bench_live.EXPECT_OPEN
+
+    proc = Mock(returncode=None, wait=AsyncMock())
+    monkeypatch.setattr(bench_live, "time", SimpleNamespace(monotonic=clock.now))
+    monkeypatch.setattr(bench_live, "assert_private", AsyncMock(return_value=FrameGuard()))
+    monkeypatch.setattr(bench, "fixture_up", AsyncMock())
+    monkeypatch.setattr(bench, "client_up", AsyncMock(return_value=(proc, session, Mock())))
+    monkeypatch.setattr(bench, "stream_audio", AsyncMock())
+    monkeypatch.setattr(bench, "read_label", read_label)
+
+    result = asyncio.run(
+        bench.run_one(
+            "planner", 7, b"", 24000, (0, 0), live_provider="fake", planner="fake", timeout_s=1, client=client
+        )
+    )
+    assert reads == (["result-label", "opened-label"] if search_s < 1 else ["result-label"])
+    assert result.search_done == (search_s if search_s < 1 else None)
+    assert result.verified == (search_s + open_s if verified else None)
+    row = bench_live.summary([result])[0]
+    assert row["runs"] == 1 and row["verified"] == int(verified)
+    assert row["failed_runs"] == ([] if verified else [7])
+    assert row["end_to_verified_ms"]["n"] == int(verified)
+
+
 def test_p95_is_nearest_rank_and_skips_missing_values():
     assert bench_live.p95([]) is None
     assert bench_live.p95([None, 7]) == 7
@@ -218,6 +279,46 @@ def test_first_action_marks_split_where_the_time_went():
     r = run()
     bench_live.first_marks(r, [dict(line="click 1 2", frame_t=10.0, decided_t=11.0, posted_t=None, acked_t=11.5)])
     assert r.frame_to_decided_ms == 1000 and r.decided_to_posted_ms is None and r.posted_to_acked_ms is None
+
+
+@pytest.mark.parametrize("posted", [10.9999, 11.0341, 11.05])
+def test_inconsistent_first_post_keeps_the_run_but_neither_split(posted):
+    r = run(i=2, ok=False, end_to_first_ms=-120)
+    bench_live.first_marks(r, [dict(frame_t=10.0, decided_t=11.0, posted_t=posted, acked_t=11.034)])
+    assert r.first_posted == posted and r.frame_to_decided_ms == 1000
+    assert r.decided_to_posted_ms is None and r.posted_to_acked_ms is None
+    assert r.notes
+    valid = run(i=1, decided_to_posted_ms=30, posted_to_acked_ms=4)
+    row = bench_live.summary([valid, r])[0]
+    assert row["failed_runs"] == [2] and row["end_to_first_ms"]["median"] == -120
+    assert row["decided_to_posted_ms"] == {"n": 1, "median": 30, "p95": 30}
+    assert row["posted_to_acked_ms"] == {"n": 1, "median": 4, "p95": 4}
+
+
+def test_first_post_tied_with_ack_after_clock_conversion():
+    # Subtracting two client-clock readings can put an exact tie a fraction of a nanosecond past the ack.
+    r = run()
+    posted = 10.630 + (0.104 - 10.100)
+    bench_live.first_marks(r, [dict(frame_t=0.104, decided_t=0.6, posted_t=posted, acked_t=0.634)])
+    assert (r.decided_to_posted_ms, r.posted_to_acked_ms) == (34, 0)
+    assert not r.notes
+
+
+def test_first_action_round_trip_uses_the_session_clock_even_without_a_usable_post_time():
+    results = []
+    for i, posted in enumerate((11.031, 11.048, 11.095, None), 1):
+        r = run(i=i)
+        bench_live.first_marks(r, [dict(frame_t=10.0, decided_t=11.0, posted_t=posted, acked_t=11.079)])
+        results.append(r)
+    row = bench_live.summary(results)[0]
+    assert row["decided_to_acked_ms"] == {"n": 4, "median": 79, "p95": 79}
+    assert row["posted_to_acked_ms"]["n"] == 2
+    table = bench_live.table(results)
+    assert "| First action decision to acknowledgement (ms) | 79 / 79 (4) |" in table
+    assert table.count("(estimated ms)") == 2
+    raw = bench_live.asdict(results[0])
+    assert "decided_to_acked_ms" not in raw
+    assert bench_live.RunResult(**raw).decided_to_acked_ms == 79
 
 
 def test_summary_and_table_report_runs_success_rate_median_p95_and_failures():
@@ -370,3 +471,16 @@ def test_bench_refuses_an_unknown_client_before_any_run(monkeypatch, tmp_path):
         ]
     )
     assert asyncio.run(bench_live.bench_live(args, Config())) == 2
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_live_benchmark_requires_macos_before_config(monkeypatch, capsys, platform):
+    from freefall import cli
+
+    def unexpected_config(_):
+        pytest.fail("the platform check should run before reading configuration")
+
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.setattr(cli, "_config_from_args", unexpected_config)
+    assert cli.main(["bench", "live"]) == 2
+    assert "bench live requires the macOS app" in capsys.readouterr().err

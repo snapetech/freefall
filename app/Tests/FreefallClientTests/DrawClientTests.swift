@@ -39,6 +39,64 @@ import Testing
         await waitUntil { done.value.count == before + lines.count }
     }
 
+    @Test func aVisibleWrittenReplyKeepsItsCardAndClickTarget() throws {
+        let store = DrawingStore()
+        let place = DrawPlacement(rect: CGRect(x: 120, y: 80, width: 0, height: 0))
+        let rect = CGRect(x: 200, y: 120, width: 320, height: 110)
+        let spec = DrawSpec(shape: .answer, text: "Green · 绿色")
+        let first = DrawItem(spec: spec, place: place, start: 1)
+        try store.add(first)
+        store.cardFrames[first.id] = rect
+        let repeatItem = DrawItem(spec: spec, place: place, start: 2)
+        let id = try store.showAnswer(repeatItem, previous: first.id) { $0 == rect }
+        #expect(id == first.id)
+        #expect(store.items == [first])
+        #expect(store.cardFrames[first.id] == rect)
+        store.dismiss(id: first.id)
+        #expect(store.items.isEmpty)
+        let next = try store.showAnswer(repeatItem, previous: first.id) { _ in true }
+        #expect(next == repeatItem.id)
+    }
+
+    @Test func explicitKeepDoesNotReuseASingleReservation() throws {
+        let store = DrawingStore()
+        let place = DrawPlacement(rect: CGRect(x: 120, y: 80, width: 0, height: 0))
+        let spec = DrawSpec(shape: .answer, text: "Green", keep: true)
+        let first = DrawItem(spec: spec, place: place, start: 1)
+        let next = DrawItem(spec: spec, place: place, start: 2)
+        var events: [DrawEvent] = []
+        store.onEvent = { events.append($0) }
+        try store.add(first)
+        store.cardFrames[first.id] = CGRect(x: 10, y: 10, width: 200, height: 80)
+        let id = try store.showAnswer(next, previous: first.id) { _ in true }
+        #expect(id == next.id)
+        #expect(store.items == [first, next])
+        #expect(store.board.kept == 2 && events.isEmpty)
+    }
+
+    @Test func aNewOrUnseenReplyStillGetsItsOwnCard() throws {
+        let place = DrawPlacement(rect: CGRect(x: 120, y: 80, width: 0, height: 0))
+        let spec = DrawSpec(shape: .answer, text: "Green")
+        for change in ["task", "layout", "hidden", "text", "location", "color", "named", "point"] {
+            let store = DrawingStore()
+            let old = DrawItem(spec: spec, place: place, start: 1)
+            try store.add(old)
+            if change != "layout" { store.cardFrames[old.id] = CGRect(x: 10, y: 10, width: 200, height: 80) }
+            var next = DrawItem(spec: spec, place: place, start: 2)
+            switch change {
+            case "text": next.spec.text = "Blue"
+            case "location": next.place = place.offsetBy(dx: 100, dy: 0)
+            case "color": next.spec.color = "blue"
+            case "named": next.spec.id = "other"
+            case "point": next.spec.nums = [10, 10]
+            default: break
+            }
+            let id = try store.showAnswer(next, previous: change == "task" ? nil : old.id) { _ in change != "hidden" }
+            #expect(id == next.id)
+            #expect(store.items.last == next)
+        }
+    }
+
     @Test func drawLinesAreShownAndAcknowledged() async throws {
         let (s, done, _) = session()
         let store = try #require(s.overlay?.drawing.store)
@@ -65,6 +123,51 @@ import Testing
             #expect(done.value.first?.1.ok == true, "\(mode)")
             #expect(s.overlay?.drawing.store.items.count == 1)
             #expect(s.executor.postedCount == 0)
+        }
+    }
+
+    @Test func aGuideAnswerWaitsForEarlierInkButNotAnUnrelatedAXRead() async throws {
+        let (s, done, _) = session()
+        let store = try #require(s.overlay?.drawing.store)
+        let answer = WireCommand(cmdID: "first", line: #"answer "Ready""#, mode: "guide")
+        let box = WireCommand(cmdID: "box", line: "box 0 0 40 40", mode: "guide")
+        s.readingElements = true
+        s.axWork.suspend()
+        defer { s.axWork.resume() }
+        s.queue = [answer]
+        s.pump()
+        // A free answer is still deferred to the main queue, so Stop can invalidate it.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(store.items.map { $0.spec.text } == ["Ready"])
+        #expect(done.value.count == 1 && done.value.first?.1.ok == true)
+        s.queue = [box, WireCommand(cmdID: "second", line: #"answer "Later""#, mode: "guide")]
+        s.pump()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(s.inFlight?.cmd_id == "box")
+        #expect(done.value.count == 1 && store.items.count == 1)
+        #expect(s.executor.postedCount == 0)
+        s.halt(nack: nil)
+    }
+
+    @Test func aPendingAnswerHonorsPermissionLossAndStop() async throws {
+        for hold in [true, false] {
+            let (s, done, _) = session()
+            let store = try #require(s.overlay?.drawing.store)
+            s.readingElements = true
+            s.axWork.suspend()
+            defer { s.axWork.resume() }
+            s.queue = [WireCommand(cmdID: "pending", line: #"answer "Pending""#, mode: "guide")]
+            s.pump()
+            if hold { s.framesHeld = (.noAccess, 0) } else { s.halt(nack: nil) }
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            #expect(done.value.isEmpty && store.items.isEmpty)
+            s.halt(nack: nil)
         }
     }
 
@@ -130,6 +233,48 @@ import Testing
         #expect(hit(CGPoint(x: 550, y: 550)) == nil)  // a frame without its card is ignored
         store.dismiss(id: box.id)
         #expect(store.items.isEmpty && events == [DrawEvent(kind: .dismissed, ids: ["save"], byUser: true)])
+    }
+
+    @Test func regionEraseReportsOnlyExplicitlyKeptDrawingsThatItRemoved() throws {
+        let store = DrawingStore()
+        var events: [DrawEvent] = []
+        store.onEvent = { events.append($0) }
+        let region = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let inside = DrawPlacement(rect: CGRect(x: 10, y: 10, width: 20, height: 20))
+        let outside = DrawPlacement(rect: CGRect(x: 200, y: 200, width: 20, height: 20))
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, id: "named", keep: true), place: inside, start: 0))
+        for _ in 0..<2 {
+            try store.add(DrawItem(spec: DrawSpec(shape: .box, keep: true), place: inside, start: 0))
+        }
+        try store.add(DrawItem(spec: DrawSpec(shape: .box), place: inside, start: 0))
+        try store.add(DrawItem(spec: DrawSpec(shape: .answer, text: "Answer"), place: inside, start: 0))
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, id: "outside", keep: true), place: outside, start: 0))
+
+        #expect(store.erase(touching: region) == 5)
+        #expect(store.items.compactMap(\.name) == ["outside"])
+        #expect(events == [
+            DrawEvent(kind: .dismissed, ids: ["named"], byUser: false),
+            DrawEvent(kind: .dismissed, byUser: false),
+            DrawEvent(kind: .dismissed, byUser: false),
+        ])
+        #expect(store.erase(touching: region) == 0)
+        #expect(events.count == 3)
+    }
+
+    @Test func regionEraseDoesNotReleaseAnotherRunsAnonymousKeep() async throws {
+        let (s, done, events) = session()
+        let store = try #require(s.overlay?.drawing.store)
+        await run(s, done, ["box 20 20 20 20 keep"])
+        s.halt(nack: nil)  // The Listening label at the end of the first run.
+        await run(s, done, ["box 200 20 20 20 keep", "erase 10 10 50 50"])
+        #expect(done.value.count == 3 && done.value.allSatisfy { $0.1.ok })
+        #expect(store.items.count == 1)
+        #expect(events.value.isEmpty)
+
+        await run(s, done, ["erase 190 10 50 50"])
+        #expect(done.value.count == 4 && done.value.allSatisfy { $0.1.ok })
+        #expect(store.items.isEmpty)
+        #expect(events.value == [DrawEvent(kind: .dismissed, byUser: false)])
     }
 
     @Test func answerCardMarkdownHasNoLiveLinks() {

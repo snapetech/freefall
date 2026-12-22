@@ -53,8 +53,8 @@ public enum AXSearch {
     /// The walk behind `elements` and the element table (`ElementReader`):
     /// each listed element with its AX handle.
     static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)]) {
-        guard let a, let m = mapping else { return (nil, []) }
-        let root = AXNode.application(pid: a.processIdentifier)
+        guard let a, let pid = Apps.pid(of: a), let m = mapping else { return (nil, []) }
+        let root = AXNode.application(pid: pid)
         var out: [(AXNode, AXElementInfo)] = []
         let windows = root.allWindows
         // Open menus, popovers, sheets and dialogs are walked first, so the
@@ -160,8 +160,8 @@ public enum AXSearch {
     /// nearest named ancestor) and the dialog around it. Never a value.
     /// Call it off the main thread: an app that hangs answers late.
     public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String)? {
-        guard let a else { return nil }
-        let root = AXNode.application(pid: a.processIdentifier)
+        guard let pid = Apps.pid(of: a) else { return nil }
+        let root = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
         guard let f = root.focused else { return nil }
         let role = isSecure(role: f.role, subrole: f.subrole) ? "AXSecureTextField" : reportedRole(role: f.role, subrole: f.subrole)
@@ -187,8 +187,8 @@ public enum AXSearch {
     /// rectangles the capture mask keeps), so the brain can check that a
     /// frame shows nothing outside them.
     public static func windowRects(of a: NSRunningApplication?, mapping: Mapping?) -> [[Int]] {
-        guard let a, let m = mapping else { return [] }
-        return CaptureSource.maskRects(windows: ScreenCapturer.windowBounds(pid: a.processIdentifier), mapping: m)
+        guard let a, let pid = Apps.pid(of: a), let m = mapping else { return [] }
+        return CaptureSource.maskRects(windows: ScreenCapturer.windowBounds(pid: pid), mapping: m)
     }
 }
 

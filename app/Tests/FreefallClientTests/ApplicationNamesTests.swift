@@ -4,6 +4,51 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct ApplicationNamesTests {
+    private struct Running: ApplicationNames.Running {
+        var bundleIdentifier: String?
+        var localizedName: String?
+        var executableURL: URL?
+        var bundleURL: URL?
+    }
+
+    @Test func runningAppNameTiesNeverFallThrough() {
+        let a = URL(fileURLWithPath: "/Fixture/A.app", isDirectory: true)
+        let b = URL(fileURLWithPath: "/Fixture/B.app", isDirectory: true)
+        let tool = URL(fileURLWithPath: "/Fixture/Tool", isDirectory: false)
+        let one = Running(bundleIdentifier: "demo.writer", localizedName: "Writer", executableURL: tool, bundleURL: a)
+        let two = Running(bundleIdentifier: "demo.writer", localizedName: "Writer", executableURL: tool, bundleURL: b)
+        for order in [[one, two], [two, one]] {
+            for name in ["demo.writer", "WRITER", "Tool"] {
+                let result = ApplicationNames.running(name, in: order) { .app(path: "/Fixture/Fallback.app") }
+                #expect(result == nil)
+            }
+        }
+    }
+
+    @Test func runningNamesKeepTheirPriorityAndCanShareABundle() {
+        let a = URL(fileURLWithPath: "/Fixture/A.app", isDirectory: true)
+        let b = URL(fileURLWithPath: "/Fixture/B.app", isDirectory: true)
+        let one = Running(bundleIdentifier: "demo.writer", localizedName: "Writer", bundleURL: a)
+        let two = Running(localizedName: "demo.writer", executableURL: b.appendingPathComponent("Writer"), bundleURL: b)
+        func resolve(_ name: String, _ apps: [Running]) -> OpenTarget? {
+            ApplicationNames.running(name, in: apps) { .app(path: "/Fixture/Fallback.app") }
+        }
+        #expect(resolve("demo.writer", [two, one]) == .app(path: a.path))
+        #expect(resolve("Writer", [two, one]) == .app(path: a.path))
+        #expect(resolve("Writer", [one, one]) == .app(path: a.path))
+        #expect(resolve("Writer", [one, Running(localizedName: "Writer")]) == nil)
+        #expect(resolve("Writer", [Running(localizedName: "Writer")]) == .app(path: "/Fixture/Fallback.app"))
+        #expect(resolve("Writer", [Running(localizedName: "Writer"), Running(localizedName: "Writer")]) == nil)
+        #expect(resolve("Unknown", [one]) == .app(path: "/Fixture/Fallback.app"))
+
+        let missing = Running(bundleIdentifier: "demo.writer")
+        let alias = Running(localizedName: "demo.writer", bundleURL: a)
+        #expect(resolve("demo.writer", [missing, two, alias]) == nil)
+        #expect(resolve("demo.writer", [alias, two, missing]) == nil)
+        #expect(resolve("demo.writer", [missing, two]) == .app(path: b.path))
+        #expect(resolve("Writer", [Running(localizedName: "Writer"), two]) == .app(path: b.path))
+    }
+
     /// A locale this Mac does not use, so the name is only in another language.
     private func otherLocale() throws -> String {
         try #require(Locale.availableIdentifiers.sorted().first { $0.count == 2 && !Locale.preferredLanguages.contains($0) })

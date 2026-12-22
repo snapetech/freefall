@@ -291,6 +291,131 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
 }
 
 #[test]
+fn an_element_command_cannot_follow_an_ok_button_into_another_dialog() {
+    let tree = |dialog: Option<&str>, x| {
+        let ok = button("OK", [x, 300, 80, 30], true);
+        match dialog {
+            Some(title) => AxNode {
+                role: "window".into(),
+                title: Some(title.into()),
+                owner: Some(APP),
+                rect: [0, 0, 800, 480],
+                dialog: true,
+                children: vec![ok],
+                ..Default::default()
+            },
+            None => ok,
+        }
+    };
+    let open = Some("Open document?");
+    let discard = Some("Discard changes?");
+    for (before, after, x, stale) in [
+        (open, open, 600, false),
+        (open, open, 605, true),
+        (open, discard, 600, true),
+        (None, discard, 600, true),
+        (open, None, 600, true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(tree(before, 600));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["dialog"], json!(before));
+
+        h.tree.borrow_mut()[0] = tree(after, x);
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+                    "element": {"table": table["table"], "n": 1}}]),
+        );
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
+            assert!(h.acted.borrow().is_empty());
+            assert!(h.posted.borrow().is_empty());
+            assert!(!c.stopped());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+fn item_row(id: Option<&str>) -> AxNode {
+    let mut remove = button("Remove", [450, 120, 100, 26], true);
+    remove.id = Some("remove".into());
+    AxNode {
+        role: "row".into(),
+        owner: Some(APP),
+        enabled: true,
+        title: Some("Item".into()),
+        id: id.map(str::to_owned),
+        rect: [20, 100, 550, 60],
+        children: vec![remove],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn numbered_button_rechecks_its_enclosing_row() {
+    for (before, after, stale) in [
+        (Some("A"), Some("B"), true),
+        (Some("A"), None, true),
+        (Some("A"), Some("A"), false),
+        (None, Some("B"), false),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(item_row(before));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["id"], json!(before));
+
+        h.tree.borrow_mut()[0] = item_row(after);
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"c1", "line":"press #2", "frame_seq":1, "mode":"background",
+                    "element":{"table":table["table"],"n":2}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn changing_only_a_row_id_issues_a_fresh_table() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let mut row = item_row(Some("A"));
+    row.rect = [20, 100, 4000, 60]; // the row's centre is outside the capture
+    h.tree.borrow_mut().push(row);
+    let mut capture = || {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    let first = capture();
+    assert_eq!(first["elements"].as_array().unwrap().len(), 1);
+    assert_eq!(first["elements"][0]["title"], "Remove");
+    assert_eq!(capture()["unchanged"], true);
+    h.tree.borrow_mut()[0].id = Some("B".into());
+    let next = capture();
+    assert_ne!(first["table"], next["table"]);
+    assert_eq!(first["elements"], next["elements"]);
+    assert_eq!(capture()["unchanged"], true);
+}
+
+#[test]
 fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // #747: in Background mode a focus line, or a press on a text field (which
     // focuses it), would pull the target to the front. The client refuses it

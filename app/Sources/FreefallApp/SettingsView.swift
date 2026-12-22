@@ -25,6 +25,7 @@ struct SettingsView: View {
     @StateObject var mic = MicrophonePermission()
     @StateObject var appNotes = AppNotesModel()
     @ViewState var reportNote: String?
+    @ViewState var permissionRefresh = 0
     @ViewState var noteApp = ""
     @ViewState var noteText = ""
     /// The app whose notes Remove is about to delete (asks first).
@@ -274,9 +275,18 @@ struct SettingsView: View {
             memorySection
             appNotesSection
             Section(header: FormHeader("Permissions")) {
+                let _ = permissionRefresh
                 let granted = state.currentPermissions()
-                permissionRow("Screen Recording", granted.screenRecordingWorks) {
-                    PermissionsModel.open("Privacy_ScreenCapture")
+                let receipt = granted.screenRecording ? nil : state.permissionFrame
+                permissionRow("Screen Recording", granted.screenRecording, sawFrame: receipt != nil) {
+                    PermissionsModel.open("Privacy_ScreenCapture", lastScreenFrame: state.permissionFrame)
+                }
+                .task(id: receipt) {
+                    // Recheck an expiring hint only while this row is present.
+                    guard let receipt else { return }
+                    let left = InputReadiness.framesSeenWindow - Date().timeIntervalSince(receipt)
+                    do { try await Task.sleep(for: .seconds(min(InputReadiness.framesSeenWindow, max(0, left)) + 0.05)) } catch { return }
+                    permissionRefresh &+= 1
                 }
                 permissionRow(ControlPermission.name(), granted.accessibility) {
                     PermissionsModel.open("Privacy_Accessibility")
@@ -307,10 +317,16 @@ struct SettingsView: View {
         return apps
     }
 
-    func permissionRow(_ name: String, _ ok: Bool, button: String = "Open", action: @escaping () -> Void) -> some View {
+    func permissionRow(_ name: String, _ ok: Bool, button: String = "Open", sawFrame: Bool = false, action: @escaping () -> Void) -> some View {
         LabeledContent(name) {
             HStack {
-                Image(systemName: ok ? "checkmark.circle.fill" : "circle").foregroundStyle(ok ? P.landed : P.ink3)
+                if sawFrame {
+                    Text("Frame received")
+                        .accessibilityLabel("Frame received. Access unconfirmed.")
+                        .help("macOS hasn’t confirmed Screen Recording access.")
+                } else {
+                    Image(systemName: ok ? "checkmark.circle.fill" : "circle").foregroundStyle(ok ? P.landed : P.ink3)
+                }
                 Button(button, action: action)
             }
         }

@@ -227,6 +227,28 @@ class AdapterTests(IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await anext(stream)
 
+    async def test_responses_multiline_data_json(self):
+        """A JSON object split across `data:` lines is joined into one event.
+
+        The SSE spec concatenates consecutive `data:` lines of an event with
+        newlines, so servers may wrap a long payload over several lines.
+        """
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"type":"response.output_text.delta",\n'
+                yield b'data: \t"delta":"two"}\n\n'
+                yield b'data: {"type":"response.failed"}\n\n'
+
+        def handle(request):
+            return httpx.Response(200, stream=Stream())
+
+        with mock_http(handle):
+            stream = OpenAIResponses(api_key="test").stream([Message("user", "Hi")])
+            self.assertEqual(await anext(stream), "two")
+            with self.assertRaises(RuntimeError):
+                await anext(stream)
+
     async def test_realtime(self):
         async def audio():
             yield b"abcd"
@@ -247,6 +269,53 @@ class AdapterTests(IsolatedAsyncioTestCase):
             [e["type"] for e in events[2:]],
             ["input_audio_buffer.append"] * 2 + ["input_audio_buffer.commit", "response.create"],
         )
+
+    async def test_realtime_missing_key_is_a_provider_error_before_connection(self):
+        with patch.dict("os.environ", {}, clear=True), patch("freefall.providers.openai_realtime.connect") as connect:
+            stream = OpenAIRealtime().stream([])
+            with self.assertRaisesRegex(ProviderError, "OPENAI_API_KEY"):
+                await anext(stream)
+            connect.assert_not_called()
+
+    async def test_realtime_malformed_events_are_provider_errors(self):
+        cases = [
+            ("not json at all", "not JSON"),
+            ('["an", "array"]', "without a type"),
+            ('{"delta":"no type"}', "without a type"),
+            ('{"type":""}', "without a type"),
+            ('{"type":"error","error":"old HTTP 429"}', "Realtime returned an error"),
+            ('{"type":"error","error":{"code":"invalid_request"}}', "Realtime error: invalid_request"),
+            ('{"type":"error"}', "Realtime returned an error"),
+            ('{"type":"response.output_text.delta"}', "text delta without text"),
+            ('{"type":"response.output_text.delta","delta":5}', "text delta without text"),
+            ('{"type":"response.done"}', "done event without a status"),
+            ('{"type":"response.done","response":{}}', "done event without a status"),
+            ('{"type":"response.done","response":{"status":"old HTTP 503"}}', "did not complete"),
+        ]
+        for raw, message in cases:
+            with self.subTest(raw=raw):
+                ws = AsyncMock()
+                ws.recv.side_effect = [raw]
+                with patch("freefall.providers.openai_realtime.connect") as connect:
+                    connect.return_value.__aenter__.return_value = ws
+                    stream = OpenAIRealtime(api_key="test").stream([])
+                    with self.assertRaisesRegex(ProviderError, message) as caught:
+                        await anext(stream)
+                    self.assertNotIn("old HTTP", str(caught.exception))
+
+    async def test_realtime_skips_blank_delta_and_ignores_unknown_event(self):
+        ws = AsyncMock()
+        ws.recv.side_effect = [
+            '{"type":"response.created"}',
+            '{"type":"response.output_text.delta","delta":""}',
+            '{"type":"response.output_text.delta","delta":"OK"}',
+            '{"type":"response.completed"}',
+            '{"type":"response.done","response":{"status":"completed"}}',
+        ]
+        with patch("freefall.providers.openai_realtime.connect") as connect:
+            connect.return_value.__aenter__.return_value = ws
+            stream = OpenAIRealtime(api_key="test").stream([])
+            self.assertEqual([x async for x in stream], ["OK"])
 
     async def test_responses_missing_key_is_a_provider_error_before_connection(self):
         with patch.dict("os.environ", {}, clear=True), patch("httpx.AsyncClient") as client:

@@ -6,6 +6,8 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,11 @@ pub trait Transport {
     /// The reason the brain gave when it closed the connection, if any.
     fn close_reason(&self) -> Option<String> {
         None
+    }
+    /// The brain has not taken all of the last binary message: a new frame
+    /// would only wait behind it.
+    fn behind(&self) -> bool {
+        false
     }
 }
 
@@ -61,6 +68,10 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
 /// up (at most 64 KiB each), so a busy brain is held back by TCP, not memory.
 const PIPE_CHUNKS: usize = 64;
 
+/// How long the end of a session waits for its last messages (the NACK after
+/// Esc twice) to go out to a brain that is slow to read.
+const LAST_WRITES: Duration = Duration::from_millis(250);
+
 /// `timeout` from now, or a year from now when that would overflow.
 fn deadline_after(timeout: Duration) -> Instant {
     let now = Instant::now();
@@ -75,18 +86,20 @@ fn reader_gone() -> io::Error {
     io::Error::other("stopped without an end of stream")
 }
 
-/// The brain socket's bytes, read by a thread of their own.
+/// The brain socket's bytes, read and written by a thread each.
 ///
 /// The socket is never polled with a read timeout (SO_RCVTIMEO). On Windows a
 /// blocking recv that times out leaves the socket in an indeterminate state,
 /// and a later call failed with WSA_IO_PENDING ("Overlapped I/O operation is
 /// in progress", os error 997), which ended the session. Instead one thread
 /// blocks in `read` with no timeout and hands each chunk over a channel;
-/// `recv` waits on the channel for at most its timeout. Writes stay blocking
-/// writes on the socket, as before. Dropping the pipe shuts the socket down;
-/// the thread ends when the brain closes its end (on Windows, a shutdown does
-/// not wake a read that is already blocked, so a brain that hangs with the
-/// socket open keeps one parked thread until it closes or exits).
+/// `recv` waits on the channel for at most its timeout. A write blocks while
+/// the brain is not reading, so another thread does those, in order: the
+/// session goes on hearing Esc twice and its time limit. Dropping the pipe
+/// shuts the socket down; the threads end when the brain closes its end (on
+/// Windows, a shutdown does not wake a read or write that is already blocked,
+/// so a brain that hangs with the socket open keeps them parked until it
+/// closes or exits).
 struct Pipe {
     tcp: TcpStream,
     rx: Receiver<io::Result<Vec<u8>>>,
@@ -98,6 +111,15 @@ struct Pipe {
     err: Option<io::Error>,
     /// While set (the handshake), reads wait for data until this instant.
     block_until: Option<Instant>,
+    /// Bytes for the writer thread; None once the pipe closes.
+    out: Option<Sender<Vec<u8>>>,
+    /// Bytes given to the writer thread, and how many of them the socket took.
+    queued: usize,
+    taken: Arc<AtomicUsize>,
+    /// `queued` at the end of the last binary message.
+    binary_end: usize,
+    /// The error that stopped the writer thread. Closed once it ended.
+    writer: Receiver<io::Error>,
 }
 
 impl Pipe {
@@ -120,6 +142,26 @@ impl Pipe {
                     }
                 }
             })?;
+        Pipe::with_reader(tcp, rx)
+    }
+
+    fn with_reader(tcp: TcpStream, rx: Receiver<io::Result<Vec<u8>>>) -> io::Result<Pipe> {
+        let mut socket = tcp.try_clone()?;
+        let (out, bytes) = channel::<Vec<u8>>();
+        let (failed, writer) = channel();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = taken.clone();
+        std::thread::Builder::new()
+            .name("brain-socket-writer".into())
+            .spawn(move || {
+                for b in bytes {
+                    if let Err(e) = socket.write_all(&b) {
+                        let _ = failed.send(e);
+                        return;
+                    }
+                    count.fetch_add(b.len(), Ordering::Release);
+                }
+            })?;
         Ok(Pipe {
             tcp,
             rx,
@@ -128,6 +170,11 @@ impl Pipe {
             done: false,
             err: None,
             block_until: None,
+            out: Some(out),
+            queued: 0,
+            taken,
+            binary_end: 0,
+            writer,
         })
     }
 
@@ -201,16 +248,24 @@ impl Read for Pipe {
 }
 
 impl Write for Pipe {
+    /// Never waits for the brain. An error is that of an earlier write.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.tcp.write(bytes)
+        if !self.out.as_ref().is_some_and(|out| out.send(bytes.to_vec()).is_ok()) {
+            return Err(self.writer.try_recv().unwrap_or(ErrorKind::BrokenPipe.into()));
+        }
+        self.queued += bytes.len();
+        Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
+        Ok(())
     }
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
+        // The writer thread ends once it has written what is queued.
+        self.out = None;
+        let _ = self.writer.recv_timeout(LAST_WRITES);
         // Wakes the reader thread out of its blocking read so it can exit.
         let _ = self.tcp.shutdown(Shutdown::Both);
     }
@@ -241,26 +296,54 @@ impl WsTransport {
     }
 }
 
+trait CloseStream: Read + Write {
+    fn bound_close_write(&self) -> io::Result<()>;
+}
+
+impl CloseStream for Pipe {
+    fn bound_close_write(&self) -> io::Result<()> {
+        // Only the final reply needs a deadline. Leave the reader and normal writes alone.
+        self.tcp.set_write_timeout(Some(Duration::from_millis(100)))
+    }
+}
+
+// Keep WebSocket messages separate from the socket deadline and readiness wait.
+fn recv_ws<S: CloseStream>(ws: &mut WebSocket<S>, close_reason: &mut Option<String>) -> tungstenite::Result<Incoming> {
+    loop {
+        match ws.read()? {
+            Message::Text(t) => return Ok(Incoming::Text(t.as_str().to_string())),
+            Message::Binary(b) => return Ok(Incoming::Binary(b.to_vec())),
+            Message::Close(frame) => {
+                *close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
+                // Tungstenite queued the reply. The session drops the socket on Closed,
+                // so flush it now. A peer already gone must not hide its close reason.
+                if ws.get_ref().bound_close_write().is_ok() {
+                    let _ = ws.flush();
+                }
+                return Ok(Incoming::Closed);
+            }
+            _ => continue, // Reading again flushes any pending pong.
+        }
+    }
+}
+
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
         self.ws.send(Message::text(text)).map_err(|e| e.to_string())
     }
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())
+        self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())?;
+        let pipe = self.ws.get_mut();
+        pipe.binary_end = pipe.queued;
+        Ok(())
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
         // At least 1 ms, as when recv waited with SO_RCVTIMEO: bytes the brain
         // already sent still get read by a zero-timeout recv.
         let deadline = deadline_after(timeout.max(Duration::from_millis(1)));
         loop {
-            return match self.ws.read() {
-                Ok(Message::Text(t)) => Ok(Some(Incoming::Text(t.as_str().to_string()))),
-                Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
-                Ok(Message::Close(frame)) => {
-                    self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
-                    Ok(Some(Incoming::Closed))
-                }
-                Ok(_) => continue, // ping/pong: tungstenite answers on the next write
+            return match recv_ws(&mut self.ws, &mut self.close_reason) {
+                Ok(incoming) => Ok(Some(incoming)),
                 // Only the pipe says WouldBlock (nothing buffered yet); a timeout
                 // from the socket itself is an error, not "nothing arrived".
                 Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
@@ -280,6 +363,10 @@ impl Transport for WsTransport {
     }
     fn close_reason(&self) -> Option<String> {
         self.close_reason.clone()
+    }
+    fn behind(&self) -> bool {
+        let pipe = self.ws.get_ref();
+        pipe.taken.load(Ordering::Acquire) < pipe.binary_end
     }
 }
 
@@ -313,6 +400,131 @@ impl Transport for MemTransport {
 }
 
 #[cfg(test)]
+mod close_handshake {
+    use super::*;
+    use std::io::Cursor;
+    use tungstenite::protocol::{CloseFrame, Role, frame::coding::CloseCode};
+
+    #[derive(Default)]
+    struct Duplex {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+        fail_deadline: bool,
+        fail_next_write: bool,
+    }
+
+    impl CloseStream for Duplex {
+        fn bound_close_write(&self) -> io::Result<()> {
+            if self.fail_deadline {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            Ok(()) // In-memory writes never block.
+        }
+    }
+
+    impl Duplex {
+        fn with_input(bytes: Vec<u8>) -> Self {
+            Self {
+                input: Cursor::new(bytes),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            // Each side gets exactly one frame. No more bytes can arrive.
+            let n = self.input.read(out)?;
+            if n == 0 && !out.is_empty() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.fail_next_write) {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            self.output.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn closing_client(sent_first: bool) -> WebSocket<Duplex> {
+        let mut peer = WebSocket::from_raw_socket(Duplex::default(), Role::Server, None);
+        peer.close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "finished".into(),
+        }))
+        .unwrap();
+        let stream = Duplex::with_input(std::mem::take(&mut peer.get_mut().output));
+        let mut client = WebSocket::from_raw_socket(stream, Role::Client, None);
+        if sent_first {
+            client.close(None).unwrap();
+            assert!(!client.get_ref().output.is_empty());
+            client.get_mut().output.clear();
+        }
+        client
+    }
+
+    #[test]
+    fn peer_close_is_acknowledged_before_closed() {
+        let mut ws = closing_client(false);
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        // Drop now. A second read or an explicit flush could hide a missing reply.
+        let reply = std::mem::take(&mut ws.get_mut().output);
+        drop(ws);
+        // Exactly one masked client close: two header bytes, four mask bytes,
+        // two code bytes and the UTF-8 reason.
+        assert_eq!(reply.len(), 8 + "finished".len());
+        let mut peer = WebSocket::from_raw_socket(Duplex::with_input(reply), Role::Server, None);
+        let Message::Close(Some(frame)) = peer.read().unwrap() else {
+            panic!("expected close reply")
+        };
+        assert_eq!(frame.code, CloseCode::Normal);
+        assert_eq!(frame.reason.as_str(), "finished");
+    }
+
+    #[test]
+    fn peer_acknowledgement_does_not_send_a_second_close() {
+        let mut ws = closing_client(true);
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        assert!(ws.get_ref().output.is_empty());
+    }
+
+    #[test]
+    fn a_failed_reply_preserves_the_peer_close_reason() {
+        let mut ws = closing_client(false);
+        ws.get_mut().fail_next_write = true;
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        assert!(!ws.get_ref().fail_next_write, "the reply was attempted");
+        assert!(ws.get_ref().output.is_empty(), "a broken pipe is not retried");
+    }
+
+    #[test]
+    fn a_failed_write_deadline_skips_the_reply_and_preserves_the_reason() {
+        let mut ws = closing_client(false);
+        ws.get_mut().fail_deadline = true;
+        ws.get_mut().fail_next_write = true;
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        assert!(ws.get_ref().fail_next_write, "no unbounded write was attempted");
+        assert!(ws.get_ref().output.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -335,15 +547,7 @@ mod tests {
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(PIPE_CHUNKS);
         feed(tx);
-        Pipe {
-            tcp,
-            rx,
-            buf: Vec::new(),
-            pos: 0,
-            done: false,
-            err: None,
-            block_until: None,
-        }
+        Pipe::with_reader(tcp, rx).unwrap()
     }
 
     #[test]
@@ -554,5 +758,58 @@ mod tests {
                 Ok(other) => assert!(std::time::Instant::now() < deadline, "still {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_brain_that_does_not_read_holds_up_neither_a_send_nor_the_end() {
+        const FRAMES: usize = 16;
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (url, brain) = brain(move |mut ws| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            // It reads again: everything is there, in order.
+            for n in 0..FRAMES {
+                assert_eq!(ws.read().unwrap().into_data(), vec![n as u8; 1 << 20]);
+            }
+            assert_eq!(ws.read().unwrap().into_text().unwrap(), "after");
+            ws.send(Message::text("done")).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(10)); // and stops again
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        assert!(!t.behind());
+        let start = Instant::now();
+        for n in 0..FRAMES {
+            t.send_binary(vec![n as u8; 1 << 20]).unwrap();
+        }
+        t.send_text("after".into()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+        assert!(t.behind(), "more than any socket buffer holds");
+        assert_eq!(t.recv(Duration::from_millis(20)).unwrap(), None);
+        go.send(()).unwrap();
+        assert_eq!(
+            t.recv(Duration::from_secs(30)).unwrap(),
+            Some(Incoming::Text("done".into()))
+        );
+        assert!(!t.behind());
+        for _ in 0..FRAMES {
+            t.send_binary(vec![0; 1 << 20]).unwrap();
+        }
+        let end = Instant::now();
+        drop(t);
+        assert!(end.elapsed() < Duration::from_secs(5), "{:?}", end.elapsed());
+        drop(go);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn what_was_sent_last_still_goes_out_at_the_end() {
+        let (url, brain) = brain(|mut ws| {
+            assert_eq!(ws.read().unwrap().into_data().len(), 1 << 19);
+            assert_eq!(ws.read().unwrap().into_text().unwrap(), "last");
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        t.send_binary(vec![7; 1 << 19]).unwrap(); // more than a write takes at once on Windows
+        t.send_text("last".into()).unwrap();
+        drop(t);
+        brain.join().unwrap();
     }
 }

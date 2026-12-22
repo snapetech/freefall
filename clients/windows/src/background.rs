@@ -33,11 +33,13 @@ pub const MK_MBUTTON: usize = 0x0010;
 /// One message to post. Mouse messages carry the global point; the backend
 /// finds the window under it, checks its owner and converts to client
 /// coordinates (wheel messages keep screen coordinates, as Windows does).
+/// `TypedKey` is a Return or Tab inside typed text, see `typed_key`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     Mouse { msg: u32, x: f64, y: f64, wparam: usize },
     Wheel { msg: u32, x: f64, y: f64, delta: i16 },
     Key { msg: u32, vk: u16 },
+    TypedKey { vk: u16 },
     Char { unit: u16 },
     Sleep { ms: u64 },
 }
@@ -144,8 +146,11 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 out.push(Msg::Key { msg, vk });
             }
             PlannedEvent::Unicode { text } => {
-                for piece in keys::typed(text) {
+                let typed = keys::typed(text);
+                let last_char = typed.iter().rposition(|p| matches!(p, keys::Typed::Unit(_)));
+                for (i, piece) in typed.into_iter().enumerate() {
                     match piece {
+                        keys::Typed::Key(vk) if Some(i) < last_char => out.push(Msg::TypedKey { vk }),
                         keys::Typed::Key(vk) => {
                             out.push(Msg::Key { msg: WM_KEYDOWN, vk });
                             out.push(Msg::Key { msg: WM_KEYUP, vk });
@@ -158,6 +163,21 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
         }
     }
     Ok(out)
+}
+
+/// The messages (msg, wParam, lParam) of a Return or Tab with more text behind it.
+/// An app makes the character of a posted key only when it takes the key, and
+/// that character goes behind everything already posted: "a\nb" arrived as
+/// "ab\n". So the character is posted here, in its place, and the key carries
+/// the "released" bit, which keeps the app from making a second one.
+pub fn typed_key(vk: u16, scan: u32) -> [(u32, usize, isize); 3] {
+    let down = key_lparam(WM_KEYDOWN, scan, false);
+    [
+        (WM_KEYDOWN, vk as usize, down | i32::MIN as isize),
+        // Return and Tab have the code of their character.
+        (WM_CHAR, vk as usize, down),
+        (WM_KEYUP, vk as usize, key_lparam(WM_KEYUP, scan, false)),
+    ]
 }
 
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
@@ -319,7 +339,7 @@ mod tests {
     #[test]
     fn unicode_newlines_and_tabs_emit_key_messages() {
         let got = messages(&[PlannedEvent::Unicode {
-            text: "a\r\nb\tc".into(),
+            text: "a\r\n\tb\n".into(),
         }])
         .unwrap();
         let key = |msg, vk| Msg::Key { msg, vk };
@@ -327,12 +347,25 @@ mod tests {
             got,
             vec![
                 Msg::Char { unit: b'a' as u16 },
+                Msg::TypedKey { vk: keys::VK_RETURN },
+                Msg::TypedKey { vk: keys::VK_TAB },
+                Msg::Char { unit: b'b' as u16 },
+                // Nothing is typed behind this one: an ordinary key.
                 key(WM_KEYDOWN, keys::VK_RETURN),
                 key(WM_KEYUP, keys::VK_RETURN),
-                Msg::Char { unit: b'b' as u16 },
-                key(WM_KEYDOWN, keys::VK_TAB),
-                key(WM_KEYUP, keys::VK_TAB),
-                Msg::Char { unit: b'c' as u16 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_typed_key_brings_its_character_and_makes_no_second_one() {
+        assert_eq!(
+            typed_key(keys::VK_RETURN, 0x1C),
+            [
+                // Bit 31, "released": TranslateMessage makes no character.
+                (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize),
+                (WM_CHAR, '\r' as usize, 0x001C_0001),
+                (WM_KEYUP, 0x0D, 0xC01C_0001_u32 as i32 as isize),
             ]
         );
     }

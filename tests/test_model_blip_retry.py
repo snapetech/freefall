@@ -34,7 +34,10 @@ def run(*replies, max_turns=4, stop_during_wait=False):
             brain.killswitch.trigger("user")
 
     brain._blip_sleep = no_wait
-    result = asyncio.run(brain.run("open the report"))
+    try:
+        result = asyncio.run(brain.run("open the report"))
+    finally:
+        brain.tasks.close()
     return result, brain.provider, backend, waits
 
 
@@ -96,10 +99,25 @@ def test_other_failures_are_not_retried(exc):
     assert result.status == "error"
 
 
-def test_a_refused_key_says_where_to_fix_it():
-    result, *_ = run(ProviderError("HTTP 401 from api.example.com: invalid key", status=401))
+@pytest.mark.parametrize(
+    "status, message",
+    [(401, "invalid key"), (401, "XML syntax error"), (403, "tool call parsing failed")],
+)
+def test_a_refused_key_says_where_to_fix_it(status, message):
+    exc = ProviderError(f"HTTP {status} from api.example.com: {message}", status=status)
+    result, provider, _, waits = run(exc)
+    assert len(provider.calls) == 1 and waits == []
+    assert result.status == "error"
     assert result.error.startswith("Re-enter the key in Settings > Models")
     assert "after one retry" not in result.error
+
+
+def test_a_refused_key_is_not_retried_for_an_earlier_read_error():
+    exc = ProviderError("HTTP 403 from api.example.com: access denied", status=403)
+    exc.__cause__ = httpx.ReadError("reset", request=REQ)
+    result, provider, _, waits = run(exc)
+    assert len(provider.calls) == 1 and waits == []
+    assert result.status == "error" and result.error.startswith("Re-enter the key")
 
 
 def test_never_again_once_a_line_of_the_turn_went_out():
@@ -133,6 +151,47 @@ def test_once_per_turn_a_later_turn_may_retry_too():
     assert result.status != "error", result.error
 
 
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("kind", ["legacy", "legacy_read", "wrapped", "parse_wrapper", "hidden"])
+def test_refusal_order_stops_both_retries(status, kind):
+    if kind == "legacy":
+        failure = ProviderError(f"HTTP {status} from example.invalid: XML syntax error")
+    elif kind == "legacy_read":
+        failure = ProviderError(f"HTTP {status} from example.invalid")
+    else:
+        failure = ProviderError("refused", status=status)
+    failure.__cause__ = httpx.ReadError("earlier reset", request=REQ)
+    if kind == "wrapped":
+        outer = RuntimeError("wrapper")
+        outer.__cause__ = failure
+    elif kind in ("parse_wrapper", "hidden"):
+        outer = ProviderError("tool call parsing failed")
+        outer.__context__ = failure
+        outer.__suppress_context__ = kind == "hidden"
+    else:
+        outer = failure
+    result, provider, _, waits = run(outer, 'done "unexpected"\n')
+    assert result.status == "error" and len(provider.calls) == 1 and not waits
+
+
+@pytest.mark.parametrize("status", [429, 503, None])
+def test_an_earlier_refusal_does_not_hide_the_current_failure(status):
+    if status is None:
+        current = httpx.ReadError("reset", request=REQ)
+    else:
+        current = ProviderError("busy", status=status, retry_after=2)
+    current.__context__ = ProviderError("earlier refusal", status=403)
+    result, provider, _, waits = run(current, 'done "recovered"\n')
+    assert result.status == "done" and len(provider.calls) == 2
+    assert waits == [2 if status else 1]
+
+
+def test_quoted_refusal_keeps_parser_recovery():
+    exc = ProviderError("ollama error: tool call parsing failed; earlier HTTP 403 from example.invalid")
+    result, provider, _, waits = run(exc, 'done "recovered"\n')
+    assert result.status == "done" and len(provider.calls) == 2 and not waits
+
+
 def test_next_steps_by_cause():
     assert next_step(ProviderError("x", status=403)).startswith("Re-enter the key")
     assert next_step(ProviderError("x", status=429)) == "Wait a minute or pick another model."
@@ -143,6 +202,25 @@ def test_next_steps_by_cause():
     assert next_step(wrapped).startswith("Check your connection") and blip_delay(wrapped) == 1.0
     assert next_step(ProviderError("HTTP 400 from x", status=400)) is None
     assert next_step(ValueError("x")) is None
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_a_refused_local_server_says_to_start_it(host):
+    # Nothing listens at the local model server's port (Ollama not running or
+    # not installed): the network is fine, so "check your connection or proxy"
+    # sends the user the wrong way.
+    local = httpx.Request("POST", f"http://{host}:11434/api/chat")
+    wrapped = ProviderError("stream failed")
+    wrapped.__cause__ = httpx.ConnectError("All connection attempts failed", request=local)
+    assert next_step(wrapped) == (
+        "Start your local model server (for Ollama: open the Ollama app or run `ollama serve`), then try again."
+    )
+    assert blip_delay(wrapped) == 1.0  # still retried once: the server may be starting
+
+
+def test_a_refused_remote_server_still_says_check_the_connection():
+    assert next_step(httpx.ConnectError("refused", request=REQ)) == "Check your connection or proxy, then try again."
+    assert next_step(httpx.ConnectError("refused")) == "Check your connection or proxy, then try again."  # no request
 
 
 def test_http_errors_carry_the_status_and_retry_after():

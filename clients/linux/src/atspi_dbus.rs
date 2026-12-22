@@ -94,16 +94,7 @@ impl DbusSource {
 
     /// Application names for `--private`, with each application's pid.
     pub fn app_names(&mut self) -> Vec<(u32, String)> {
-        let mut out = Vec::new();
-        for app in self.apps().unwrap_or_default() {
-            if let (Some(pid), Some(name)) = (
-                self.pid(&app.bus),
-                self.prop::<String>(&app.bus, &app.path, ACCESSIBLE, "Name").ok(),
-            ) {
-                out.push((pid, name));
-            }
-        }
-        out
+        crate::target::registered_apps(self, None)
     }
 }
 
@@ -117,6 +108,10 @@ impl Source for DbusSource {
                 path: path.as_str().to_string(),
             })
             .collect())
+    }
+
+    fn app_name(&mut self, app: &ObjRef) -> Option<String> {
+        self.prop(&app.bus, &app.path, ACCESSIBLE, "Name").ok()
     }
 
     fn pid(&mut self, bus: &str) -> Option<u32> {
@@ -178,7 +173,9 @@ impl Source for DbusSource {
         // Only a known press-like action: the first action of an unknown
         // element could do anything (delete, expand, open a menu).
         let index = press_action_index(actions.len(), &localized, untranslated, preferred)
-            .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
+            .ok_or(
+                "bad_command: the element has no press action (click, press, activate, toggle, jump, open, check or uncheck)",
+            )?;
         let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
         if ok {
             Ok(())

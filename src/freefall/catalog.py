@@ -5,9 +5,9 @@ The catalog request is a plain GET of the public model list: no key, no
 cookie, no prompt, no screen. It goes to the same host as the provider
 (`config.base_url(vendor) + "/models"`), with a client of its own so no
 default header of the model clients can ride along. The result is cached in
-the profile folder (`data_dir/catalog/<vendor>.json`) with its fetch date for
-24 hours; when the network fails, the cache is used whatever its age and its
-date is shown.
+the profile folder with its fetch date for 24 hours, separately for each
+endpoint. When the network fails, the same endpoint's cache is used whatever
+its age and its date is shown.
 
 `tested_models.json` (committed next to this file) lists the models that
 passed the Freefall benchmark; they are marked "tested with
@@ -16,6 +16,7 @@ Freefall".
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -27,7 +28,7 @@ from typing import Any, Callable
 
 import httpx
 
-from .config import Config
+from .config import DEFAULT_BASE_URLS, Config
 
 CATALOG_VENDORS = ("openrouter", "vercel")
 TTL_S = 24 * 3600
@@ -171,7 +172,14 @@ def fetch(url: str, transport: httpx.BaseTransport | None = None) -> Any:
 
 
 def cache_path(cfg: Config, vendor: str) -> Path:
-    return Path(cfg.data_dir).expanduser() / "catalog" / f"{vendor}.json"
+    base_url = cfg.base_url(vendor)
+    # Keep existing caches for the public endpoints. A custom endpoint must
+    # fetch its own catalog before its results may be used offline.
+    name = vendor
+    if base_url != DEFAULT_BASE_URLS.get(vendor):
+        digest = hashlib.sha256(base_url.encode("utf-8")).hexdigest()
+        name = f"{vendor}-{digest}"
+    return Path(cfg.data_dir).expanduser() / "catalog" / f"{name}.json"
 
 
 def _valid_cached_model(row: Any) -> bool:
@@ -232,6 +240,7 @@ def load(
     cfg: Config,
     *,
     refresh: bool = False,
+    offline: bool = False,
     now: Callable[[], float] = time.time,
     transport: httpx.BaseTransport | None = None,
     tested_path: Path | None = None,
@@ -242,7 +251,14 @@ def load(
     path = cache_path(cfg, vendor)
     cached = _read_cache(path)
     t = now()
-    if cached and not refresh and 0 <= t - cached[0] < TTL_S:
+    if offline:
+        if refresh:
+            raise CatalogError("cannot refresh an offline catalog")
+        if not cached or not cached[1] or not 0 <= cached[0] <= t:
+            raise CatalogError(f"no usable {vendor} cache; run freefall models --provider {vendor} online first")
+        source = "offline cache" if t - cached[0] < TTL_S else "stale offline cache"
+        cat = Catalog(vendor, cached[1], cached[0], source)
+    elif cached and not refresh and 0 <= t - cached[0] < TTL_S:
         cat = Catalog(vendor, cached[1], cached[0], "cache")
     else:
         try:

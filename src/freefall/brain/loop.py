@@ -102,12 +102,30 @@ RETARGET_POLL_S = 0.05
 # (public #1226): a refused line never reaches the client, so the screen
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
+# A repeated click whose screen changed after it only where the screen was
+# also seen changing on its own, before an action of the task (a clock, a
+# spinner, an animated badge), away from where it landed and in an area
+# smaller than replan_min_area of the frame, still counts as a repeat (public
+# #95). Pixels around each click point, the per-channel level that counts as
+# changed, the slack around an area seen changing on its own, and how many
+# recent turns' before-action looks are kept:
+REPEAT_NEAR_PX = 48
+REPEAT_CHANGE_LEVEL = 8
+REPEAT_AREA_SLACK_PX = 16
+REPEAT_QUIET_TURNS = 4
 REFUSED_STUCK = "every line was refused"
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
     "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
     "again to bring it forward; carry on with the task, or write done if opening it was the task."
+)
+# Drive counterpart: the app should now be in front. Without this note a
+# planner that only has "open Safari" can keep writing the same open line.
+DRIVE_OPENED = (
+    "{line} ran and {app} should now be in front. Do not open it again: "
+    "if opening it was the whole task, write done now. Otherwise carry on "
+    "with the next step of the task from the screenshot."
 )
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
@@ -314,12 +332,17 @@ def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
     return keys in GLOBAL_COMBOS[resolve_platform(platform)]
 
 
-def same_app(opened: str, front: str) -> bool:
+def same_app(opened: str, front: str, *, confirmed_app: bool = False) -> bool:
     """Is `front` (the frontmost app's name) what `open "opened"` asked for?
-    Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
+    "Chrome" matches "Google Chrome". Allow Finder for possible folders,
+    but a confirmed app like "Path Finder" must not match Finder."""
     a = opened.strip().lower().removesuffix(".app").strip()
     b = front.strip().lower().removesuffix(".app").strip()
-    return bool(a and b) and (a in b or b in a or b == "finder")
+    if not a or not b:
+        return False
+    if b == "finder":
+        return not confirmed_app or a == b or opened.lower() == "com.apple.finder"
+    return a in b or b in a
 
 
 @dataclass
@@ -342,13 +365,19 @@ class Printer:
         self.clock = clock
         self.out = out or sys.stdout
 
-    def __call__(self, msg: str) -> None:
-        self.out.write(f"[{self.clock.now():7.3f}] {msg}\n")
+    def _write(self, text: str) -> None:
+        try:
+            self.out.write(text)
+        except UnicodeEncodeError:
+            encoding = getattr(self.out, "encoding", None) or "ascii"
+            self.out.write(text.encode(encoding, errors="backslashreplace").decode(encoding))
         self.out.flush()
 
+    def __call__(self, msg: str) -> None:
+        self._write(f"[{self.clock.now():7.3f}] {msg}\n")
+
     def raw(self, msg: str) -> None:
-        self.out.write(msg + "\n")
-        self.out.flush()
+        self._write(msg + "\n")
 
 
 def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
@@ -455,6 +484,7 @@ class Brain:
         # so far have run (safety gate targets, `_plan`), and where the
         # held mouse button went down.
         self._pointer_at: tuple[int, int] | None = None
+        self._pointer_sent: tuple[int, int] | None = None  # last position established by a command that ran
         self._focus: dict | None = None  # planned keyboard focus, None = unknown
         self._client_stale = False  # a line planned this turn moves focus: the client's report is old
         self._planned_held: set[str] = set()  # keys held once the planned lines have run
@@ -504,6 +534,7 @@ class Brain:
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
+        self._last_mutation_was_link = False
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
@@ -523,6 +554,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._opened_is_app = False
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -531,13 +563,26 @@ class Brain:
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
+        self._turn_repeat_keys: list[tuple[str, tuple[int, int] | None]] = []
+        self._turn_points: list[tuple[float, float] | None] = []  # where each action landed, None: unknown
+        # Frames kept during this turn, from the newest when it began, for the
+        # repeat check; the last one looked at, and whether any were missed.
+        self._turn_frames: list[Frame] = []
+        self._turn_anchor: Frame | None = None
+        self._turn_gap = False
+        self._turn_acted = 0  # index in _turn_frames of the first frame after the turn's first action
+        # (newest when a turn began, newest at its first action) of recent
+        # turns: what changed there changed while nothing of ours was sent.
+        self._quiet_looks: list[tuple[Frame, Frame]] = []
         self._prev_actions: list[str] = []
+        self._prev_repeat_keys: list[tuple[str, tuple[int, int] | None]] = []
         self._repeat_streak = 0
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
+        self._replan_unanswered_areas: list[list[float]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
 
     # ------------------------------------------------------------------ utils
@@ -811,6 +856,10 @@ class Brain:
         timing.extra["soft"] = True
         timing.extra["stroke_limit"] = True
         self.confirmed.append(f"{cmd.as_written} (skipped: {why})")
+        # `_plan` may already have advanced its pointer through later lines
+        # while they were queued. None of those lines will run after the cap,
+        # so the next turn must start from the last position actually sent.
+        self._pointer_at = self._pointer_sent
         if first:
             self.feedback.append(
                 f"{cmd.as_written} and the rest of that turn were skipped: {why}. One turn draws at most "
@@ -1113,6 +1162,8 @@ class Brain:
             self.gate.held.update(held)
         if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
             self._turn_actions.pop()  # _repeats recorded a line that never ran
+            self._turn_repeat_keys.pop()
+            self._turn_points.pop()
         if cmd.verb in draw.ALL_DRAW_VERBS:
             self.draw_budget.release(cmd)
         if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
@@ -1492,6 +1543,10 @@ class Brain:
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
+            if cmd.verb in ("move", "click", "double", "scroll") and "x" in cmd.args:
+                self._pointer_sent = (cmd.args["x"], cmd.args["y"])
+            elif cmd.verb == "drag":
+                self._pointer_sent = (cmd.args["x2"], cmd.args["y2"])
             await self._retarget(cmd)
         if mouse and res.error is None:
             self._held_at = hold_at if cmd.verb == "hold" else None
@@ -1507,6 +1562,11 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                self._last_mutation_was_link = (
+                    cmd.verb == "open"
+                    and res.opened_kind == "url"
+                    and cmd.args["text"].strip().lower().startswith(("http://", "https://"))
+                )
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1522,12 +1582,15 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
-            if self.cfg.background and res.opened_kind == "app":
+            self._opened_is_app = res.opened_kind == "app"
+            if self._opened is not None and self.cfg.background and res.opened_kind == "app":
                 # Background never brings an app forward, so the next
                 # screenshot still shows the old app in front. Without this a
                 # model opened the app again and again ("switch to safari"
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
+            elif self._opened is not None and not self.cfg.background and res.opened_kind in (None, "app"):
+                self.feedback.append(DRIVE_OPENED.format(line=cmd.as_written, app=self._opened or cmd.args["text"]))
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1669,7 +1732,15 @@ class Brain:
             buf = BytesIO()
             crop.convert("RGB").save(buf, "JPEG", quality=80)
             self.extra_images.append(
-                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
+                Frame(
+                    jpeg=buf.getvalue(),
+                    width=crop.width,
+                    height=crop.height,
+                    t=frame.t,
+                    seq=frame.seq,
+                    label=f"inspect {box}",
+                    meta={"hold_generation": frame.meta.get("hold_generation", 0)},
+                )
             )
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")
@@ -1738,18 +1809,33 @@ class Brain:
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
-        frames = self.ring.latest(self.cfg.frames_per_turn)
-        frame = frames[-1]
         self.draw_budget.new_turn()
-        # The element table read for this frame (the client sends it just
-        # after the frame); none when the client sends no tables or its newest
-        # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
-        # A new turn: lines that move focus have run, and client_focus() reads
-        # their time against the client's reports instead.
-        self._client_stale = False
-        self._planned_held = set(self.gate.held)
-        self._plan_app = await self.front_bundle()
+        while True:
+            frames = self.ring.latest(self.cfg.frames_per_turn)
+            frame = frames[-1]
+            self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+            # A new turn: lines that move focus have run, and client_focus() reads
+            # their time against the client's reports instead.
+            self._client_stale = False
+            self._planned_held = set(self.gate.held)
+            self._plan_app = await self.front_bundle()
+            # A hold can start and clear during the AX read. Reacquire both
+            # the screen and its table before giving anything to the planner.
+            if self._stopping():
+                return 0, True
+            if self.frame_ready is None or self.frame_ready(frame):
+                break
+            if (why := await self._wait_frames()) is not None:
+                if not self._stopping():
+                    self.killswitch.trigger(f"the app stopped sending the screen: {why}")
+                return 0, True
+        if ready := self.frame_ready:
+            # Apply the same boundary to screenshots, zooms and the element
+            # store's fallback to an older table of the same dimensions.
+            frames = [f for f in frames if ready(f)]
+            self.extra_images = [f for f in self.extra_images if ready(f)]
+            if self.table is not None and self.table.frame_seq < frame.meta.get("tables_from", 0):
+                self.table = None
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
@@ -1762,6 +1848,11 @@ class Brain:
             ):
                 t.feedback_t = request_t
         if self.extra_images:
+            if len(self.extra_images) > 1:
+                # A reply can inspect A, B, then A again. Keep each exact zoom
+                # at its last position: some adapters use the last image's size.
+                last = {(f.label, f.t, f.jpeg): i for i, f in enumerate(self.extra_images)}
+                self.extra_images = [self.extra_images[i] for i in sorted(last.values())]
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
                 f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(frames) + 1)
@@ -1908,10 +1999,14 @@ class Brain:
                     line_done_t=now,
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
                 plan = self._plan(p)
-                assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
-                assessments.append(assessment)
+                assessment = None
+                # Guide will refuse this line in _dispatch. Avoid a speculative
+                # risk check that can send its screenshot before that refusal.
+                if not self.cfg.guide or p.verb in GUIDE_VERBS:
+                    context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                    assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
+                    assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
                 if p.verb in ("hold", "release") and p.args.get("key") in ("mouse", "all"):
                     mouse_held = p.verb == "hold"
@@ -1957,7 +2052,8 @@ class Brain:
                 elif not guard.text.strip() and not self._stopping():
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
-                    raise ProviderError("the planner returned no text")
+                    note = getattr(self.provider, "empty_reply_note", "")
+                    raise ProviderError("the planner returned no text" + (f": {note}" if note else ""))
                 elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
@@ -2057,7 +2153,17 @@ class Brain:
         turns ran these same actions and this turn is starting a third copy."""
         i = len(self._turn_actions)
         self._turn_actions.append(cmd.as_written)
-        return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
+        hold_at = self._hold_points.get(id(cmd)) if cmd.verb == "hold" and cmd.args.get("key") == "mouse" else None
+        self._turn_repeat_keys.append((cmd.as_written, hold_at))
+        a = cmd.args
+        point = (
+            cmd.verb in ("click", "double")
+            and isinstance(a.get("x"), (int, float))
+            and isinstance(a.get("y"), (int, float))
+        )
+        self._turn_points.append((a["x"], a["y"]) if point else None)
+        self._watch_turn()
+        return self._repeat_streak >= 1 and self._turn_repeat_keys == self._prev_repeat_keys[: i + 1]
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
@@ -2082,11 +2188,21 @@ class Brain:
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if acts == self._prev_actions and not moved:
+        if (
+            acts
+            and self._turn_repeat_keys == self._prev_repeat_keys
+            and self._opened is not None
+            and all(a.strip().lower().startswith("open ") for a in acts)
+        ):
+            moved = False
+        if moved and self._turn_repeat_keys == self._prev_repeat_keys and self._changed_only_elsewhere():
+            moved = False
+        if self._turn_repeat_keys == self._prev_repeat_keys and not moved:
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
         self._prev_actions = list(acts)
+        self._prev_repeat_keys = list(self._turn_repeat_keys)
         if len(self._repeat_blocked) == len(acts):
             result.status = "stuck"
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
@@ -2099,11 +2215,146 @@ class Brain:
             )
         return False
 
+    def _watch_turn(self) -> None:
+        """Keep the frames the ring kept since the last look. The first look,
+        before the turn's first action, takes only the newest frame: what the
+        planner saw then. From there on every kept frame counts, and a frame
+        that left the ring before it was looked at marks the turn as not seen
+        whole."""
+        if self._turn_gap:
+            return
+        try:
+            kept = self.ring.latest(1 << 20)
+        except Exception:
+            kept = []
+        if not kept:
+            self._turn_gap = True
+            return
+        first = self._turn_anchor is None
+        if first:
+            new = kept[-1:]
+        else:
+            at = next((i for i in range(len(kept) - 1, -1, -1) if kept[i] is self._turn_anchor), None)
+            if at is None:
+                self._turn_gap = True
+                return
+            new = kept[at + 1 :]
+        self._turn_frames += [f for f in new if not any(f is g for g in self._turn_frames)]
+        self._turn_anchor = kept[-1]
+        if first:
+            self._turn_acted = len(self._turn_frames)
+            if len(self._turn_frames) == 2:
+                self._quiet_looks = (self._quiet_looks + [(self._turn_frames[0], self._turn_frames[1])])[
+                    -REPEAT_QUIET_TURNS:
+                ]
+
+    def _changed_only_elsewhere(self) -> bool:
+        """True when this turn's actions were all clicks at known points and
+        every frame kept after the first of them changed, from the frame the
+        click acted on, only where the screen was also seen changing on its own
+        (between a turn's start and its first action, in this turn or a recent
+        one), away from the clicks, in an area too small to be the page moving
+        on: an unrelated clock, spinner or badge (public #95). A wizard's Next
+        that changes a step counter, the page around it or a large area, a
+        button that acknowledges the click, even for a moment, a target that
+        changed before the click (a new item to act on) and a page that moved
+        on before the click (a load that finished late) stay progress. False whenever it cannot tell:
+        nothing seen changing on its own, an action without a point (typing, a
+        key, a scroll, an element), a kept frame it did not see, a frame that
+        does not decode, a window that opened or closed, a frame of another
+        size, or a capture that moved to another display, scale or region (the
+        same point lands elsewhere)."""
+        points = self._turn_points
+        if not points or None in points:
+            return False
+        self._watch_turn()
+        frames = self._turn_frames
+        if self._turn_gap or not frames or len(frames) <= self._turn_acted:
+            return False
+        before = frames[0]
+
+        def same_capture(f: Frame) -> bool:
+            return (
+                (f.width, f.height) == (before.width, before.height)
+                and f.display == before.display
+                and all(f.meta.get(k) == before.meta.get(k) for k in ("display", "scale", "region", "windows"))
+            )
+
+        if not all(same_capture(f) for f in frames):
+            return False
+        looks = [(a, b) for a, b in self._quiet_looks if same_capture(a) and same_capture(b)]
+        if not looks:
+            return False
+        from io import BytesIO
+
+        from PIL import Image, ImageChops
+
+        def decode(f: Frame):
+            with Image.open(BytesIO(f.jpeg)) as img:
+                return img.convert("RGB")
+
+        def changed(a, b):
+            if a.size != b.size:
+                raise ValueError("frame size")
+            r, g, blue = ImageChops.difference(a, b).split()
+            level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
+            return level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0).getbbox()
+
+        try:
+            base = decode(before)
+            # What the click acted on: the newest frame before the turn's first action.
+            pending = decode(frames[self._turn_acted - 1]) if self._turn_acted > 1 else base
+            own = [box for a, b in looks if (box := changed(decode(a), decode(b))) is not None]
+            limit = self.cfg.replan_min_area * base.width * base.height
+            own = [box for box in own if (box[2] - box[0]) * (box[3] - box[1]) < limit]  # small areas only
+            first = changed(base, pending) if pending is not base else None
+            after = [box for f in frames[self._turn_acted :] if (box := changed(pending, decode(f))) is not None]
+        except Exception:
+            return False
+        if not own:
+            return False  # nothing small was seen changing on its own
+        sx, sy = base.width / before.width, base.height / before.height
+        near = REPEAT_NEAR_PX * sx
+
+        def at_a_click(box) -> bool:
+            left, top, right, bottom = box
+            return any(
+                left - near <= x * sx <= right + near and top - near <= y * sy <= bottom + near for x, y in points
+            )
+
+        if first is not None and at_a_click(first):
+            return False  # the target changed before the click: a new item, not the same one
+        if first is not None and (first[2] - first[0]) * (first[3] - first[1]) >= limit:
+            return False  # the page moved on before the click (a load that finished late)
+        boxes = after + ([first] if first is not None else [])
+        if not boxes:
+            return True  # nothing visible changed
+        slack = REPEAT_AREA_SLACK_PX * sx
+        for box in after:
+            if at_a_click(box):
+                return False  # the change touched where the click landed
+            left, top, right, bottom = box
+            if not any(
+                left >= ol - slack and top >= ot - slack and right <= orr + slack and bottom <= ob + slack
+                for ol, ot, orr, ob in own
+            ):
+                return False  # something changed that was not seen changing on its own
+        left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
+        return (right - left) * (bottom - top) < limit
+
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
+        unresolved = self._replan_unanswered_areas  # areas whose last replan question had no scored answer
+
+        def contains(outer: list[float], inner: list[float]) -> bool:
+            x, y, w, h = inner
+            ax, ay, aw, ah = outer
+            return x >= ax - 8 and y >= ay - 8 and x + w <= ax + aw + 8 and y + h <= ay + ah + 8
+
         while True:
             await asyncio.sleep(0.1)
             f = self.ring.newest()
@@ -2114,7 +2365,15 @@ class Brain:
             checked_seq = f.seq
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
-            if self._already_changing(f) and await self._same_elements(f, base):
+            changed_area = f.meta.get("changed_rect")
+            already_changing = self._already_changing(f)
+            retrying = (
+                isinstance(changed_area, list)
+                and len(changed_area) == 4
+                and all(isinstance(v, (int, float)) for v in changed_area)
+                and any(contains(area, changed_area) for area in unresolved)
+            )
+            if already_changing and await self._same_elements(f, base) and not retrying:
                 # The area that changed was already changing (a video, a
                 # ticker) and accessibility sees nothing new: the plan still
                 # holds, and no frame goes to a model. A change in a new area
@@ -2128,9 +2387,33 @@ class Brain:
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
             )
-            if answers and (answers[0].probability or 0) >= 0.6:
+            probability = answers[0].probability if answers else None
+            if probability is None:
+                if (
+                    isinstance(changed_area, list)
+                    and len(changed_area) == 4
+                    and all(isinstance(v, (int, float)) for v in changed_area)
+                    and not any(contains(area, changed_area) for area in unresolved)
+                ):
+                    unresolved.append(list(changed_area))
+            else:
+                unresolved[:] = [
+                    area
+                    for area in unresolved
+                    if not (
+                        isinstance(changed_area, list)
+                        and len(changed_area) == 4
+                        and all(isinstance(v, (int, float)) for v in changed_area)
+                        and (contains(area, changed_area) or contains(changed_area, area))
+                    )
+                ]
+            if probability is not None and probability >= 0.6:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
+                # A replan starts from a different observation. Changes that
+                # belonged to this stale plan cannot classify its next screen.
+                self._changing_areas.clear()
+                unresolved.clear()
                 self.interrupt("needs_replan")
                 return
 
@@ -2205,7 +2488,14 @@ class Brain:
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
-                if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
+                if self._last_mutation_was_link and not self._refused_turn:
+                    # Accepting a link says nothing about which page the shared view shows.
+                    self.feedback.append(
+                        "The client accepted the link request. The page may still be loading or on another display. "
+                        "Avoid reopening it just because it is missing from the screenshot. If the task needs "
+                        "the page and you still cannot see it, use say to ask the user to show it in the shared view."
+                    )
+                elif cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
@@ -2313,7 +2603,7 @@ class Brain:
         if self._opened is None or self.cfg.dry_run or self.cfg.background:
             return None
         front = self.frontmost_app()
-        if not front or same_app(self._opened, front):
+        if not front or same_app(self._opened, front, confirmed_app=self._opened_is_app):
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
@@ -2448,7 +2738,10 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
-            self._turn_actions, self._repeat_blocked = [], []
+            self._turn_actions, self._turn_repeat_keys, self._turn_points, self._repeat_blocked = [], [], [], []
+            first = self.ring.newest()
+            self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
+            self._turn_acted = 0
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0

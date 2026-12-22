@@ -43,15 +43,19 @@ import re
 import subprocess
 from collections import deque
 from glob import glob
+from itertools import chain
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Sequence
+from typing import Any, AsyncIterator, Callable, Iterator, Sequence
 
 from .. import __version__
+from ..commands import MAX_TYPE_CHARS
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
+MAX_TYPE_LINE_CHARS = MAX_TYPE_CHARS * 2 + 64
+_TYPE_LINE = re.compile(r"^(?:\d+[.)]\s*)?type(?:\s+#[0-9]{1,6})?(?:\s|$)", re.I)
 
 TOOL_DESCRIPTION = (
     "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
@@ -225,18 +229,16 @@ def trusted_executable(path: str | Path) -> str | None:
     return None
 
 
-def _path_dirs(env: dict[str, str]) -> list[str]:
+def _path_dirs(env: dict[str, str]) -> Iterator[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
     try:
         cwd = os.path.realpath(os.getcwd())
     except OSError:
         cwd = None
-    out = []
     for entry in env.get("PATH", "").split(os.pathsep):
         if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
             continue
-        out.append(entry)
-    return out
+        yield entry
 
 
 def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
@@ -256,7 +258,8 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
-    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+    # Resolve fallback paths only until a trusted executable is found.
+    for folder in chain(_candidate_dirs(home or Path.home()), _path_dirs(env)):
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
@@ -713,14 +716,29 @@ def split_lines(raw: Any) -> list[str]:
     if not isinstance(items, list):
         return []
     out: list[str] = []
-    for item in items[:MAX_LINES_PER_CALL]:
+    seen = 0
+    for item in items:
         if not isinstance(item, str):
             continue
         for line in item.replace("\r", "\n").split("\n"):
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            if seen >= MAX_LINES_PER_CALL:
+                return out
+            seen += 1
+            if _TYPE_LINE.match(line):
+                # A 2,000-character string can take twice as much room in the
+                # line when quotes, slashes, tabs or newlines escape. Keep it
+                # whole so the parser can count decoded characters. If it is
+                # too big even for that, drop it instead of clipping it into
+                # a shorter, potentially valid command. It still uses one
+                # command slot, so later lines cannot slide into its place.
+                if len(line) <= MAX_TYPE_LINE_CHARS:
+                    out.append(line)
+            else:
                 out.append(line[:MAX_LINE_CHARS])
-    return out[:MAX_LINES_PER_CALL]
+    return out
 
 
 def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[str, list[dict]]:
@@ -822,6 +840,7 @@ class ChatGPTProvider:
         queue = client.subscribe(thread_id)
         turn_id = ""
         finished = False
+        messages_seen = 0
         sent_lines = 0
         text: list[str] = []
         # Each tool call runs once: Codex can deliver a call again (the same
@@ -850,6 +869,12 @@ class ChatGPTProvider:
                     raise TimeoutError
                 async with asyncio.timeout_at(deadline):
                     msg = await queue.get()
+                messages_seen += 1
+                if messages_seen % 64 == 0:
+                    # Queue.get returns synchronously while the reader has a
+                    # backlog. Yield occasionally so an external cancellation
+                    # can interrupt a large burst of already-buffered deltas.
+                    await asyncio.sleep(0)
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
@@ -915,10 +940,16 @@ class ChatGPTProvider:
                     text = []
                 elif method == "turn/completed":
                     finished = True
-                    t = params.get("turn") or {}
-                    if t.get("status") == "failed":
+                    t = params.get("turn")
+                    if not isinstance(t, dict):
+                        raise ProviderError("Codex turn ended with a malformed completion result")
+                    status = t.get("status")
+                    if status == "failed":
                         err = t.get("error") or {}
                         raise ProviderError(codex_error("Codex turn failed", err, self.model))
+                    if status != "completed":
+                        label = status[:80] if isinstance(status, str) and status else "no valid status"
+                        raise ProviderError(f"Codex turn ended without success ({label})")
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the

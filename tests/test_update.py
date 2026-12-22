@@ -190,6 +190,31 @@ def test_damaged_key_file_refused(tmp_path):
         update.load_keys(bad)
 
 
+@pytest.mark.parametrize("raw", [123, 1.5, True, ["AAAA"], {"key": "AAAA"}])
+@pytest.mark.parametrize("command", ["check", "download"])
+def test_non_string_update_key_is_a_json_refusal(key, tmp_path, monkeypatch, capsys, raw, command):
+    _, keys = key
+    data = json.loads(keys.read_text())
+    # Even with a valid key already in the file, refuse the damaged entry.
+    data["keys"].append({"id": "damaged", "ed25519": raw})
+    keys.write_text(json.dumps(data))
+    monkeypatch.setattr(update, "default_feed", lambda: Feed(keys_file=keys))
+    fetch = Mock(side_effect=AssertionError("must not request a release with a damaged key file"))
+    monkeypatch.setattr(update, "fetch", fetch)
+    destination = tmp_path / "downloads"
+    args = ["update", command, "--json", "--current", "0.2.0"]
+    if command == "download":
+        args += ["--to", str(destination)]
+
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert out["status"] == "error" and "not an Ed25519 public key" in out["error"]
+    assert not captured.err
+    fetch.assert_not_called()
+    assert not destination.exists()
+
+
 # ----------------------------------------------------------------- manifest
 def _m(**changes):
     m = manifest_for("0.3.0", {"macos-arm64": DMG})

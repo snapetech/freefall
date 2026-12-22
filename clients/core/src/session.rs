@@ -32,6 +32,8 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Request the planner key hint only when we can check instant commands locally.
+    pub check_planner_key: bool,
     /// The token the launcher started the brain with. Set: `start` sends
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
@@ -47,6 +49,7 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            check_planner_key: false,
             owner_token: None,
         }
     }
@@ -64,6 +67,10 @@ const OWNER_ONLY_REASON: &str = "serves only the app that started it";
 pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain serves only the Freefall that started it, \
      so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
      then start Freefall again";
+
+/// What the brain may send before the first frame: normally just a label.
+const CONSENT_MESSAGES: usize = 64;
+const CONSENT_BYTES: usize = 1024 * 1024;
 
 fn closed(reason: Option<String>) -> String {
     match reason {
@@ -122,9 +129,17 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+struct SavedTable {
+    id: String,
+    size: [u32; 2],
+    entries: Vec<privacy::TableEntry>,
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
+    /// Brain messages read for keepalive, in wire order, until consent is granted.
+    pending: VecDeque<String>,
     b: Backends,
     started: Instant,
     ids: u64,
@@ -132,8 +147,7 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    tables: VecDeque<SavedTable>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -162,6 +176,7 @@ impl<T: Transport> Client<T> {
         Client {
             cfg,
             t,
+            pending: VecDeque::new(),
             b,
             started: Instant::now(),
             ids: 0,
@@ -170,7 +185,6 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
-            last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -217,6 +231,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.check_planner_key {
+            capabilities.push(CAPABILITIES[2].to_string()); // planner.key
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -298,6 +315,10 @@ impl<T: Transport> Client<T> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
+        if self.t.behind() {
+            self.log.push("no frame: the brain has not read the last one".into());
+            return Ok(false);
+        }
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
@@ -356,11 +377,12 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        let (entries, truncated) = privacy::table_entries(&tree, target, size);
+        if let Some(last) = self.tables.back()
+            && last.size == size
+            && last.entries == entries
         {
-            let table = table.clone();
+            let table = last.id.clone();
             return self.send(
                 ev::AX_ELEMENTS,
                 &AxElements {
@@ -375,11 +397,15 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        let elements = entries.iter().map(|e| e.element.clone()).collect();
+        self.tables.push_back(SavedTable {
+            id: table.clone(),
+            size,
+            entries,
+        });
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -393,12 +419,84 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// Reading the WebSocket answers pings. Borrow just the transport while
+    /// the terminal blocks, never the OS backends or the command dispatcher.
+    pub(crate) fn during_consent(&mut self, ask: impl FnOnce() -> Result<(), String>) -> Result<(), String>
+    where
+        T: Send,
+    {
+        let (transport, pending) = (&mut self.t, &mut self.pending);
+        std::thread::scope(|scope| {
+            // Dropping the sender also stops the reader if the prompt unwinds.
+            let (done, waiting) = std::sync::mpsc::channel::<()>();
+            let reader = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    // Normally just the initial label. Bound both bytes and
+                    // message count even if the question stays open indefinitely.
+                    let mut remaining = CONSENT_BYTES;
+                    loop {
+                        match transport.recv(Duration::from_millis(50))? {
+                            Some(Incoming::Closed) => return Err(closed(transport.close_reason())),
+                            Some(Incoming::Text(text)) => {
+                                if pending.len() >= CONSENT_MESSAGES || text.len() > remaining {
+                                    return Err("too much data while waiting for consent".into());
+                                }
+                                remaining -= text.len();
+                                pending.push_back(text);
+                            }
+                            // As in pump, audio is unused by this client.
+                            Some(Incoming::Binary(_)) | None => {}
+                        }
+                        if !matches!(waiting.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                            return Ok(());
+                        }
+                    }
+                })
+                .map_err(|e| format!("cannot start consent reader: {e}"))?;
+            let decision = ask();
+            drop(done);
+            decision.and(reader.join().expect("consent reader panicked"))
+        })
+    }
+
+    /// One bounded pass over what the brain already sent, before the first
+    /// frame: a close queued behind a label stops the run here. A close that
+    /// arrives later is handled where it arrives.
+    pub(crate) fn closed_before_capture(&mut self) -> Result<(), String> {
+        let mut remaining = CONSENT_BYTES.saturating_sub(self.pending.iter().map(String::len).sum());
+        let mut seen = self.pending.len();
+        loop {
+            let incoming = self.t.recv(Duration::ZERO)?;
+            if incoming.is_some() {
+                seen += 1;
+            }
+            match incoming {
+                None => return Ok(()),
+                Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
+                _ if seen > CONSENT_MESSAGES => return Err("too much data while waiting for consent".into()),
+                Some(Incoming::Text(text)) => {
+                    if text.len() > remaining {
+                        return Err("too much data while waiting for consent".into());
+                    }
+                    remaining -= text.len();
+                    self.pending.push_back(text);
+                }
+                // As in pump, audio is unused by this client.
+                Some(Incoming::Binary(_)) => {}
+            }
+        }
+    }
+
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let incoming = match self.pending.pop_front() {
+            Some(text) => Some(Incoming::Text(text)),
+            None => self.t.recv(timeout)?,
+        };
+        let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
@@ -664,12 +762,17 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let table = self.tables.iter().find(|t| t.id == r.table).ok_or("stale_target")?;
+        let planned = table
+            .entries
+            .iter()
+            .find(|e| e.element.n == Some(n))
+            .ok_or("stale_target")?;
+        let el = &planned.element;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let (now, _) = privacy::table_entries(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -688,13 +791,22 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let live = now.into_iter().find(|e| same(&e.element)).ok_or("stale_target")?;
+        // A list can reuse the same button and bounds for a different item.
+        if planned.row_id.is_some() && planned.row_id != live.row_id {
+            return Err("stale_target".into());
+        }
+        let current = live.element;
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
             Line::TypeElement { text, .. } => AxAction::Insert(text.clone()),
             _ => unreachable!(),
         };
+        // An OK button can keep its name and bounds while the question changes.
+        if current.dialog != el.dialog {
+            return Err("stale_target".into());
+        }
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
         }
@@ -815,5 +927,55 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    #[test]
+    fn the_pass_before_the_first_frame_keeps_order_and_its_budget() {
+        use crate::transport::mem_pair;
+
+        let too_much = Err("too much data while waiting for consent".to_string());
+        // `pending`: what the consent reader already queued. `queued`: what the
+        // brain already sent. Whole messages, so nothing depends on timing.
+        let pass = |pending: &[String], queued: &[String], close: bool| {
+            let (transport, mut brain) = mem_pair();
+            for text in queued {
+                brain.send_text(text.clone()).unwrap();
+            }
+            let mut c = Client::new(ClientConfig::new("test"), transport, crate::fakes::backends(None).0);
+            c.pending.extend(pending.iter().cloned());
+            if close {
+                drop(brain);
+                (c.closed_before_capture(), Vec::from(std::mem::take(&mut c.pending)))
+            } else {
+                let result = c.closed_before_capture();
+                drop(brain);
+                (result, Vec::from(std::mem::take(&mut c.pending)))
+            }
+        };
+        let x = |n: usize| "x".repeat(n);
+        let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+
+        // In wire order after what the reader queued; nothing left to read is fine.
+        let (result, pending) = pass(&s(&["a"]), &s(&["b", "c"]), false);
+        assert_eq!(result, Ok(()));
+        assert_eq!(pending, s(&["a", "b", "c"]));
+        assert_eq!(pass(&[], &[], false).0, Ok(()));
+
+        // A close behind a text stops the run; the text was still kept.
+        let (result, pending) = pass(&[], &s(&["label"]), true);
+        assert_eq!(result, Err("brain closed the session".to_string()));
+        assert_eq!(pending, s(&["label"]));
+
+        // Bytes: exactly the budget is fine, one more is refused, counted
+        // together with what the reader queued.
+        assert_eq!(pass(&[], &[x(CONSENT_BYTES)], false).0, Ok(()));
+        assert_eq!(pass(&[], &[x(CONSENT_BYTES + 1)], false).0, too_much);
+        assert_eq!(pass(&[x(CONSENT_BYTES - 10)], &[x(10)], false).0, Ok(()));
+        assert_eq!(pass(&[x(CONSENT_BYTES - 10)], &[x(11)], false).0, too_much);
+
+        // Messages: the same combined count.
+        let reader = vec![x(1); CONSENT_MESSAGES - 1];
+        assert_eq!(pass(&reader, &[x(1)], false).0, Ok(()));
+        assert_eq!(pass(&reader, &[x(1), x(1)], false).0, too_much);
     }
 }
