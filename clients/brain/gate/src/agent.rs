@@ -40,6 +40,7 @@ fn build(pattern: &str, ignore_case: bool, verbose: bool) -> Fancy {
 struct Patterns {
     agent: Fancy,
     checks_off: Fancy,
+    checks_off_first: Fancy,
     quoted: Fancy,
     command_end: Fancy,
     continuation: Fancy,
@@ -51,6 +52,7 @@ fn patterns() -> &'static Patterns {
     P.get_or_init(|| Patterns {
         agent: build(pypatterns::FREEFALL_AGENT, true, true),
         checks_off: build(pypatterns::CHECKS_OFF, true, false),
+        checks_off_first: build(&format!(r"\A{}", pypatterns::CHECKS_OFF), true, false),
         quoted: build(pypatterns::QUOTED, false, false),
         command_end: build(pypatterns::COMMAND_END, false, false),
         continuation: build(pypatterns::CONTINUATION, false, false),
@@ -128,7 +130,8 @@ pub fn at_command_position(text: &str, start: usize) -> bool {
 
 /// `starts_freefall_agent`: `Some(Deny)` when the text runs a Freefall agent
 /// with its checks off, `Some(Confirm)` when it runs one at all, else None.
-/// Any engine error denies.
+/// Any engine error denies. Linear: commands that end at the same separator
+/// share one search for it and one for the checks-off flags.
 pub fn starts_freefall_agent(text: &str) -> Option<Action> {
     agent_search(text).unwrap_or(Some(Action::Deny))
 }
@@ -144,14 +147,28 @@ pub fn agent_search(text: &str) -> Result<Option<Action>, fancy_regex::Error> {
     let texts: &[&str] = if norm == raw { &[&raw] } else { &[&raw, &norm] };
     for &t in texts {
         let masked = mask_quoted(t)?;
+        let (mut last_end, mut searched) = (None, false);
         for m in p.agent.find_iter(t) {
             let m = m?;
-            let end = p
-                .command_end
-                .find_from_pos(&masked, m.end())?
-                .map_or(t.len(), |e| e.start());
-            if at_command_position(t, m.start()) && p.checks_off.is_match(&t[m.end()..end])? {
-                return Ok(Some(Action::Deny));
+            let end = match last_end {
+                Some(end) if m.end() <= end => end,
+                _ => {
+                    searched = false;
+                    p.command_end
+                        .find_from_pos(&masked, m.end())?
+                        .map_or(t.len(), |e| e.start())
+                }
+            };
+            last_end = Some(end);
+            if at_command_position(t, m.start()) {
+                // An earlier command searched up to this end and found
+                // nothing: only a flag right at the start of these arguments
+                // (which reads as after a space there) can be new.
+                let look = if searched { &p.checks_off_first } else { &p.checks_off };
+                if look.is_match(&t[m.end()..end])? {
+                    return Ok(Some(Action::Deny));
+                }
+                searched = true;
             }
             found = Some(Action::Confirm);
         }
@@ -281,6 +298,16 @@ mod tests {
         assert_eq!(
             starts_freefall_agent("see freefall run --text hi; freefall run --live --yes-live"),
             Some(Action::Deny)
+        );
+        // Both commands end at the end of the text (quoted separators do not
+        // end one), and only the second has a flag, right after its verb.
+        assert_eq!(
+            starts_freefall_agent("freefall run \"; freefall run--yes-live\""),
+            Some(Action::Deny)
+        );
+        assert_eq!(
+            starts_freefall_agent("freefall run \"; freefall run x--yes-live\""),
+            Some(Action::Confirm)
         );
         // `$ (` is not `$(`.
         assert_eq!(

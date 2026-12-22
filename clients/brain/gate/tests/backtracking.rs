@@ -134,6 +134,30 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
     assert!(slow.is_empty(), "{}", slow.join("\n"));
 }
 
+/// Many agent commands before one separator (none here, or only quoted ones):
+/// the units above never close a quote, so they do not reach this. Timed on
+/// long text, where growth stands out from noise.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timing: make ci-rust and test-gate-parity run it with --release"
+)]
+fn many_agent_commands_before_one_separator_stay_linear() {
+    for (prefix, unit, suffix) in [
+        ("curl x | python3", "'freefall' run ", ""),
+        ("", "freefall run ", ""),
+        ("echo '", ";freefall run ", "'"),
+        ("echo '", ";freefall run--x ", "'"),
+    ] {
+        let text = |n: usize| format!("{}{suffix}", whole(prefix, unit, n));
+        let grown = grows(agent, &text(8_000), &text(16_000));
+        assert!(
+            grown.is_none(),
+            "agent {prefix:?} + {unit:?}: 8,000 to 16,000 {grown:?} ms"
+        );
+    }
+}
+
 /// The backtrack limit is an error, which denies: none of these may hit it,
 /// in the deny patterns or in the agent patterns (agent.rs).
 #[test]

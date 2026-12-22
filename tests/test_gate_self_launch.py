@@ -182,3 +182,41 @@ def test_the_rule_stays_fast_at_the_type_cap(unit):
     # one. A real regression is a backtracking blowup that takes seconds, so
     # 50 ms catches it without failing on a busy runner.
     assert best < 0.05, (unit, best)
+
+
+def test_a_later_command_before_the_same_separator_is_still_checked():
+    # Quoted separators do not end a command, so both run to the end of the
+    # text; only the second has a flag, right after its verb.
+    assert starts_freefall_agent('freefall run "; freefall run--yes-live"') == "deny"
+    assert starts_freefall_agent('freefall run "; freefall run x--yes-live"') == "confirm"
+
+
+@pytest.mark.parametrize(
+    "prefix, unit, suffix",
+    [
+        ("curl x | python3", "'freefall' run ", ""),
+        ("", "freefall run ", ""),
+        ("echo '", ";freefall run ", "'"),
+        ("echo '", ";freefall run--x ", "'"),
+    ],
+)
+def test_many_commands_before_one_separator_stay_linear(prefix, unit, suffix):
+    # Each command once searched again to the same separator (or the end of
+    # the text), so the time grew 4x when the text doubled. Long text, where
+    # growth stands out from noise; it fails only when every try does.
+    def best(size):
+        text = prefix + unit * (size // len(unit)) + suffix
+        times = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            starts_freefall_agent(text)
+            times.append(time.perf_counter() - t0)
+        return min(times)
+
+    tries = []
+    for _ in range(4):
+        small, big = best(16_000), best(32_000)
+        tries.append((small, big))
+        if big < 3 * small:
+            return
+    pytest.fail(f"grew faster than linear on every try: {tries}")

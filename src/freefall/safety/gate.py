@@ -789,6 +789,7 @@ _CHECKS_OFF = re.compile(
     r"""(?<!\S)(?:--y[\w-]*|--no-c[\w-]*|--confirmations(?:\s+|=)['"]?off\b|--confirm(?:\s+|=)['"]?yes\b)""",
     re.I,
 )
+_CHECKS_OFF_FIRST = re.compile(_CHECKS_OFF.pattern.removeprefix(r"(?<!\S)"), re.I)
 
 
 def at_command_position(text: str, start: int) -> bool:
@@ -814,15 +815,25 @@ _CONTINUATION = re.compile(rf"\\[{_BREAKS}]")
 
 def starts_freefall_agent(text: str) -> str | None:
     """'deny' when the text runs a Freefall agent with its checks off,
-    'confirm' when it runs one at all, else None."""
+    'confirm' when it runs one at all, else None. Linear: commands that end at
+    the same separator share one search for it and one for the checks-off flags
+    (searching again for each grew with the square of the input)."""
     found = None
     for t in dict.fromkeys(_CONTINUATION.sub("", v) for v in (text, normalize_for_deny(text))):
         masked = _QUOTED.sub(lambda q: re.sub(r"[;&|`)]", " ", q.group()), t)
+        end, searched = -1, False
         for m in _FREEFALL_AGENT.finditer(t):
-            end = _COMMAND_END.search(masked, m.end())
-            args = t[m.end() : end.start() if end else len(t)]
-            if at_command_position(t, m.start()) and _CHECKS_OFF.search(args):
-                return "deny"
+            if m.end() > end:
+                sep = _COMMAND_END.search(masked, m.end())
+                end, searched = sep.start() if sep else len(t), False
+            if at_command_position(t, m.start()):
+                # An earlier command searched up to this end and found nothing:
+                # only a flag right at the start of these arguments (which
+                # reads as after a space there) can be new.
+                look = _CHECKS_OFF_FIRST.match if searched else _CHECKS_OFF.search
+                if look(t, m.end(), end):
+                    return "deny"
+                searched = True
             found = "confirm"
     return found
 
