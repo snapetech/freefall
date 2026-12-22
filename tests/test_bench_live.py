@@ -345,6 +345,44 @@ def test_summary_and_table_report_runs_success_rate_median_p95_and_failures():
     assert "planner run 3: TimeoutError: no result" in text  # failures stay visible
 
 
+def test_failed_label_read_stops_live_audio_before_client_shutdown(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from freefall.privacy import FrameGuard
+
+    async def check():
+        bench = make_bench(tmp_path)
+        session = Mock(live_start=AsyncMock(), live_stop=AsyncMock(), stop=AsyncMock())
+        session.ring.newest.return_value.jpeg = b"frame"
+        session.clock.now.return_value = 0.0
+        proc = Mock(returncode=None, wait=AsyncMock())
+        monkeypatch.setattr(bench, "fixture_up", AsyncMock())
+        monkeypatch.setattr(bench, "client_up", AsyncMock(return_value=(proc, session, Mock())))
+        monkeypatch.setattr(bench_live, "assert_private", AsyncMock(return_value=FrameGuard()))
+        started = asyncio.Event()
+        order = []
+
+        async def stream(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                order.append("audio stopped")
+
+        async def read_label(_name):
+            await started.wait()
+            raise RuntimeError("label unavailable")
+
+        session.live_stop.side_effect = lambda: order.append("client stopped")
+        monkeypatch.setattr(bench, "stream_audio", stream)
+        monkeypatch.setattr(bench, "read_label", read_label)
+        with pytest.raises(RuntimeError, match="label unavailable"):
+            await bench.run_one("live", 1, b"", 24000, (0, 1), live_provider="fake", planner="fake", timeout_s=5)
+        assert order == ["audio stopped", "client stopped"]
+
+    asyncio.run(check())
+
+
 def test_overlay_client_runs_the_same_client_with_the_companion():
     bench = bench_live.Bench(Config(), freefall=Path("/x/freefall"), fixture=Path("/x/F.app"), out_dir=Path("/x"))
     bench.port = 9
