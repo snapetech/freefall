@@ -17,6 +17,12 @@ path = "src/main.rs"
 name = "freefall-fixture"
 path = "src/bin/fixture.rs"
 
+[[bin]]
+name = "freefall-brain-fixture"
+path = "src/bin/brain_fixture.rs"
+test = false
+doc = false
+
 [dependencies]
 freefall-client-core.workspace = true
 
