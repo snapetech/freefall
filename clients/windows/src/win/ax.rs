@@ -25,8 +25,9 @@ use windows::Win32::UI::Accessibility::{
     TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
     UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_WindowIsModalPropertyId,
 };
 use windows::core::{BSTR, Interface};
 
@@ -36,6 +37,8 @@ use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
 const _: () = {
+    assert!(UIA_ToggleToggleStatePropertyId.0 == property::TOGGLE_STATE);
+    assert!(UIA_SelectionItemIsSelectedPropertyId.0 == property::IS_SELECTED);
     assert!(UIA_BoundingRectanglePropertyId.0 == property::BOUNDING_RECTANGLE);
     assert!(UIA_ProcessIdPropertyId.0 == property::PROCESS_ID);
     assert!(UIA_ControlTypePropertyId.0 == property::CONTROL_TYPE);
@@ -123,6 +126,18 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// A cached property of a pattern; None when the element does not have it.
+/// Without the flag Windows answers with a default, which reads as "off".
+unsafe fn cached_state<T: for<'a> TryFrom<&'a windows::Win32::System::Variant::VARIANT>>(
+    e: &IUIAutomationElement,
+    id: i32,
+) -> Option<T> {
+    // SAFETY: a cached read on an element from this thread's UIA client.
+    unsafe { e.GetCachedPropertyValueEx(UIA_PROPERTY_ID(id), true) }
+        .ok()
+        .and_then(|v| T::try_from(&v).ok())
+}
+
 pub struct WinAx {
     /// Background mode (#747) also refuses explicit focus actions in plan_act.
     background: bool,
@@ -155,7 +170,7 @@ impl WinAx {
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
             }
-            for id in property::DIALOG {
+            for id in property::DIALOG.into_iter().chain(property::STATE) {
                 // An older system refuses IsDialog: the others still tell a dialog.
                 let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
             }
@@ -201,6 +216,8 @@ impl WinAx {
                 class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
                 is_dialog: cached_bool(e, property::IS_DIALOG),
                 is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
+                toggle: cached_state(e, property::TOGGLE_STATE),
+                selected: cached_state(e, property::IS_SELECTED),
                 // Screen rect for now; mapped to frame pixels by `tree`.
                 rect: [
                     r.left as i64,

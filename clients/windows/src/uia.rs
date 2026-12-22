@@ -84,6 +84,12 @@ pub mod property {
     /// Cached too, each only when the system accepts it: they tell a dialog
     /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
     pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+    /// TogglePattern.ToggleState.
+    pub const TOGGLE_STATE: i32 = 30086;
+    /// SelectionItemPattern.IsSelected.
+    pub const IS_SELECTED: i32 = 30079;
+    /// Cached too: whether a switch is on (`uia::state`).
+    pub const STATE: [i32; 2] = [TOGGLE_STATE, IS_SELECTED];
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -105,6 +111,24 @@ pub const MAX_VALUE_CHARS: usize = 200;
 /// boxes only, never a password field, never anything under one.
 pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -> bool {
     !is_password && !under_password && matches!(control_type, control::EDIT | control::COMBO_BOX)
+}
+
+/// Signs, not words: Live finds a control by its value too, and "Office" is
+/// not the switch that is "off", nor "Page 1" the tab that is "1".
+const ON: &str = "[✓]";
+const OFF: &str = "[ ]";
+const MIXED: &str = "[-]";
+
+/// What a checkbox, switch, radio button or tab shows by a mark. A tab says it
+/// only when it is the open one. None: the element has no such state, or does
+/// not tell it.
+fn state(e: &UiaElement) -> Option<&'static str> {
+    match (e.control_type, e.toggle, e.selected) {
+        (_, Some(0), _) | (control::RADIO_BUTTON, None, Some(false)) => Some(OFF),
+        (_, Some(1), _) | (control::RADIO_BUTTON | control::TAB_ITEM, None, Some(true)) => Some(ON),
+        (_, Some(2), _) => Some(MIXED),
+        _ => None,
+    }
 }
 
 /// One column of a file in File Explorer: an edit field inside the file's list
@@ -162,6 +186,10 @@ pub struct UiaElement {
     pub help_text: String,
     /// ValuePattern.Value; never read for password fields.
     pub value: Option<String>,
+    /// TogglePattern.ToggleState: 0 off, 1 on, 2 in between. None: no toggle.
+    pub toggle: Option<i32>,
+    /// SelectionItemPattern.IsSelected. None: nothing to select.
+    pub selected: Option<bool>,
     pub is_enabled: bool,
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
@@ -193,10 +221,10 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         label: non_empty(&e.help_text).map(str::to_owned),
         placeholder: None,
         id: non_empty(&e.automation_id).map(str::to_owned),
-        value: if e.is_password {
-            None
-        } else {
-            e.value.clone().or_else(|| file_columns(e))
+        value: match &e.value {
+            _ if e.is_password => None,
+            Some(text) => Some(text.clone()),
+            None => file_columns(e).or_else(|| state(e).map(Into::into)),
         },
         enabled: e.is_enabled,
         secure: e.is_password,
@@ -970,6 +998,48 @@ mod tests {
         assert_eq!((rows[0], rows[30]), (("report 00", says), ("report 30", says)));
         assert_eq!(rows[31..], [("Task", None), ("found", Some("2 KB"))]);
         assert_eq!(has("field"), [("Tags", Some("work")), ("Note", Some("call"))]);
+    }
+
+    #[test]
+    fn the_table_says_whether_a_switch_is_on() {
+        let shown = |control_type, toggle, selected| {
+            let e = UiaElement {
+                control_type,
+                toggle,
+                selected,
+                ..Default::default()
+            };
+            to_ax(&e, &|_| None).value
+        };
+        for (toggle, says) in [(0, OFF), (1, ON), (2, MIXED)] {
+            for kind in [control::CHECK_BOX, control::BUTTON, control::MENU_ITEM] {
+                assert_eq!(shown(kind, Some(toggle), None).as_deref(), Some(says));
+            }
+        }
+        assert_eq!(shown(control::CHECK_BOX, Some(9), None), None, "not a state we know");
+        assert_eq!(shown(control::RADIO_BUTTON, None, Some(true)).as_deref(), Some(ON));
+        assert_eq!(shown(control::RADIO_BUTTON, None, Some(false)).as_deref(), Some(OFF));
+        assert_eq!(shown(control::TAB_ITEM, None, Some(true)).as_deref(), Some(ON));
+        for (kind, selected) in [
+            (control::TAB_ITEM, Some(false)),
+            (control::LIST_ITEM, Some(true)),
+            (control::BUTTON, None),
+        ] {
+            assert_eq!(shown(kind, None, selected), None, "{kind}");
+        }
+        assert!(!(ON.to_string() + OFF + MIXED).contains(char::is_alphanumeric));
+        let field = UiaElement {
+            control_type: control::COMBO_BOX,
+            value: Some("Blue".into()),
+            toggle: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(to_ax(&field, &|_| None).value.as_deref(), Some("Blue"));
+        let secret = UiaElement {
+            is_password: true,
+            ..field
+        };
+        assert_eq!(to_ax(&secret, &|_| None).value, None);
     }
 
     #[test]

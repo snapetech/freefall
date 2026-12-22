@@ -543,6 +543,56 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
 }
 
+/// Real switches, radio buttons and tabs say in the element table what they show.
+#[test]
+fn the_element_table_says_what_is_switched_on() {
+    if !enabled() {
+        return;
+    }
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+        $f = New-Object Windows.Forms.Form; $y = 0; \
+        foreach ($s in 'Checked','Unchecked','Indeterminate') { \
+            $c = New-Object Windows.Forms.CheckBox; $c.Text = $s; $c.ThreeState = $true; $c.CheckState = $s; \
+            $c.Top = $y; $y += 25; $f.Controls.Add($c) }; \
+        foreach ($s in 'Chosen','Other') { \
+            $r = New-Object Windows.Forms.RadioButton; $r.Text = $s; $r.Checked = $s -eq 'Chosen'; \
+            $r.Top = $y; $y += 25; $f.Controls.Add($r) }; \
+        $p = New-Object Windows.Forms.Button; $p.Text = 'Plain'; $p.Top = $y; $f.Controls.Add($p); \
+        $t = New-Object Windows.Forms.TabControl; $t.Top = $y + 30; $t.Height = 60; \
+        $t.TabPages.Add('Front'); $t.TabPages.Add('Back'); $f.Controls.Add($t); \
+        $f.Height = 330; $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _form = Proc(child);
+    while out.recv_timeout(Duration::from_secs(120)).expect("the form is open") != "ready" {}
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let shown = |name: &str| {
+        let e = table.iter().find(|e| e.title.as_deref() == Some(name));
+        e.unwrap_or_else(|| panic!("no {name} in {table:?}")).value.as_deref()
+    };
+    assert_eq!(shown("Checked"), Some("[✓]"));
+    assert_eq!(shown("Unchecked"), Some("[ ]"));
+    assert_eq!(shown("Indeterminate"), Some("[-]"));
+    assert_eq!((shown("Chosen"), shown("Other")), (Some("[✓]"), Some("[ ]")));
+    assert_eq!((shown("Front"), shown("Back")), (Some("[✓]"), None));
+    assert_eq!(shown("Plain"), None);
+}
+
 /// The person types in one window of an app while a Background task works in
 /// another window of it, or in another app altogether.
 #[test]
