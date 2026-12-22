@@ -568,7 +568,10 @@ class GeminiComputerUseProvider:
                     model_spec=self.name,
                 ):
                     if "error" in event:
-                        status = event["error"].get("status") or event["error"].get("code") or "unknown"
+                        err = event.get("error")
+                        status = (
+                            (err.get("status") or err.get("code") or "unknown") if isinstance(err, dict) else "unknown"
+                        )
                         raise ProviderError(f"Gemini Computer Use error: {status}")
 
                     usage = event.get("usageMetadata")

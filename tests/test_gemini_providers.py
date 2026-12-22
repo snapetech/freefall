@@ -577,6 +577,25 @@ def test_computer_use_error_does_not_leak_key():
         asyncio.run(_run())
 
 
+@pytest.mark.parametrize("error", [None, "a string", ["list"], 7])
+def test_computer_use_reports_an_error_event_without_an_object(error):
+    """An error event whose `error` field is not an object is a named refusal,
+    not an AttributeError from `.get` on None."""
+    body = b"data: " + json.dumps({"error": error}).encode() + b"\n\n"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    async def _run():
+        provider = GeminiComputerUseProvider(api_key="fake-test-key")
+        with pytest.raises(ProviderError, match="Gemini Computer Use error: unknown"):
+            async for _ in provider.stream([Message("user", "hi")], images=[FRAME_1280]):
+                pass
+
+    with mock_http(handle):
+        asyncio.run(_run())
+
+
 def test_build_payload_minimal():
     payload = build_payload([], [])
     assert payload["contents"][0]["role"] == "user"
