@@ -128,6 +128,8 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    asked_cmd = None  # the last command the user was asked about
+
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
@@ -176,6 +178,7 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
+        self.asked_cmd = s.cmd_id
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space
@@ -411,6 +414,12 @@ RECOVERY_HINTS = {
     "was typed. If that window is the one you need, click in it first. Otherwise use type #N and press #N, which "
     "do not need the keyboard.",
 }
+WINDOWS_REFUSALS = {
+    "bad_command: element has no press action": "element_no_press",
+    "bad_command: the field is read-only": "element_read_only",
+    "bad_command: could not read the current field value": "element_read_only",
+    "bad_command: no point for the click": "background_drag",
+}
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -422,11 +431,70 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
-def recoverable(error, mode):
+def recoverable(error, mode, platform=None):
     """The planner hint for a client refusal it may recover from, else None."""
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    if any(error.startswith(text) for text in WINDOWS_REFUSALS) and platform != "windows":
+        return None
+    code = next((code for text, code in WINDOWS_REFUSALS.items() if error.startswith(text)), error.split(":")[0])
+    return RECOVERY_HINTS.get(code.strip())
+
+
+RECOVERY_HINTS.update(
+    {
+        "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
+        "another listed element that leads to the same place, or say so with say.",
+        "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
+        "or say so with say.",
+        "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
+        "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    }
+)
+
+
+def in_parts(cmd):
+    """Whether Windows Background can refuse this command after sending a part."""
+    return (
+        cmd.verb in ("click", "double", "drag")
+        or (cmd.verb == "scroll" and cmd.args["dx"] and cmd.args["dy"])
+        or (cmd.verb == "type" and any(c in cmd.args["text"] for c in "\n\r\t"))
+    )
+
+
+def covered(error, cmd, session):
+    """Feedback for Windows Background when another window covers the target."""
+    if error != "off_target_window" or session.mode != "background" or session.platform != "windows":
+        return None
+    if cmd.verb == "drag":
+        return None  # it may have let go in the wrong place
+    instead = (
+        "Use a listed element (press #N, type #N) where there is one: that works behind other windows. "
+        "If there is none, ask the user with say to bring the window back."
+    )
+    if in_parts(cmd):
+        return (
+            f"{cmd.raw} was refused: another window is over that place. It may have been partly done, so look at "
+            f"the new screenshot before you try again. {instead}"
+        )
+    return f"{cmd.raw} did not run: another window is in front there, or the app's window is minimized. {instead}"
+
+
+def held_back(error, session, frame):
+    """Whether a refusal happened while the client held its pictures."""
+    return isinstance(error, str) and (
+        error.startswith("held:")
+        or (error in ("stale_target", "off_target_window") and session.frame_hold(frame) is not None)
+    )
+
+
+def posted_nothing(error, cmd, session):
+    """Whether a refusal proves this command had no effect on the app."""
+    if error == "off_target_window" and in_parts(cmd):
+        return False
+    return held_back(error, session, None) or bool(
+        covered(error, cmd, session) or recoverable(error, session.mode, session.platform)
+    )
 
 
 def client_to_session(at, frame):
@@ -443,6 +511,7 @@ class SessionBrain(Brain):
     user_instant = False
     recording: Recording | None = None
     _recoveries = 0
+    _refused_line = None  # the last action line, when the client refused it
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -585,6 +654,12 @@ class SessionBrain(Brain):
                     await s.emit("computer.safety.finished", cmd_id=cmd_id, withdrawn=True)
         timing.extra["cmd_id"] = s.cmd_id
         await self.report(timing)
+        if timing.extra.get("repeat_skipped") and self._refused_line == cmd.as_written:
+            # The app refused this same line last time. Skipping it and
+            # accepting the turn's `done` would claim an action succeeded.
+            self._done_summary = None
+            self.killswitch.trigger("command failed or denied")
+            return
         if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
             # The repeat guard skipped it, or a stop landed while it was gated
             # and it was never sent: the stop or interrupt already in force
@@ -609,13 +684,31 @@ class SessionBrain(Brain):
             self._done_summary = None
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
+            self._refused_line = cmd.as_written
+            if (
+                self._turn_actions
+                and self._turn_actions[-1] == cmd.as_written
+                and self.gate.asked_cmd != s.cmd_id
+                and posted_nothing(error, cmd, s)
+            ):
+                # A line the user had to approve still counts as a repeat, so
+                # an unchanged screen cannot prompt for approval a third time.
+                self._turn_actions.pop()
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if held_back(error, s, frame):
+                pass  # the next turn waits for the pictures, at most frames_held_max_s
+            elif error == "stale_target":
                 if one_shot:
                     return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
+            elif (why := covered(error, cmd, s)) and self._recoveries < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append(why)
+                seen = s.ring.newest()
+                if in_parts(cmd) and (seen is None or not await s.ring.wait_for(lambda f: f.seq > seen.seq, 5)):
+                    self.killswitch.trigger("no fresh frame")
+            elif (hint := recoverable(error, s.mode, s.platform)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
@@ -626,6 +719,7 @@ class SessionBrain(Brain):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             self._recoveries = 0
+            self._refused_line = None
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
                 if cmd.verb in COORD_VERBS:

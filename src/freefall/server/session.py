@@ -929,6 +929,10 @@ class Session:
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
+                # A hold is only a hint while frames are paused. A window that
+                # is back is no longer away, even when the report omits fields.
+                self.state.pop("frames_held", None)
+                self.state.pop("frames_held_since", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
