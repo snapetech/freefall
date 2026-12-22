@@ -54,7 +54,7 @@ def click_then_done(monkeypatch):
     )
 
 
-def run_click(monkeypatch, before_ack, after_ack, after_done=()):
+def run_click(monkeypatch, before_ack, after_ack, after_done=(), state="done"):
     """Seconds from the click's acknowledgement to the task's end.
     `before_ack` / `after_ack`: frames (seq, ts, color, captured, meta_delay)
     sent around the ack, whose `at` is 1.5 on the client clock. `after_done`:
@@ -89,7 +89,10 @@ def run_click(monkeypatch, before_ack, after_ack, after_done=()):
                 await asyncio.sleep(0.05)  # the done's ack lands and _settle starts polling
             for f in after_done:
                 await frame(ws, *f)
-            await until(ws, "task.updated", state="done")
+            if state == "stopped":
+                error = await until(ws, "error", code="unverified")
+                assert "no screen captured after it" in error["message"]
+            await until(ws, "task.updated", state=state)
             return time.monotonic() - acked
 
     return asyncio.run(go())
@@ -110,7 +113,7 @@ def test_heartbeat_before_ack_settles_at_once(monkeypatch):
 def test_frame_captured_before_the_input_never_settles(monkeypatch):
     # Changed and arriving after the ack, but captured (1.4) before the input
     # was posted (1.5): it cannot show the click, so _settle keeps waiting.
-    elapsed = run_click(monkeypatch, before_ack=[], after_ack=[(18, 1.45, "black", 1.4)])
+    elapsed = run_click(monkeypatch, before_ack=[], after_ack=[(18, 1.45, "black", 1.4)], state="stopped")
     assert elapsed >= TIMEOUT
 
 
@@ -119,7 +122,9 @@ def test_frame_whose_metadata_lags_its_jpeg_never_settles(monkeypatch):
     # media.frame.meta (captured 1.4, before the input) lands 20 ms after the
     # JPEG. _settle must not take the changed frame by its arrival time in
     # that gap.
-    elapsed = run_click(monkeypatch, before_ack=[], after_ack=[], after_done=[(18, 1.45, "black", 1.4, 0.02)])
+    elapsed = run_click(
+        monkeypatch, before_ack=[], after_ack=[], after_done=[(18, 1.45, "black", 1.4, 0.02)], state="stopped"
+    )
     assert elapsed >= TIMEOUT
 
 
@@ -194,14 +199,14 @@ def test_frame_captured_at_the_clicks_own_time_is_a_change_for_done():
     assert result.status == "done" and result.summary == "submitted" and len(provider.calls) == 1
 
 
-def test_frame_captured_before_the_click_is_no_change_for_done():
+def test_frame_captured_before_the_click_cannot_verify_done():
     # Changed and arriving while the click was in flight, but captured (1.4)
-    # before the click was posted (1.5): it cannot show the click, so the done
-    # is refused and the model is told, as for a click that changed nothing.
+    # before the click was posted (1.5): it cannot show the click. Unlike a
+    # fresh unchanged screen, this is not evidence that the click did nothing.
     result, provider = click_then_done_brain(captured=1.4)
-    assert len(provider.calls) == 2, result
-    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
-    assert result.status == "done" and result.summary == "already submitted"
+    assert len(provider.calls) == 1, result
+    assert result.status == "unverified" and result.verified_p is None
+    assert "no screen captured after it" in result.error
 
 
 def test_ring_waits_for_the_metadata_before_judging_by_arrival():
@@ -282,14 +287,14 @@ def test_a_later_failed_command_does_not_hide_the_clicks_change():
     assert result.status == "done" and result.summary == "submitted" and len(provider.calls) == 1
 
 
-def test_a_frame_captured_before_the_click_is_still_no_change_after_a_later_failure():
+def test_a_frame_captured_before_the_click_cannot_verify_done_after_a_later_failure():
     # Captured at 1.4, before the click (1.5). The failed type's ack has no
     # `at`; before #263 that dropped the click's post time, so any counted
     # change passed, this one included.
     result, provider = click_then_failed_type_brain(captured=1.4, failed_at=None)
-    assert len(provider.calls) == 2, result
-    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
-    assert result.status == "done" and result.summary == "already submitted"
+    assert len(provider.calls) == 1, result
+    assert result.status == "unverified" and result.verified_p is None
+    assert "no screen captured after it" in result.error
 
 
 def test_session_drops_a_captured_time_after_the_frame_ts(monkeypatch):

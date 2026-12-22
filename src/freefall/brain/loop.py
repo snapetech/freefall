@@ -22,6 +22,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.ring import META_GRACE_S
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -73,6 +74,10 @@ from ..types import Frame
 from ..platforms import resolve_platform
 from .prompt import build_context, guide_words_only, local_now, system_prompt
 from .stream_guard import StreamGuard
+
+NO_POST_ACTION_FRAME = (
+    "the app acknowledged an action, but no screen captured after it was available; check before retrying"
+)
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 # How long a run or batch that ends on an error, a cancel or a closed
@@ -426,6 +431,10 @@ class CommandSink(Protocol):
     def release_all(self) -> list[OSEvent]: ...
 
 
+class MissingActionEvidence(RuntimeError):
+    """A new turn cannot establish what happened after acknowledged input."""
+
+
 class Brain:
     # A mutating line, or a line a `point` returns, that is denied, declined
     # or fails stops the run (public #296): the lines after it were planned
@@ -545,6 +554,7 @@ class Brain:
         self.takeovers = 0
         self.task_from_partial = False
         self._done_summary: str | None = None
+        self._verify_missing_evidence = False
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
@@ -552,6 +562,10 @@ class Brain:
         self._last_mutation_was_link = False
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
+        # Completion evidence is separate from settle counters, which also
+        # track failed lines and writes that need not change the screen.
+        self._screen_action: tuple[int, float] | None = None
+        self._timed_capture = False
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
@@ -1605,6 +1619,16 @@ class Brain:
                     and res.opened_kind == "url"
                     and cmd.args["text"].strip().lower().startswith(("http://", "https://"))
                 )
+                if cmd.verb != "copy":
+                    # Some clients only use arrival times. Keep their existing
+                    # behavior; a timestamp-capable client can establish actual
+                    # precedence even if frames arrive after the acknowledgement.
+                    self._timed_capture |= "captured" in frame.meta or any(
+                        "captured" in f.meta for f in self.ring.latest(1 << 16)
+                    )
+                    self._screen_action = (
+                        (seq0, res.posted_client_t) if seq0 is not None and res.posted_client_t is not None else None
+                    )
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1847,10 +1871,14 @@ class Brain:
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
+        if not await self._has_completion_evidence():
+            raise MissingActionEvidence(NO_POST_ACTION_FRAME)
         self.draw_budget.new_turn()
         while True:
             frames = self.ring.latest(self.cfg.frames_per_turn)
             frame = frames[-1]
+            if not self._frame_after_screen_action(frame):
+                raise MissingActionEvidence(NO_POST_ACTION_FRAME)
             self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
             # A new turn: lines that move focus have run, and client_focus() reads
             # their time against the client's reports instead.
@@ -2668,10 +2696,58 @@ class Brain:
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
+    def _frame_after_screen_action(self, frame: Frame | None) -> bool:
+        """A newer sequence captured on or after the last input, not merely
+        delivered after it. Equal capture/post times count on coarse clocks."""
+        if self.cfg.dry_run or not self._timed_capture or self._screen_action is None:
+            return True
+        seq, posted = self._screen_action
+        captured = frame.meta.get("captured") if frame is not None else None
+        return (
+            frame is not None
+            and frame.seq > seq
+            and (self.frame_ready is None or self.frame_ready(frame))
+            and isinstance(captured, (int, float))
+            and not isinstance(captured, bool)
+            and captured >= posted
+        )
+
+    async def _has_completion_evidence(self) -> bool:
+        """Settle already waited for the screen. A JPEG's metadata can land
+        just after that wait: give it the same short grace as wait_change_after.
+        No extra model call, no retry of the acknowledged action."""
+        if self.cfg.dry_run or self._screen_action is None:
+            return True
+        seq, _ = self._screen_action
+
+        def pending(frame: Frame | None) -> bool:
+            return (
+                frame is not None
+                and frame.seq > seq
+                and not frame.meta.get("meta_received")
+                and "captured" not in frame.meta
+            )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + META_GRACE_S
+        # A superseded JPEG's metadata does not settle the newest JPEG. The
+        # ring evaluates its predicate under the scan lock, and seq is the
+        # newest sequence under that same lock. Keep one absolute deadline
+        # even if another JPEG replaces the one we were waiting for.
+        while pending(self.ring.newest()):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await self.ring.wait_for(lambda f: f.seq == self.ring.seq and not pending(f), remaining)
+        self._timed_capture |= any("captured" in frame.meta for frame in self.ring.latest(1 << 16))
+        return self._frame_after_screen_action(self.ring.newest())
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
+        if not await self._has_completion_evidence() or self._frames_held_now():
+            return None
         frame = self.ring.newest()
         if frame is None:
             return None
@@ -2696,12 +2772,17 @@ class Brain:
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
         self._verify_held = None
+        self._verify_missing_evidence = False
         if self._frames_held_now() and (why := await self._wait_frames()) is not None:
             self.print(f"done not judged: the app is holding screen frames ({why})")
             self._verify_held = why
             return None
+        if not await self._has_completion_evidence() or self._frames_held_now():
+            self._verify_missing_evidence = True
+            return None
         frame = self.ring.newest()
-        if frame is None:
+        if frame is None or not self._frame_after_screen_action(frame):
+            self._verify_missing_evidence = True
             return None
         answers = await self._decide(
             [dq.step_done()],
@@ -2783,6 +2864,11 @@ class Brain:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
                 break
+            if not await self._has_completion_evidence():
+                # Planning again from the pre-action screen could repeat an
+                # input the app already accepted. Do not guess its outcome.
+                result.status, result.error = "unverified", NO_POST_ACTION_FRAME
+                break
             turn += 1
             early = None
             if (
@@ -2833,6 +2919,10 @@ class Brain:
                 self._hold = None
             try:
                 n, stopped = await turn_task
+            except MissingActionEvidence:
+                result.status, result.error = "unverified", NO_POST_ACTION_FRAME
+                turn -= 1  # no planner turn started
+                break
             except Exception as exc:
                 unreadable = self._model_failed and unreadable_reply(exc)
                 if unreadable and not reread and self._turn_commands == 0 and not self.killswitch.stopped:
@@ -2914,7 +3004,11 @@ class Brain:
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
-                if (self.cfg.verify_done or acted) and await self._settle():
+                no_change = (self.cfg.verify_done or acted) and await self._settle()
+                if self.cfg.verify_done and not self._frames_held_now() and not await self._has_completion_evidence():
+                    result.status, result.summary, result.error = "unverified", summary, NO_POST_ACTION_FRAME
+                    break
+                if no_change:
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -2937,12 +3031,15 @@ class Brain:
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
-                    result.error = (
-                        f"model said done but the app held the screen until the deadline ({self._verify_held}), "
-                        "so it was not checked"
-                        if self._verify_held
-                        else "model said done but step_done returned no verdict"
-                    )
+                    if self._verify_held:
+                        result.error = (
+                            f"model said done but the app held the screen until the deadline ({self._verify_held}), "
+                            "so it was not checked"
+                        )
+                    elif self._verify_missing_evidence:
+                        result.error = NO_POST_ACTION_FRAME
+                    else:
+                        result.error = "model said done but step_done returned no verdict"
                     break
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this
