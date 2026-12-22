@@ -124,6 +124,14 @@ fn tokens(rest: &str) -> impl Iterator<Item = &str> {
         .filter(|t| !t.is_empty())
 }
 
+/// Only used after parsing a mouse release. The stateless plan maps both a
+/// bare release and an explicit left release to MouseUp(Left).
+pub(crate) fn bare_mouse_release(line: &str) -> bool {
+    let mut words = tokens(line);
+    matches!((words.next(), words.next(), words.next()), (Some(verb), Some(key), None)
+        if verb.eq_ignore_ascii_case("release") && key.eq_ignore_ascii_case("mouse"))
+}
+
 /// A whole or decimal number in the i32 range, rounded half to even like the
 /// Python and Swift parsers. No exponents.
 fn int(tok: Option<&str>) -> Result<i64, String> {
@@ -425,6 +433,9 @@ mod tests {
                 key: "mouse_left".into()
             }
         );
+        assert!(bare_mouse_release("RELEASE, Mouse"));
+        assert!(!bare_mouse_release("release mouse left"));
+        assert!(!bare_mouse_release("release mouse_left"));
         assert_eq!(parse("release all").unwrap(), Line::Release { key: "all".into() });
         assert!(parse("hold mouse sideways").is_err());
     }

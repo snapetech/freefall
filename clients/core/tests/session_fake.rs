@@ -767,6 +767,36 @@ fn cmd(id: &str, line: &str) -> Value {
     json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"})
 }
 
+/// A backend whose OS cannot report which mouse buttons are held.
+struct NoNamedButtons(Box<dyn Input>);
+
+impl Input for NoNamedButtons {
+    fn name(&self) -> &'static str {
+        "unreported"
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.0.post(events, mode, target)
+    }
+
+    fn held(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.0.release_all()
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.0.let_go()
+    }
+}
+
 /// A monitor that hands out one batch of user events per poll, in order.
 fn monitor(polls: Vec<Vec<UserEvent>>) -> Box<dyn FnMut() -> Vec<UserEvent>> {
     let mut polls = polls.into_iter();
@@ -812,6 +842,69 @@ fn escape_twice_releases_what_the_agent_holds() {
         ["key_up control", "mouse_up left"],
         "button up, then the key, actually posted"
     );
+}
+
+#[test]
+fn bare_mouse_release_uses_the_held_button_and_does_not_guess() {
+    for button in ["left", "right", "middle"] {
+        let (mut c, mut brain, h) = drive_session();
+        let down = cmd("down", &format!("hold mouse {button}"));
+        let result = command(&mut brain, &mut c, json!([down, cmd("up", "release mouse")]));
+        assert!(result.iter().all(|r| r["ok"] == true), "{result:?}");
+        let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+        assert_eq!(posted, [format!("mouse_down {button}"), format!("mouse_up {button}")]);
+        assert!(h.held.borrow().is_empty());
+    }
+
+    let (mut c, mut brain, h) = drive_session();
+    let result = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("left", "hold mouse left"),
+            cmd("right", "hold mouse right"),
+            cmd("ambiguous", "release mouse"),
+            cmd("specific", "release mouse right")
+        ]),
+    );
+    assert_eq!(
+        result[2]["error"],
+        "bad_command: multiple mouse buttons held, specify which to release"
+    );
+    assert_eq!(result[3]["ok"], true);
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(posted, ["mouse_down left", "mouse_down right", "mouse_up right"]);
+    assert_eq!(h.held.borrow().names(), ["mouse_left"]);
+}
+
+#[test]
+fn bare_mouse_release_uses_session_evidence_when_the_backend_reports_no_buttons() {
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, handles) = fakes::backends(None);
+    backends.input = Box::new(NoNamedButtons(backends.input));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+
+    let result = command(&mut brain, &mut c, json!([cmd("down", "hold mouse middle")]));
+    assert_eq!(result[0]["ok"], true);
+    let result = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("up", "release mouse"), cmd("again", "release mouse")]),
+    );
+    assert_eq!(result[0]["ok"], true);
+    assert_eq!(result[1]["observed"]["via"], "noop");
+    let posted: Vec<String> = handles.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(posted, ["mouse_down middle", "mouse_up middle"]);
+    assert!(handles.held.borrow().is_empty());
 }
 
 #[test]
