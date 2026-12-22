@@ -393,8 +393,7 @@ def build_context(
     lines = [f"{'User asks' if guide else 'Task'}: {task}"]
     now = now or local_now()
     lines.append(
-        f"Now: {_DAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}, "
-        "local time on the computer that runs Freefall's brain"
+        f"Now: {_DAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}, local time on the computer that runs Freefall's brain"
     )
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))

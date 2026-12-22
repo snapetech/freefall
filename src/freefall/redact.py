@@ -49,6 +49,8 @@ def _cut_after_scrub(out: str) -> str:
     if start != -1 and start + len(MARK) > cut:
         cut = start
     return out[:cut]
+
+
 _TOKEN = re.compile(r"\S+")
 
 

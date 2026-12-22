@@ -371,9 +371,7 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     for _, c in group:
         counts[role_of(c)] = counts.get(role_of(c), 0) + 1
     role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
-    group = sorted(
-        (c for _, c in group if role_of(c) == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
-    )
+    group = sorted((c for _, c in group if role_of(c) == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0)))
     if not group:
         return None
     i = len(group) - 1 if ordinal == -1 else ordinal - 1

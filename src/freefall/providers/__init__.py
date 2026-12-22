@@ -80,7 +80,9 @@ def unknown_vendor(vendor: str) -> str | None:
     names = [name for name in VENDORS if name != "fake"]
     close = get_close_matches(vendor, names, 1)
     hint = f"Did you mean {close[0]}? " if close else ""
-    return f"Unknown model provider {vendor!r}. {hint}Write the model as provider:model, with one of: {', '.join(names)}."
+    return (
+        f"Unknown model provider {vendor!r}. {hint}Write the model as provider:model, with one of: {', '.join(names)}."
+    )
 
 
 def unusable_model(spec: str, before: str = "") -> str | None:

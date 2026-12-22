@@ -100,6 +100,7 @@ def test_background_refusals_reach_the_planner_with_their_reason(monkeypatch, re
     as_brain_host(monkeypatch, "windows")
     seen = []
     planner(monkeypatch, [["click 10 10"], ['done "typed"']], seen)
+
     async def run():
         async with client("background", platform="windows") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
@@ -209,9 +210,10 @@ def test_recoverable_table_and_prompts():
         recoverable("background_focus: focusing would steal the foreground", "background")
         == (RECOVERY_HINTS["background_focus"])
     )
-    assert recoverable("background_click: no control at that point", "background", "windows") == RECOVERY_HINTS[
-        "background_click"
-    ]
+    assert (
+        recoverable("background_click: no control at that point", "background", "windows")
+        == RECOVERY_HINTS["background_click"]
+    )
     assert recoverable("background_click: no control at that point", "background", "macos") is None
     # Windows: the keyboard is in the user's own window of the same app.
     assert "type #N" in recoverable("other_window", "background")

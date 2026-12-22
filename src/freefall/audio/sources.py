@@ -116,9 +116,7 @@ async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterat
     except ImportError as exc:  # pragma: no cover - optional
         raise RuntimeError("live mic needs the voice extra: pip install 'freefall[voice]'") from exc
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue[bytes | RuntimeError] = asyncio.Queue(
-        maxsize=max(1, MAX_MIC_BACKLOG_MS // max(1, chunk_ms))
-    )
+    q: asyncio.Queue[bytes | RuntimeError] = asyncio.Queue(maxsize=max(1, MAX_MIC_BACKLOG_MS // max(1, chunk_ms)))
     failed = False
 
     def enqueue(pcm: bytes | RuntimeError) -> None:

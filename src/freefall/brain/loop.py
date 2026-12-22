@@ -225,11 +225,11 @@ def _same_but_typed(before: ElementTable, now: ElementTable, typed: list[str]) -
     def same(a: dict, b: dict) -> bool:
         value = b.get("value")
         shape = ("x", "y", "w", "h", "enabled", "layer")
-        return (
-            (a.get("role"), element_name(a), *(a.get(k) for k in shape))
-            == (b.get("role"), element_name(b), *(b.get(k) for k in shape))
-            and ((a.get("value") or "") == (value or "") or holds(value))
-        )
+        return (a.get("role"), element_name(a), *(a.get(k) for k in shape)) == (
+            b.get("role"),
+            element_name(b),
+            *(b.get(k) for k in shape),
+        ) and ((a.get("value") or "") == (value or "") or holds(value))
 
     old, new = before.elements.values(), now.elements.values()
     if before.elements.keys() != now.elements.keys() or not all(map(same, old, new)):
@@ -2323,11 +2323,7 @@ class Brain:
         """
         i = len(self._turn_actions)
         prefix = [*self._turn_actions, cmd.as_written]
-        duplicate_type = (
-            cmd.verb in ("type", "el_type")
-            and i > 0
-            and self._prev_actions[: len(prefix)] == prefix
-        )
+        duplicate_type = cmd.verb in ("type", "el_type") and i > 0 and self._prev_actions[: len(prefix)] == prefix
         self._turn_actions.append(cmd.as_written)
         if i == 0:
             # A slow app may show the previous turn's result only now.
@@ -2744,7 +2740,9 @@ class Brain:
     def _picture_since_post(self) -> bool:
         """True when a client timestamp puts the newest screenshot after typing."""
         newest, dispatch, posted = self.ring.newest(), self._last_dispatch_t, self._last_posted_client_t
-        return newest is not None and dispatch is not None and posted is not None and shows_after(newest, dispatch, posted)
+        return (
+            newest is not None and dispatch is not None and posted is not None and shows_after(newest, dispatch, posted)
+        )
 
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
