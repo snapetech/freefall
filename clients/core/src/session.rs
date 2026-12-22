@@ -5,7 +5,7 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -16,7 +16,7 @@ use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, CaptureScope, FrameGuard, MAX_VALUE_CHARS, TargetBinding};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -100,6 +100,18 @@ pub const STATE_LAG: Duration = Duration::from_millis(1200);
 const POINTER_STEP: f64 = 50.0;
 const KEEP_TABLES: usize = 8;
 
+/// One line break is one character, however the app writes it.
+fn line_ends(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Whether the field still holds `before`. Only the start of a long text is read.
+fn holds(now: Option<&String>, before: &str) -> bool {
+    let Some(now) = now else { return false };
+    let (read, before) = (line_ends(now), line_ends(before));
+    read == before || now.chars().count() >= MAX_VALUE_CHARS && before.starts_with(&read)
+}
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -157,6 +169,11 @@ pub struct Client<T: Transport> {
     acted: u64,
     guard: FrameGuard,
     tables: VecDeque<SavedTable>,
+    /// What a field holds after a `type #N`, by list and number, and the number of
+    /// that line in `lines`. The lines of one turn all carry the list from its
+    /// start, so the next one finds our own text.
+    typed: HashMap<(String, u32), (String, u64)>,
+    lines: u64,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -202,6 +219,8 @@ impl<T: Transport> Client<T> {
             acted: 0,
             guard,
             tables: VecDeque::new(),
+            typed: HashMap::new(),
+            lines: 0,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -464,6 +483,7 @@ impl<T: Transport> Client<T> {
             && last.truncated == truncated
         {
             let table = last.id.clone();
+            self.typed.retain(|(t, _), _| *t != table);
             return self.send(
                 ev::AX_ELEMENTS,
                 &AxElements {
@@ -486,7 +506,9 @@ impl<T: Transport> Client<T> {
             truncated,
         });
         while self.tables.len() > KEEP_TABLES {
-            self.tables.pop_front();
+            if let Some(old) = self.tables.pop_front() {
+                self.typed.retain(|(t, _), _| *t != old.id);
+            }
         }
         self.send(
             ev::AX_ELEMENTS,
@@ -700,6 +722,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        self.lines += 1;
         let outcome = self.run(c);
         let nothing_done = match &outcome {
             Ok(o) => o["via"] == "noop" || o["via"] == "dry-run",
@@ -989,6 +1012,22 @@ impl<T: Transport> Client<T> {
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
         }
+        // If the planner saw text, a missing read cannot confirm it is still safe to append.
+        let row = (r.table.clone(), n);
+        if matches!(action, AxAction::Insert(_))
+            && let Some(listed) = &el.value
+            && !match self.typed.get(&row) {
+                // Right behind our own text only that counts: a slow app may still
+                // show the old one. Another line may have emptied the field since.
+                Some((ours, line)) => {
+                    holds(current.value.as_ref(), ours)
+                        || (self.lines > line + 1 && holds(current.value.as_ref(), listed))
+                }
+                None => el.value == current.value,
+            }
+        {
+            return Err("stale_target".into());
+        }
         // Background mode must not steal foreground focus (#747): a Focus
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
@@ -1014,6 +1053,9 @@ impl<T: Transport> Client<T> {
         }
         self.b.input.before_action(target);
         let via = self.b.ax.act(target, &current, &action)?;
+        if let (AxAction::Insert(text), Some(old)) = (&action, &current.value) {
+            self.typed.insert(row, (old.clone() + text, self.lines));
+        }
         if let Some(window) = current.window
             && let Ok(at) = m.to_global(current.x + current.w / 2, current.y + current.h / 2)
         {

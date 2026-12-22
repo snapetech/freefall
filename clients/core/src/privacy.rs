@@ -270,6 +270,8 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
 }
 
 pub const MAX_ELEMENTS: usize = 150;
+/// The clients read and list this much of a field's text.
+pub const MAX_VALUE_CHARS: usize = if cfg!(target_os = "linux") { 500 } else { 200 };
 const CONTROLS: [&str; 13] = [
     "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox", "slider", "document",
     "terminal",

@@ -7,7 +7,7 @@ use freefall_client_core::backend::{AxAction, Focus, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
+use freefall_client_core::privacy::{AxNode, CaptureScope, MAX_VALUE_CHARS, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
@@ -230,6 +230,200 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         json!({"query_id": "q1", "app": null, "elements": []})
     );
     assert!(h.ax_reads.borrow().is_empty());
+}
+
+#[test]
+fn typing_requires_a_fresh_table_after_a_field_value_changes() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("1".into()),
+        ..button("Quantity", [20, 20, 80, 30], true)
+    });
+    for (seq, value) in [(1, "1"), (2, "10")] {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["value"], value);
+        // Only the value changes between capture and the first insert.
+        h.tree.borrow_mut()[0].value = Some("10".into());
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": format!("c{seq}"), "line": "type #1 \"0\"", "frame_seq": seq,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        if seq == 1 {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn several_lines_of_one_turn_add_to_the_same_field() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("".into()),
+        ..button("Comment", [20, 20, 80, 30], true)
+    });
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    // The brain sends the next line once the last one is done, always with the list from the start of the turn.
+    let mut add = |id: &str, text: &str, now: &str| {
+        let line = format!("type #1 {}", json!(text));
+        let cmd = json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background",
+                         "element": {"table": table["table"], "n": 1}});
+        let r = command(&mut brain, &mut c, json!([cmd]));
+        h.tree.borrow_mut()[0].value = Some(now.into());
+        r[0]["error"].clone()
+    };
+    let long = "x".repeat(MAX_VALUE_CHARS);
+    assert_eq!(add("c1", "Dear team,\n", "Dear team,\r\n"), json!(null));
+    assert_eq!(add("c2", "all is well.", "Dear team,\r\nall is well."), json!(null));
+    // The list holds only the start of a long text.
+    let clipped: String = format!("Dear team,\nall is well.{long}")
+        .chars()
+        .take(MAX_VALUE_CHARS)
+        .collect();
+    assert_eq!(add("c3", &long, &clipped), json!(null));
+    assert_eq!(add("c4", "Bye", "changed by somebody else"), json!(null));
+    assert_eq!(add("c5", "!", "changed by somebody else"), "stale_target");
+    assert_eq!(h.acted.borrow().len(), 4);
+}
+
+#[test]
+fn a_field_that_a_button_empties_takes_the_next_text() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let field = |text: &str| AxNode {
+        role: "field".into(),
+        value: Some(text.into()),
+        ..button("Item", [20, 20, 80, 30], true)
+    };
+    h.tree
+        .borrow_mut()
+        .extend([field(""), button("Add", [120, 20, 40, 30], true)]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    // A line, and what the field holds once the app has taken it.
+    for (id, line, n, now, error) in [
+        ("c1", "type #1 \"Milk\"", 1, "", json!(null)),
+        // The app may still be at it: the next text would replace the first.
+        ("c2", "type #1 \"!\"", 1, "Milk", json!("stale_target")),
+        ("c3", "press #2", 2, "", json!(null)),
+        ("c4", "type #1 \"Eggs\"", 1, "Eggs", json!(null)),
+    ] {
+        let cmd = json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background",
+                         "element": {"table": table["table"], "n": n}});
+        let r = command(&mut brain, &mut c, json!([cmd]));
+        assert_eq!(r[0]["error"], error, "{line}");
+        h.tree.borrow_mut()[0] = field(now);
+    }
+}
+
+#[test]
+fn a_long_field_that_lost_its_end_is_not_typed_into() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let field = |n: usize| AxNode {
+        role: "field".into(),
+        value: Some("x".repeat(n)),
+        ..button("Notes", [20, 20, 80, 30], true)
+    };
+    h.tree.borrow_mut().push(field(MAX_VALUE_CHARS - 50));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    for (id, now, error) in [
+        ("c1", MAX_VALUE_CHARS - 50, json!(null)),
+        ("c2", MAX_VALUE_CHARS - 60, json!("stale_target")),
+        ("c3", MAX_VALUE_CHARS - 1, json!("stale_target")),
+    ] {
+        h.tree.borrow_mut()[0] = field(now);
+        let text = "x".repeat(40);
+        let cmd = json!({"cmd_id": id, "line": format!("type #1 {}", json!(text)), "frame_seq": 1,
+                         "mode": "background", "element": {"table": table["table"], "n": 1}});
+        assert_eq!(command(&mut brain, &mut c, json!([cmd]))[0]["error"], error, "{now}");
+    }
+}
+
+#[test]
+fn a_field_that_goes_back_to_its_old_text_can_be_typed_into_again() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("1".into()),
+        ..button("Quantity", [20, 20, 80, 30], true)
+    });
+    let mut table = json!(null);
+    for (id, unchanged) in [("c1", false), ("c2", true)] {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let sent = brain.expect("ax.elements");
+        assert_eq!(sent["unchanged"] == true, unchanged);
+        table = sent["table"].clone();
+        // The app takes the text back at once.
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": id, "line": "type #1 \"0\"", "frame_seq": 1, "mode": "background",
+                    "element": {"table": table, "n": 1}}]),
+        );
+        assert_eq!(r[0]["observed"]["via"], "ax-insert", "{id}");
+    }
+    assert_eq!(table, "t1");
+}
+
+#[test]
+fn typing_rejects_a_lost_value_but_allows_an_initially_unknown_one() {
+    for (listed, refreshed, stale) in [
+        (None, None, false),
+        (None, Some(""), false),
+        (None, Some("10"), false),
+        (Some(""), Some(""), false),
+        (Some(""), Some("10"), true),
+        (Some("1"), Some("1"), false),
+        (Some("1"), Some(""), true),
+        (Some(""), None, true),
+        (Some("1"), None, true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(AxNode {
+            role: "field".into(),
+            value: listed.map(String::from),
+            ..button("Quantity", [20, 20, 80, 30], true)
+        });
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(h.ax_reads.borrow().as_slice(), &[APP]);
+        h.tree.borrow_mut()[0].value = refreshed.map(String::from);
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "type #1 \"0\"", "frame_seq": 1,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().as_slice(), &[APP, APP]);
+        if stale {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
 }
 
 #[test]
