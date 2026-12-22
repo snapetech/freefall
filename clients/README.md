@@ -52,6 +52,10 @@ freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--
 freefall-linux --forget-grants
 ```
 
+On Linux, if `--brain URL` selects an endpoint other than the default
+`ws://127.0.0.1:8765/v1/session`, the AppImage connects the client directly.
+Start the brain at that endpoint separately.
+
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this
 computer (Ollama, LM Studio, vLLM) can take over a minute to read a 1920 px
