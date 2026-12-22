@@ -16,6 +16,7 @@
 use freefall_client_core::backend::{Accessibility, AxAction, Focus};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -29,7 +30,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
-use windows::core::{BSTR, Interface};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SMTO_NORMAL, SendMessageTimeoutW,
+    WM_GETTEXT, WM_GETTEXTLENGTH,
+};
+use windows::core::{BOOL, BSTR, Interface};
 
 use super::probe;
 use crate::uia::{self, FocusNode, Patterns, UiaAct, UiaElement, property};
@@ -114,6 +120,118 @@ fn click_forms_button(live: &IUIAutomationElement) -> Option<Result<(), String>>
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
+}
+
+/// Every child window inside a window.
+fn children(h: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam is the &mut Vec<HWND> passed to EnumChildWindows below.
+        unsafe { &mut *(lparam.0 as *mut Vec<HWND>) }.push(h);
+        BOOL(1)
+    }
+    let mut out = Vec::new();
+    // SAFETY: the callback only pushes into `out`, which outlives the call.
+    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut out as *mut Vec<HWND> as isize)) };
+    out
+}
+
+/// A visible, enabled classic edit box. Password and read-only controls are
+/// kept on the UIA path, where its existing checks reject or handle them.
+fn is_edit(h: HWND) -> bool {
+    let class = probe::class_name(h).to_ascii_lowercase();
+    if class != "edit" && !class.starts_with("windowsforms10.edit.") {
+        return false;
+    }
+    const PASSWORD_OR_READONLY: u32 = 0x0020 | 0x0800;
+    // SAFETY: read-only queries on a window handle; a stale handle fails harmlessly.
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        style & PASSWORD_OR_READONLY == 0 && IsWindowVisible(h).as_bool() && IsWindowEnabled(h).as_bool()
+    }
+}
+
+fn rect(h: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    // SAFETY: valid out pointer; a stale handle fails.
+    unsafe { GetWindowRect(h, &mut r) }.is_ok().then_some(r)
+}
+
+/// The classic edit box inside a field, editable drop-down or number box.
+unsafe fn edit_box(e: &IUIAutomationElement, target: TargetBinding) -> Option<HWND> {
+    // SAFETY: property reads on a live element and plain window queries.
+    unsafe {
+        if let Some(at) = e.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()) {
+            if is_edit(at) {
+                return Some(at);
+            }
+            let boxes: Vec<HWND> = children(at).into_iter().filter(|h| is_edit(*h)).collect();
+            return (boxes.len() == 1).then(|| boxes[0]);
+        }
+        // File Explorer's rename box may not name its native window: find the
+        // single visible edit child at the exact screen rectangle in the app.
+        let r = e.CurrentBoundingRectangle().ok()?;
+        let near = |a: i32, b: i32| (a - b).abs() <= 3;
+        probe::raw_windows()
+            .into_iter()
+            .filter(|w| w.pid == target.pid && w.on_screen())
+            .flat_map(|w| children(probe::hwnd(w.hwnd)))
+            .find(|h| {
+                is_edit(*h)
+                    && rect(*h).is_some_and(|b| {
+                        near(b.left, r.left) && near(b.top, r.top) && near(b.right, r.right) && near(b.bottom, r.bottom)
+                    })
+            })
+    }
+}
+
+/// Replace text through the classic edit control's normal edit messages, so
+/// the owning program receives the same notifications as keyboard typing.
+unsafe fn replace_text(hwnd: HWND, text: &str) -> Result<(), String> {
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
+    const WAIT_MS: u32 = 20_000;
+    const MAX_READ_UNITS: usize = 1_000_000;
+    let send = |message, w: usize, l: isize| {
+        let mut answer = 0;
+        // SAFETY: Windows copies the text between processes; buffers live until the call returns.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                message,
+                WPARAM(w),
+                LPARAM(l),
+                SMTO_NORMAL,
+                WAIT_MS,
+                Some(&mut answer),
+            )
+        };
+        (sent.0 != 0).then_some(answer)
+    };
+    let shown = || {
+        let n = send(WM_GETTEXTLENGTH, 0, 0)?;
+        if n > MAX_READ_UNITS {
+            return None;
+        }
+        let mut buf = vec![0u16; n + 1];
+        let written = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?;
+        Some(String::from_utf16_lossy(&buf[..written.min(buf.len())]))
+    };
+    let before = shown().ok_or("uia: act: the app does not answer")?;
+    let (from, to, new) = match text.strip_prefix(before.as_str()) {
+        Some(new) => {
+            let end = before.encode_utf16().count();
+            (end, end as isize, new)
+        }
+        None => (0, -1, text),
+    };
+    let units: Vec<u16> = new.encode_utf16().chain([0]).collect();
+    if send(EM_SETSEL, from, to).is_none() {
+        return Err("uia: act: the app does not answer".into());
+    }
+    if send(EM_REPLACESEL, 1, units.as_ptr() as isize).is_none() {
+        return Err("text sent, effect unknown: the app has not answered for 20 seconds".into());
+    }
+    uia::took_text(&before, text, &shown().unwrap_or_else(|| text.into()))
 }
 
 /// A cached boolean property; false when it is not cached, not supported or
@@ -355,6 +473,17 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        if let UiaAct::SetValue(text) = &act {
+            // The native handle is rechecked against the bound process before
+            // sending any edit messages. UIA's password and read-only refusals
+            // have already run above in `plan_act`.
+            let field = unsafe { edit_box(&live, target) }.filter(|h| probe::pid_of(*h) == target.pid);
+            if let Some(field) = field {
+                // SAFETY: `field` is a live visible edit control owned by the
+                // same target process and passed the UIA privacy checks.
+                return unsafe { replace_text(field, text) }.map(|()| act.via());
+            }
+        }
         if matches!(act, UiaAct::Invoke | UiaAct::DefaultAction)
             && let Some(clicked) = click_forms_button(&live)
         {

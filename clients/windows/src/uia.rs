@@ -296,6 +296,26 @@ pub fn locate<'a>(
     roots.iter().find_map(|r| walk(r, el, start_time, target))
 }
 
+/// What a box shows after its text was replaced: an error when it kept the old
+/// text or took only a part. A program may write it another way ("5" as "5.00").
+pub fn took_text(before: &str, wanted: &str, shown: &str) -> Result<(), String> {
+    let lines = |s: &str| s.replace("\r\n", "\n");
+    let (before, wanted, shown) = (lines(before), lines(wanted), lines(shown));
+    if shown == before && before != wanted {
+        return Err("uia: act: the box did not take the text".into());
+    }
+    if shown != wanted && wanted.starts_with(&shown) {
+        let old = if wanted.starts_with(&before) { &before } else { "" };
+        let letters = |s: &str| s.chars().count().saturating_sub(old.chars().count());
+        return Err(format!(
+            "text sent, effect unknown: the box took only {} of {} letters",
+            letters(&shown),
+            letters(&wanted)
+        ));
+    }
+    Ok(())
+}
+
 /// What the backend does through UI Automation for one action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiaAct {
@@ -658,6 +678,20 @@ mod tests {
         let mut pane = el(50033, "x", [0, 0, 1, 1]);
         pane.class_name = DIALOG_CLASS.into();
         assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
+    }
+
+    #[test]
+    fn a_box_that_keeps_its_text_or_cuts_the_new_one_is_said() {
+        assert_eq!(took_text("a", "b", "b"), Ok(()));
+        assert_eq!(took_text("a", "a", "a"), Ok(()));
+        assert_eq!(took_text("a", "b\nc", "b\r\nc"), Ok(()));
+        assert_eq!(took_text("", "5", "5.00"), Ok(()), "written another way");
+        assert_eq!(took_text("a", "", ""), Ok(()));
+        assert!(took_text("3", "5", "3").is_err());
+        let cut = took_text("report", "report two shopping", "report two").unwrap_err();
+        assert_eq!(cut, "text sent, effect unknown: the box took only 4 of 13 letters");
+        let cut = took_text("old", "shopping", "shop").unwrap_err();
+        assert_eq!(cut, "text sent, effect unknown: the box took only 4 of 8 letters");
     }
 
     #[test]

@@ -446,6 +446,135 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));
 }
 
+/// A text set through UI Automation shows up in a drop-down and in a box with
+/// several lines, but their program is not told and goes on with the old one.
+#[test]
+fn a_program_hears_of_the_text_typed_by_number() {
+    if !enabled() {
+        return;
+    }
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $heard = { [Console]::Out.WriteLine($this.AccessibleName + ': ' + $this.Text.Replace([string][char]13, '')) }; \
+        foreach ($n in 'Drop','Lines','Line','Short','Full','Number') { \
+            $c = if ($n -eq 'Drop') { New-Object Windows.Forms.ComboBox } \
+                elseif ($n -eq 'Number') { New-Object Windows.Forms.NumericUpDown } \
+                else { New-Object Windows.Forms.TextBox }; \
+            if ($n -eq 'Lines') { $c.Multiline = $true; $c.Height = 50 }; \
+            if ($n -in 'Short','Full') { $c.MaxLength = 4 }; if ($n -eq 'Full') { $c.Text = 'shopping' }; \
+            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $f.Controls.Add($c) }; \
+        $f.Height = 400; $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _form = Proc(child);
+    while out.recv_timeout(Duration::from_secs(120)).expect("the form is open") != "ready" {}
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let mut wrong = Vec::new();
+    let short = "text sent, effect unknown: the box took only 4 of 8 letters";
+    // The program itself put more into "Full" than fits: that text must stay.
+    let full = "uia: act: the box did not take the text";
+    for (name, text, says, hears) in [
+        ("Drop", "two", Ok("ax-value"), Some("Drop: two")),
+        ("Lines", "two", Ok("ax-value"), Some("Lines: two")),
+        ("Line", "two", Ok("ax-value"), Some("Line: two")),
+        ("Short", "shopping", Err(short), Some("Short: shop")),
+        ("Full", "x", Err(full), None),
+        ("Number", "7", Ok("ax-value"), Some("Number: 7")),
+    ] {
+        let tree = b.ax.tree(target, screen, size).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, size);
+        let types = |e: &&AxElement| matches!(e.role.as_str(), "field" | "combobox" | "slider");
+        let Some(e) = table.iter().filter(types).find(|e| e.title.as_deref() == Some(name)) else {
+            wrong.push(format!("{name} is not listed: {table:?}"));
+            continue;
+        };
+        let said = b.ax.act(target, e, &AxAction::Insert(text.into()));
+        let heard = out.recv_timeout(Duration::from_secs(5)).ok();
+        if said.as_deref().map_err(String::as_str) != says || heard.as_deref() != hears {
+            wrong.push(format!("{name} ({}): said {said:?}, heard {heard:?}", e.role));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// "Save this as ..." went over the old file: the dialog showed the new name
+/// and saved under the one it had. The box for the name is listed twice, as a
+/// drop-down and as a field.
+#[test]
+fn a_save_dialog_takes_the_name_typed_by_number() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    for role in ["combobox", "field"] {
+        save_as(role);
+    }
+}
+
+fn save_as(role: &str) {
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Application]::EnableVisualStyles(); \
+        $f = New-Object Windows.Forms.Form; $f.Text = 'Letters'; \
+        $t = Join-Path $env:TEMP ('freefall-save-' + $PID); [void][IO.Directory]::CreateDirectory($t); \
+        Set-Content (Join-Path $t 'report.txt') 'old'; \
+        $f.Add_Shown({ [Console]::Out.WriteLine('ready'); $d = New-Object Windows.Forms.SaveFileDialog; \
+        $d.FileName = 'report'; $d.InitialDirectory = $t; $d.Filter = 'Text|*.txt'; $d.OverwritePrompt = $false; \
+        $said = $d.ShowDialog($f); [Console]::Out.WriteLine('' + $said + ' ' + [IO.Path]::GetFileName($d.FileName)); \
+        $f.Close() }); [Windows.Forms.Application]::Run($f)";
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _form = Proc(child);
+    assert_eq!(out.recv_timeout(Duration::from_secs(120)).as_deref(), Ok("ready"));
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let mut act = |wanted: &dyn Fn(&AxElement) -> bool, action: AxAction| {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let tree = b.ax.tree(target, screen, size).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, size);
+            if let Some(e) = table.iter().find(|e| wanted(e)) {
+                return b.ax.act(target, e, &action);
+            }
+            assert!(Instant::now() < end, "not listed: {table:?}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    let name = |e: &AxElement| e.role == role && e.value.as_deref().is_some_and(|v| v.starts_with("report"));
+    assert_eq!(act(&name, AxAction::Insert(" two".into())), Ok("ax-value"));
+    std::thread::sleep(Duration::from_millis(500));
+    let save = |e: &AxElement| e.role == "button" && e.title.as_deref() == Some("Save");
+    // The answer comes when the dialog is closed.
+    let pressed = act(&save, AxAction::Press);
+    let said = out.recv_timeout(Duration::from_secs(20));
+    assert!(
+        said.as_deref()
+            .is_ok_and(|s| s.starts_with("OK report") && s.contains(" two")),
+        "Save, name typed into the {role}: {pressed:?}, {said:?}"
+    );
+}
+
 #[test]
 fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {
