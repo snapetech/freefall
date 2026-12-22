@@ -23,6 +23,7 @@ from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
+from .thought_room import has_thought, with_thought_room
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
 KEY_ENV = "AI_GATEWAY_API_KEY"
@@ -87,6 +88,7 @@ class VercelProvider(OpenAICompatibleProvider):
             p["tool_choice"] = "auto"
         return p
 
+    @with_thought_room
     async def stream(
         self,
         messages: list[Message],
@@ -132,6 +134,10 @@ class VercelProvider(OpenAICompatibleProvider):
                 if usage:
                     self.timing.input_tokens = usage.get("prompt_tokens")
                     self.timing.output_tokens = usage.get("completion_tokens")
+                if has_thought(ev):
+                    self.thought = True
+                    if self.thought_room:
+                        yield ""  # let the brain check for a stop while the model thinks
         for _, call in sorted(calls.items()):
             if call["name"]:
                 self.timing.mark_token()

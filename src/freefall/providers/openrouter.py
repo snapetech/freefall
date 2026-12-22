@@ -32,6 +32,7 @@ def reasoning_mandatory(exc: ProviderError) -> bool:
 
 class OpenRouterProvider(OpenAICompatibleProvider):
     vendor = "openrouter"
+    thought_room = 0  # REASONING_HEADROOM below
     # Set after OpenRouter said reasoning cannot be disabled for this model.
     reasoning_required = False
 

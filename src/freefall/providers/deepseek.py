@@ -14,6 +14,7 @@ from .openai_compatible import OpenAICompatibleProvider
 
 class DeepSeekProvider(OpenAICompatibleProvider):
     vendor = "deepseek"
+    thought_room = 0  # thinking is off, see payload
 
     def __init__(self, model: str, api_key: str | None, base_url: str):
         super().__init__(model, api_key, base_url)
