@@ -58,6 +58,9 @@ _POLITE = re.compile(
     r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+|por\s+favor[,\s]+|pode\s+)+",
     re.I,
 )
+# Speech services often add a question mark to the polite form of a short
+# command. Preserve it when it may be typed text, an address, or part of a key.
+_CAN_YOU = re.compile(r"\b(?:can|could) you\s", re.I)
 # "open up Chrome" is "open Chrome", and "open it up" is "open it". A capital
 # Up may begin a name ("open Up Next"), so it stays.
 _OPEN_UP = re.compile(r"^(open)\s+(?:(it)\s+up\b|(?-i:up)(?=\s))", re.I)
@@ -290,7 +293,12 @@ def match(
         return None
     # Do this before stripping sentence punctuation: a final dot or ! may
     # belong to the address. Keep multi-part requests on the planner path.
-    request = _POLITE.sub("", text.strip())
+    request = text.strip()
+    if polite := _POLITE.match(request):
+        asked = _CAN_YOU.search(polite[0])
+        request = request[polite.end() :]
+        if asked and not re.match(r"(?:type|open)\b|press\b.*[\s+]\?$", request, re.I):
+            request = request.removesuffix("?").rstrip()
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
     request = _OPEN_UP.sub(r"\1 \2", request)
