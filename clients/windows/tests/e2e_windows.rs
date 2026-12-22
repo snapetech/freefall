@@ -28,6 +28,7 @@ use freefall_client_core::safety::{Decision, InputArbiter};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 use freefall_windows::{CLIENT_NAME, win};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const SECRET: &str = "fixture-secret-7f3a";
@@ -133,6 +134,26 @@ fn fixture_with(args: &[&str]) -> Fixture {
         pid,
         out,
     }
+}
+
+/// The fixture with its dialog open: target app, dialog handle and bounds.
+fn with_dialog(args: &[&str]) -> (Fixture, TargetBinding, HWND, [f64; 4]) {
+    win::init().unwrap();
+    let fx = fixture_with(args);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    let dialog = win::probe::raw_windows()
+        .into_iter()
+        .find(|w| w.pid == target.pid && w.class == "FreefallFixtureDialog")
+        .expect("the dialog is open");
+    (fx, target, win::probe::hwnd(dialog.hwnd), dialog.rect())
 }
 
 /// Records every tree the real backend returns.
@@ -442,6 +463,51 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+}
+
+#[test]
+fn a_dialog_its_app_keeps_out_of_captures_is_not_drawn() {
+    if !enabled() {
+        return;
+    }
+    for affinity in ["--affinity=1", "--affinity=17"] {
+        let (_fx, _, dialog, rect) = with_dialog(&["--dialog", affinity]);
+        assert_eq!(win::paint::window(dialog, rect), Ok(None), "{affinity}");
+    }
+}
+
+#[test]
+fn private_mode_shares_an_open_dialog_with_its_window() {
+    if !enabled() {
+        return;
+    }
+    let (_fx, target, dialog, [x, y, w, h]) = with_dialog(&["--dialog"]);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+    assert!(plan.region[0] + plan.region[2] > 700.0, "{:?}", plan.region);
+    let f = b.capture.grab(1, &plan).unwrap();
+    assert_eq!(f.owner, Some(target));
+
+    let img = win::paint::window(dialog, [x, y, w, h])
+        .unwrap()
+        .expect("it drew something");
+    assert_eq!(
+        [img.width as f64, img.height as f64],
+        [w, h],
+        "exactly its visible bounds"
+    );
+    let middle = (img.height / 2 * img.width + img.width / 2) as usize * 4;
+    assert_eq!(
+        img.data[middle..middle + 3],
+        [0x32, 0x96, 0xC8],
+        "its own pixels, as BGR"
+    );
 }
 
 /// `client.state` `ax_focus` on a real desktop: the focused element of the

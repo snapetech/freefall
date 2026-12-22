@@ -4,7 +4,8 @@
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
 //! the button, `return in N of TITLE` when a Return reaches its control N,
 //! and exits by itself after two minutes. With `--second` it opens a second
-//! window like it at the right, which gets the keyboard.
+//! window like it at the right, which gets the keyboard. With `--dialog` it
+//! opens a colored dialog extending past the main window's right edge.
 
 #[cfg(not(windows))]
 fn main() {
@@ -24,16 +25,17 @@ fn main() {
 mod app {
     use std::io::Write;
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, CreateSolidBrush, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GA_ROOT, GetAncestor, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer,
-        LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow, SetTimer, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_TIMER, WNDCLASSW,
-        WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow, SetTimer,
+        SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_TABSTOP,
+        WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -172,6 +174,39 @@ mod app {
 
     pub fn run() -> windows::core::Result<()> {
         let hwnd = window(w!("Freefall Fixture"), 120)?;
+        if std::env::args().any(|a| a == "--dialog") {
+            let instance = unsafe { GetModuleHandleW(None)? };
+            let class = w!("FreefallFixtureDialog");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+                hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x0032_96C8)) },
+                ..Default::default()
+            };
+            unsafe { RegisterClassW(&wc) };
+            let dialog = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!("Fixture dialog"),
+                    WS_POPUP | WS_CAPTION | WS_VISIBLE,
+                    480,
+                    160,
+                    240,
+                    140,
+                    Some(hwnd),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )?
+            };
+            let affinity = std::env::args().find_map(|a| a.strip_prefix("--affinity=")?.parse().ok());
+            if let Some(n) = affinity {
+                unsafe { SetWindowDisplayAffinity(dialog, WINDOW_DISPLAY_AFFINITY(n))? };
+            }
+        }
         if std::env::args().any(|a| a == "--second") {
             let second = window(w!("Freefall Fixture 2"), 600)?;
             // SAFETY: our own windows.
