@@ -178,6 +178,8 @@ def parse_table(data: dict) -> ElementTable:
             v = _clean_text(e.get(k))
             if v:
                 el[k] = v
+        if e.get("value") == "":
+            el["value"] = ""  # an empty field, not one whose text cannot be read
         if e.get("enabled") is False:
             el["enabled"] = False
         if e.get("layer") in LAYERS:

@@ -228,6 +228,9 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
                 el.insert((*k).into(), Value::String(v));
             }
         }
+        if e.get("value").and_then(Value::as_str) == Some("") {
+            el.insert("value".into(), Value::String(String::new()));
+        }
         if e.get("enabled") == Some(&Value::Bool(false)) {
             el.insert("enabled".into(), Value::Bool(false));
         }
@@ -352,6 +355,21 @@ mod tests {
         .unwrap();
         assert_eq!(t.state_text(0), "");
         assert_eq!(t.state_text(1), "statictext = \"Saved\"");
+    }
+
+    #[test]
+    fn an_empty_field_is_not_an_unreadable_one() {
+        let t = parse_table(&obj(json!({
+            "table": "t1", "frame_seq": 3, "frame": [400, 300],
+            "elements": [
+                {"n": 1, "role": "field", "value": "", "x": 10, "y": 10, "w": 40, "h": 20},
+                {"n": 2, "role": "field", "title": "", "x": 10, "y": 40, "w": 40, "h": 20},
+            ],
+        })))
+        .unwrap();
+        assert_eq!(t.get(1).unwrap()["value"], "");
+        assert!(!t.get(2).unwrap().contains_key("value"));
+        assert_eq!(t.lines("pixels", 1), vec!["#1 field @30,20".to_string()]);
     }
 
     #[test]
