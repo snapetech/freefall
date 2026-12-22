@@ -446,6 +446,68 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));
 }
 
+/// A form with a drop-down list and an "Open" button, and Windows' own file
+/// dialogs: only the button that opens the file is called "Open".
+#[test]
+fn only_the_open_button_is_called_open() {
+    if !enabled() {
+        return;
+    }
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Application]::EnableVisualStyles(); \
+        $f = New-Object Windows.Forms.Form; \
+        $c = New-Object Windows.Forms.ComboBox; $c.AccessibleName = 'Size'; $f.Controls.Add($c); \
+        $b = New-Object Windows.Forms.Button; $b.Text = 'Open'; $b.Top = 60; $f.Controls.Add($b); \
+        $f.Add_Shown({ [Console]::Out.WriteLine('ready'); if ('DIALOG') { \
+            $d = New-Object Windows.Forms.DIALOG; $d.Filter = 'Text|*.txt'; [void]$d.ShowDialog($f) } }); \
+        [Windows.Forms.Application]::Run($f)";
+    win::init().unwrap();
+    for (dialog, opens) in [("", 0), ("OpenFileDialog", 1), ("SaveFileDialog", 0)] {
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &FORM.replace("DIALOG", dialog)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = lines(&mut child);
+        let pid = child.id();
+        let _form = Proc(child);
+        while out.recv_timeout(Duration::from_secs(120)).expect("the form is open") != "ready" {}
+        let target = TargetBinding {
+            pid,
+            start_time: win::probe::start_time(pid).unwrap(),
+        };
+        let mut b = win::backends(Some(target), true).unwrap();
+        let screen = b.capture.display_bounds(1).unwrap();
+        let size = [screen[2] as u32, screen[3] as u32];
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let tree = b.ax.tree(target, screen, size).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, size);
+            let title = |e: &AxElement| e.title.clone().unwrap_or_default();
+            // A dialog can be listed twice, under its form and by itself: count places.
+            let places = |wanted: &dyn Fn(&AxElement) -> bool| {
+                let at: std::collections::BTreeSet<_> =
+                    table.iter().filter(|e| wanted(e)).map(|e| (e.x, e.y)).collect();
+                at.len()
+            };
+            let open = places(&|e| e.role == "button" && title(e) == "Open");
+            let arrows = places(&|e| title(e).ends_with(": list"));
+            let wanted = if dialog.is_empty() { (1, 1) } else { (1 + opens, 3) };
+            if (open, arrows) == wanted {
+                let pressable = |e: &&AxElement| {
+                    let t = title(e);
+                    t.ends_with(": list") && (dialog.is_empty() || t != "Size: list")
+                };
+                let list = table.iter().rfind(pressable).unwrap();
+                b.ax.act(target, list, &AxAction::Press).unwrap();
+                break;
+            }
+            assert!(Instant::now() < end, "{dialog}: {table:#?}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
 /// A text set through UI Automation shows up in a drop-down and in a box with
 /// several lines, but their program is not told and goes on with the old one.
 #[test]

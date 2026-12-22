@@ -368,6 +368,7 @@ impl WinAx {
                     }
                 }
             }
+            uia::name_list_arrow(&mut out);
             Ok(out)
         }
     }
