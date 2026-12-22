@@ -2,14 +2,16 @@
 //! window list (EnumWindows, visible, not cloaked). The decisions are in
 //! [`crate::winlist`]; this only reads the raw values.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
@@ -203,12 +205,33 @@ pub fn windows() -> Vec<(isize, WindowInfo)> {
     winlist::window_infos(&raw_windows(), &start_time)
 }
 
-/// The real process probe for the frame guard.
-pub struct WinProbe;
+/// The real process probe for the frame guard. It retains process handles so
+/// an exit code is still available after the process ends.
+#[derive(Default)]
+pub struct WinProbe {
+    seen: RefCell<HashMap<u32, (u64, Process)>>,
+}
 
 impl ProcessProbe for WinProbe {
     fn start_time(&self, pid: u32) -> Option<u64> {
-        start_time(pid)
+        let started = start_time(pid)?;
+        let mut seen = self.seen.borrow_mut();
+        if seen.get(&pid).is_none_or(|(at, _)| *at != started)
+            && let Some(process) = open(pid)
+        {
+            seen.insert(pid, (started, process));
+        }
+        Some(started)
+    }
+    fn crashed(&self, target: TargetBinding) -> bool {
+        let seen = self.seen.borrow();
+        let Some((_, process)) = seen.get(&target.pid).filter(|(at, _)| *at == target.start_time) else {
+            return false;
+        };
+        let mut code = 0;
+        // SAFETY: a handle we own and a valid output pointer. A live process
+        // reports 259, which is not a crash code.
+        unsafe { GetExitCodeProcess(process.0, &mut code) }.is_ok() && winlist::is_crash(code)
     }
     /// The app of the foreground window (a Store app, not its frame host).
     fn frontmost(&self) -> Option<TargetBinding> {
@@ -243,6 +266,36 @@ mod tests {
         // the exited process must answer None anyway. (From public #75.)
         assert_eq!(start_time(pid), None);
         assert_eq!(start_time(0), None);
+    }
+
+    #[test]
+    fn how_a_process_ended_is_known_once_it_was_seen_running() {
+        use std::io::Write;
+        for (code, crashed) in [("0", false), ("1", false), ("-1073741819", true)] {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/D", "/Q"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let probe = WinProbe::default();
+            let pid = child.id();
+            let target = TargetBinding {
+                pid,
+                start_time: probe.start_time(pid).unwrap(),
+            };
+            assert!(!probe.crashed(target), "the process is still running");
+            writeln!(child.stdin.take().unwrap(), "exit {code}").unwrap();
+            child.wait().unwrap();
+            assert_eq!(probe.start_time(pid), None);
+            assert_eq!(probe.crashed(target), crashed, "exit {code}");
+            let other = TargetBinding {
+                start_time: target.start_time + 1,
+                ..target
+            };
+            assert!(!probe.crashed(other), "another process with the same pid");
+            assert!(!WinProbe::default().crashed(target), "never seen running");
+        }
     }
 
     #[test]

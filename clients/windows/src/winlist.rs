@@ -30,6 +30,12 @@ pub fn filetime(low: u32, high: u32) -> u64 {
     ((high as u64) << 32) | low as u64
 }
 
+/// Windows exit codes that indicate an unhandled exception or failed check.
+/// Closing a console window has its own status and is an ordinary close.
+pub fn is_crash(exit_code: u32) -> bool {
+    matches!(exit_code, 0x8000_0003 | 0xC000_0000..=0xEFFF_FFFF) && exit_code != 0xC000_013A
+}
+
 /// One top-level window as EnumWindows reports it, in z-order (topmost first).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawWindow {
@@ -1240,5 +1246,26 @@ mod layout_tests {
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
         let shorter = vec![m(1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    #[test]
+    fn a_crash_is_told_from_an_ordinary_end() {
+        for code in [
+            0xC000_0005,
+            0xC000_0409,
+            0xCFFF_FFFF,
+            0xE043_4352,
+            0xE06D_7363,
+            0x8000_0003,
+        ] {
+            assert!(super::is_crash(code), "{code:#x}");
+        }
+        // Normal exits, a closed console, a program's own -1, and sign-out.
+        for code in [0, 1, 0xC000_013A, u32::MAX, 0x4001_0004] {
+            assert!(!super::is_crash(code), "{code:#x}");
+        }
     }
 }

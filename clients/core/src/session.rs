@@ -166,6 +166,8 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// The last capture found no visible window of the shared app.
+    hidden: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -206,6 +208,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            hidden: false,
             monitor: None,
             last_ran: None,
             last_state: None,
@@ -354,6 +357,7 @@ impl<T: Transport> Client<T> {
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
+                self.hidden = why == privacy::Refusal::NoTargetWindow;
                 self.log.push(format!("no frame: {why:?}"));
                 return Ok(false);
             }
@@ -373,6 +377,7 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        self.hidden = false;
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -409,6 +414,22 @@ impl<T: Transport> Client<T> {
             self.send_table(target, seq, plan.region, size)?;
         }
         Ok(true)
+    }
+
+    /// Whether the bound app instance has ended or its pid was reused.
+    pub fn app_closed(&self) -> bool {
+        self.binding()
+            .is_some_and(|target| self.b.probe.start_time(target.pid) != Some(target.start_time))
+    }
+
+    /// Whether the bound app ended in a crash.
+    pub fn app_crashed(&self) -> bool {
+        self.binding().is_some_and(|target| self.b.probe.crashed(target))
+    }
+
+    /// The process is still running, but its last capture found no window.
+    pub fn app_hidden(&self) -> bool {
+        self.hidden && !self.app_closed()
     }
 
     /// Whether plain keyboard input would go to a different control than the
@@ -613,7 +634,10 @@ impl<T: Transport> Client<T> {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                        let tree = match self.b.ax.tree(target, m.region, m.frame) {
+                            Err(_) if self.app_closed() => Vec::new(),
+                            result => result?,
+                        };
                         if self.stopped_during_read()? {
                             return Ok(());
                         }

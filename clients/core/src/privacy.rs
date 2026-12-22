@@ -148,6 +148,11 @@ pub fn plan_capture(
 /// Answers whether a pid is still the same process.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;
+    /// The app instance ended in a crash. False while it runs, after a normal
+    /// close, and when the backend cannot tell how it ended.
+    fn crashed(&self, _process: TargetBinding) -> bool {
+        false
+    }
     /// The app instance whose window is in front. None when the backend
     /// cannot tell.
     fn frontmost(&self) -> Option<TargetBinding> {

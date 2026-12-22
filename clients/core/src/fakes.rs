@@ -20,6 +20,8 @@ pub struct FakeCapture {
     pub windows: Vec<WindowInfo>,
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
+    /// Every window is out of sight.
+    pub hide: Rc<Cell<bool>>,
     pub grabs: Rc<RefCell<u32>>,
 }
 
@@ -35,6 +37,7 @@ impl FakeCapture {
             },
             windows: Vec::new(),
             owner: None,
+            hide: Rc::default(),
             grabs: Rc::new(RefCell::new(0)),
         }
     }
@@ -59,6 +62,9 @@ impl Capture for FakeCapture {
         ])
     }
     fn windows(&self) -> Vec<WindowInfo> {
+        if self.hide.get() {
+            return Vec::new();
+        }
         self.windows.clone()
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
@@ -192,12 +198,16 @@ impl FakeInput {
 #[derive(Default, Clone)]
 pub struct FakeProbe {
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub crashed: Rc<Cell<bool>>,
     pub frontmost: Rc<RefCell<Option<TargetBinding>>>,
 }
 
 impl ProcessProbe for FakeProbe {
     fn start_time(&self, pid: u32) -> Option<u64> {
         self.alive.borrow().get(&pid).copied()
+    }
+    fn crashed(&self, _: TargetBinding) -> bool {
+        self.crashed.get()
     }
     fn frontmost(&self) -> Option<TargetBinding> {
         *self.frontmost.borrow()
@@ -206,6 +216,7 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub hide: Rc<Cell<bool>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub cut_short: Rc<Cell<bool>>,
@@ -217,6 +228,7 @@ pub struct FakeHandles {
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub acted_in: Rc<RefCell<Vec<i64>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub crashed: Rc<Cell<bool>>,
     pub focus: Rc<RefCell<Option<Focus>>>,
     pub focus_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub focused: Rc<RefCell<Option<Vec<i32>>>>,
@@ -241,6 +253,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
+        hide: capture.hide.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
         cut_short: ax.cut_short.clone(),
@@ -252,6 +265,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         fail_after: input.fail_after.clone(),
         acted_in: input.acted_in.clone(),
         alive: probe.alive.clone(),
+        crashed: probe.crashed.clone(),
         focus: ax.focus.clone(),
         focus_reads: ax.focus_reads.clone(),
         focused: ax.focused.clone(),
