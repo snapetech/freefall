@@ -32,6 +32,8 @@ pub struct Gate {
     ask: Ask,
     /// What is shared and how to stop, printed once the user said yes.
     sharing: Option<String>,
+    /// A separately scoped kind of data, when screen consent does not cover it.
+    data: Option<&'static str>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -46,6 +48,7 @@ impl Gate {
             yes,
             ask,
             sharing: None,
+            data: None,
         }
     }
 
@@ -53,6 +56,13 @@ impl Gate {
     /// the question.
     pub fn sharing(mut self, line: String) -> Self {
         self.sharing = Some(line);
+        self
+    }
+
+    /// Consent to window accessibility does not cover later screen capture.
+    pub fn window_accessibility(mut self) -> Self {
+        self.data = Some("your request and accessibility data from the selected window");
+        self.path = self.path.map(|path| path.with_file_name("window-consent.json"));
         self
     }
 
@@ -108,9 +118,16 @@ impl Gate {
             } else {
                 String::new()
             };
+            let data = self
+                .data
+                .unwrap_or("your screen, the text you type and the text of the app you use");
+            let before_consent = if self.data.is_some() {
+                "No accessibility data is sent before you accept."
+            } else {
+                "No screen is sent before you accept."
+            };
             let question = format!(
-                "Freefall sends your screen, the text you type and the text of the app you use to {whom}, \
-                 while this run lasts.{changed} No screen is sent before you accept. \
+                "Freefall sends {data} to {whom}, while this run lasts.{changed} {before_consent} \
                  Press Enter to accept, or type n and Enter to stop: "
             );
             let answer = (self.ask)(&question);
@@ -396,5 +413,22 @@ mod tests {
         assert!(g.will_ask(&[]));
         assert!(!Gate::new(None, true, Box::new(|_: &str| None)).will_ask(&[]));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn window_accessibility_consent_does_not_authorize_screen_capture() {
+        let d = dir("window");
+        let path = d.join(FILE);
+        let recipients = names(&["OpenAI"]);
+        let (window, asked) = gate(&path, false, &[Some("")]);
+        window.window_accessibility().check(&recipients, &mut |_| {}).unwrap();
+        assert!(asked.borrow()[0].contains("accessibility data from the selected window"));
+        let (window, asked) = gate(&path, false, &[]);
+        window.window_accessibility().check(&recipients, &mut |_| {}).unwrap();
+        assert!(asked.borrow().is_empty());
+        let (mut screen, asked) = gate(&path, false, &[None]);
+        assert!(screen.check(&recipients, &mut |_| {}).is_err());
+        assert!(asked.borrow()[0].contains("your screen"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

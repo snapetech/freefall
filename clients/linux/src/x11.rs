@@ -61,6 +61,12 @@ impl confirm::Windows for X11 {
         X11::title(self, id)
     }
 
+    fn process(&mut self, id: u32) -> Option<u32> {
+        self.prop32(id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
+            .first()
+            .copied()
+    }
+
     fn bring_back(&mut self, id: u32) -> bool {
         // A notification click may still be raising its window. Let that
         // settle before asking the window manager to restore the approved one.

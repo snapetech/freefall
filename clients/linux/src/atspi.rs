@@ -164,6 +164,7 @@ pub trait Source {
     fn pid(&mut self, bus: &str) -> Option<u32>;
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
+    fn parent(&mut self, obj: &ObjRef) -> Option<ObjRef>;
     /// Text interface contents, at most `max` characters.
     fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
     /// Application name (the root accessible's Name), for `--private`.
@@ -251,6 +252,81 @@ pub fn target_apps(
         }
     }
     Ok(out)
+}
+
+/// A particular top-level window in an AT-SPI application. The title is used
+/// only for discovery. The connection and object path pin the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowTarget {
+    pub owner: TargetBinding,
+    app: ObjRef,
+    root: ObjRef,
+}
+
+impl WindowTarget {
+    pub fn select(
+        src: &mut dyn Source,
+        owner: TargetBinding,
+        probe: &dyn ProcessProbe,
+        title: &str,
+    ) -> Result<Self, String> {
+        let mut found = None;
+        for app in target_apps(src, owner, probe)? {
+            for root in src.children(&app)? {
+                if root.bus != app.bus {
+                    continue;
+                }
+                let Ok(info) = src.info(&root) else { continue };
+                if window_bounds(&info).is_none() || info.name != title {
+                    continue;
+                }
+                let candidate = Self {
+                    owner,
+                    app: app.clone(),
+                    root,
+                };
+                if found.as_ref().is_some_and(|previous| previous != &candidate) {
+                    return Err(format!("more than one visible window has the title {title:?}"));
+                }
+                found = Some(candidate);
+            }
+        }
+        found.ok_or_else(|| format!("no visible accessibility window has the title {title:?}"))
+    }
+
+    pub fn bounds(&self, src: &mut dyn Source, probe: &dyn ProcessProbe) -> Result<[f64; 4], String> {
+        if src.pid(&self.app.bus) != Some(self.owner.pid)
+            || probe.start_time(self.owner.pid) != Some(self.owner.start_time)
+            || !src.apps()?.contains(&self.app)
+            || !src.children(&self.app)?.contains(&self.root)
+        {
+            return Err("stale_target: selected window is gone".into());
+        }
+        window_bounds(&src.info(&self.root)?).ok_or_else(|| "stale_target: selected window is unavailable".into())
+    }
+
+    pub fn check_element(&self, src: &mut dyn Source, probe: &dyn ProcessProbe, obj: &ObjRef) -> Result<(), String> {
+        self.bounds(src, probe)?;
+        let mut current = obj.clone();
+        for _ in 0..=MAX_DEPTH {
+            if current == self.root {
+                return Ok(());
+            }
+            let Some(parent) = src.parent(&current) else { break };
+            if parent == self.app || (parent.bus != current.bus && src.pid(&parent.bus) != Some(self.owner.pid)) {
+                break;
+            }
+            current = parent;
+        }
+        Err("stale_target: element is outside the selected window".into())
+    }
+}
+
+fn window_bounds(info: &NodeInfo) -> Option<[f64; 4]> {
+    // AT-SPI roles FRAME and WINDOW, plus top-level dialogs.
+    let window = matches!(info.role, 23 | 69) || is_dialog(info.role, &info.role_name);
+    let rect = info.extents?;
+    (window && has_state(&info.states, state::SHOWING) && rect[2] > 0 && rect[3] > 0).then(|| rect.map(f64::from))
 }
 
 struct Walk<'a> {
@@ -353,7 +429,35 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>, bool), String> {
     let apps = target_apps(src, target, probe)?;
-    let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
+    Ok(read_roots(src, target, probe, region, frame, &apps))
+}
+
+pub fn read_window(
+    src: &mut dyn Source,
+    window: &WindowTarget,
+    probe: &dyn ProcessProbe,
+    frame: [u32; 2],
+) -> Result<(Vec<AxNode>, Vec<Listed>, bool), String> {
+    let bounds = window.bounds(src, probe)?;
+    Ok(read_roots(
+        src,
+        window.owner,
+        probe,
+        bounds,
+        frame,
+        std::slice::from_ref(&window.root),
+    ))
+}
+
+fn read_roots(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+    region: [f64; 4],
+    frame: [u32; 2],
+    roots: &[ObjRef],
+) -> (Vec<AxNode>, Vec<Listed>, bool) {
+    let buses = roots.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
         src,
         target,
@@ -365,13 +469,11 @@ pub fn read_tree(
         cut: false,
         listed: Vec::new(),
     };
-    let mut roots = Vec::new();
-    for app in &apps {
-        if let Some(a) = w.node(app, 0) {
-            roots.push(to_ax(&a, target));
-        }
-    }
-    Ok((roots, w.listed, w.cut))
+    let nodes = roots
+        .iter()
+        .filter_map(|root| w.node(root, 0).map(|a| to_ax(&a, target)))
+        .collect();
+    (nodes, w.listed, w.cut)
 }
 
 /// The listed object an element of the table refers to (same role, title,
@@ -730,6 +832,11 @@ pub mod tests {
         }
         fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
             self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
+        }
+        fn parent(&mut self, o: &ObjRef) -> Option<ObjRef> {
+            self.nodes
+                .iter()
+                .find_map(|(key, (_, children, _))| children.contains(o).then(|| key.clone()))
         }
         fn text(&mut self, o: &ObjRef, _max: i32) -> Option<String> {
             self.text_reads.push(o.clone());

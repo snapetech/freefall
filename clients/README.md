@@ -50,9 +50,20 @@ the client connects. The client never shortens the target name.
 ```
 freefall-linux [--brain URL] [--text TEXT | --stay [SECONDS]] [--mode dry-run|background|guide|drive]
                [--private NAME|pid:N]
+               [--window-title TITLE]
                [--max-width N] [--remember-drive]
 freefall-linux --forget-grants
 ```
+
+Use `--private APP --window-title TITLE` to target one visible top-level
+window of an app, including an app with several windows in one process. The
+title must identify exactly one window. Freefall shares its accessibility
+controls with a blank frame, not the window's pixels; this consent is kept
+separately from screen consent. Use dry-run to check the controls and
+Background mode to act through them. Closing or hiding the selected window
+ends the run. In an X11 `--stay` session, safety confirmations appear only
+while that exact app window is focused and are refused if its process or title
+changes before the approved action. Wayland confirmations are refused.
 
 On Linux, if `--brain URL` selects an endpoint other than the default
 `ws://127.0.0.1:8765/v1/session`, the AppImage connects the client directly.
@@ -88,6 +99,7 @@ have `drive_allowed = true` in its own config unless this launch started it.
 |---|---|---|
 | Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
 | Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
+| `--private APP --window-title TITLE` | selected AT-SPI window only, with a synthetic blank frame; no screen pixels | same, without opening the ScreenCast portal |
 | Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; full-screen runs never touch AT-SPI | same |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |

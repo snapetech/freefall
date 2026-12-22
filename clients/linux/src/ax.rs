@@ -6,7 +6,7 @@ use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
-use crate::atspi::{self, Listed, PRESS_ACTIONS, Source};
+use crate::atspi::{self, Listed, PRESS_ACTIONS, Source, WindowTarget};
 
 pub struct AtspiAx<S: Source> {
     pub src: S,
@@ -15,6 +15,7 @@ pub struct AtspiAx<S: Source> {
     listed: Vec<Listed>,
     cut: bool,
     last_target: Option<TargetBinding>,
+    window: Option<WindowTarget>,
 }
 
 impl<S: Source> AtspiAx<S> {
@@ -25,13 +26,30 @@ impl<S: Source> AtspiAx<S> {
             listed: Vec::new(),
             cut: false,
             last_target: None,
+            window: None,
+        }
+    }
+
+    pub fn for_window(src: S, probe: Box<dyn ProcessProbe>, window: WindowTarget) -> Self {
+        Self {
+            window: Some(window),
+            ..Self::new(src, probe)
         }
     }
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed, cut) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
+        self.last_target = None;
+        self.listed.clear();
+        self.cut = false;
+        let (roots, listed, cut) = match &self.window {
+            Some(window) if window.owner == target => {
+                atspi::read_window(&mut self.src, window, self.probe.as_ref(), frame)
+            }
+            Some(_) => Err("stale_target".into()),
+            None => atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame),
+        }?;
         self.listed = listed;
         self.cut = cut;
         self.last_target = Some(target);
@@ -57,6 +75,9 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         .ok_or("stale_target")?
         .obj
         .clone();
+        if let Some(window) = &self.window {
+            window.check_element(&mut self.src, self.probe.as_ref(), &found)?;
+        }
         match action {
             AxAction::Press => self.src.do_action(&found, &PRESS_ACTIONS).map(|_| "ax-press"),
             AxAction::Focus => self.src.grab_focus(&found).map(|_| "ax-focus"),
@@ -69,8 +90,96 @@ impl<S: Source> Accessibility for AtspiAx<S> {
 mod tests {
     use super::*;
     use crate::atspi::tests::{Alive, FakeBus, obj};
+    use freefall_client_core::backend::Capture;
+    use freefall_client_core::privacy::CapturePlan;
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn window_scope_excludes_a_same_process_sibling_and_expires_on_close() {
+        let owner = TargetBinding { pid: 10, start_time: 7 };
+        let probe = || Box::new(Alive(HashMap::from([(10, 7)])));
+        let mut bus = FakeBus::fixture();
+        let app = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        let first = obj(":1.5", "/w");
+        let sibling = obj(":1.5", "/sibling");
+        let sibling_button = obj(":1.5", "/sibling-button");
+        let title = "Freefall Fixture";
+        let window = WindowTarget::select(&mut bus, owner, &*probe(), title).unwrap();
+        bus.nodes.get_mut(&app).unwrap().1.push(sibling.clone());
+        bus.add(
+            sibling.clone(),
+            "frame",
+            23,
+            title,
+            [100, 100, 400, 300],
+            vec![sibling_button.clone()],
+            None,
+        );
+        bus.add(
+            sibling_button.clone(),
+            "push button",
+            43,
+            "Sibling",
+            [110, 110, 80, 30],
+            vec![],
+            None,
+        );
+        assert!(
+            WindowTarget::select(&mut bus, owner, &*probe(), title)
+                .unwrap_err()
+                .contains("more than one")
+        );
+
+        let mut ax = AtspiAx::for_window(bus, probe(), window.clone());
+        ax.src.info_reads.clear();
+        let region = [0.0, 0.0, 320.0, 240.0];
+        let size = [320, 240];
+        let (table, _) = element_table(&ax.tree(owner, region, size).unwrap(), owner, size);
+        assert!(!ax.src.info_reads.contains(&sibling_button));
+        assert!(!table.iter().any(|e| e.title.as_deref() == Some("Sibling")));
+        let plan = CapturePlan {
+            region: [0.0, 0.0, 320.0, 240.0],
+            keep: Some(vec![[0.0, 0.0, 320.0, 240.0]]),
+            windows: Some(1),
+        };
+        let mut capture = crate::window::WindowCapture::new(FakeBus::fixture(), probe(), window.clone()).unwrap();
+        let frame = capture.grab(1, &plan).unwrap();
+        assert_eq!((frame.width, frame.height, frame.owner), (320, 240, Some(owner)));
+        let go = table.iter().find(|e| e.title.as_deref() == Some("Go")).unwrap();
+        let sibling_control = freefall_client_core::protocol::AxElement {
+            title: Some("Sibling".into()),
+            ..go.clone()
+        };
+        assert!(ax.act(owner, &sibling_control, &AxAction::Press).is_err());
+        assert_eq!(ax.act(owner, go, &AxAction::Press), Ok("ax-press"));
+        assert_eq!(ax.src.acted, vec![("press".into(), obj(":1.5", "/go"))]);
+
+        let go_object = obj(":1.5", "/go");
+        ax.src
+            .nodes
+            .get_mut(&first)
+            .unwrap()
+            .1
+            .retain(|child| child != &go_object);
+        ax.src.nodes.get_mut(&sibling).unwrap().1.push(go_object);
+        assert!(
+            ax.act(owner, go, &AxAction::Press)
+                .unwrap_err()
+                .contains("outside the selected window")
+        );
+
+        ax.src.nodes.get_mut(&app).unwrap().1.retain(|child| child != &first);
+        assert!(
+            ax.act(owner, go, &AxAction::Press)
+                .unwrap_err()
+                .contains("stale_target")
+        );
+        assert!(ax.tree(owner, region, size).unwrap_err().contains("stale_target"));
+        assert_eq!(ax.src.acted.len(), 1);
+        let mut capture = crate::window::WindowCapture::new(ax.src, probe(), window).unwrap();
+        assert!(capture.grab(1, &plan).unwrap_err().contains("stale_target"));
+    }
 
     #[test]
     fn acts_on_the_listed_object_and_refuses_stale_ones() {

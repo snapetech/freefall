@@ -18,6 +18,10 @@ pub trait Windows {
     /// The window that has the keyboard now, or None if it is unclear.
     fn front(&mut self) -> Option<u32>;
     fn title(&mut self, id: u32) -> String;
+    /// The process reported by the window manager, when available.
+    fn process(&mut self, _id: u32) -> Option<u32> {
+        None
+    }
     /// Restore `id` and report whether it has the keyboard afterward.
     fn bring_back(&mut self, id: u32) -> bool;
 }
@@ -48,6 +52,7 @@ pub struct Notifications {
     open: Vec<Open>,
     permits: HashMap<String, Permit>,
     unbound_request: bool,
+    expected: Option<(u32, String)>,
 }
 
 impl Notifications {
@@ -62,6 +67,26 @@ impl Notifications {
             open: Vec::new(),
             permits: HashMap::new(),
             unbound_request: false,
+            expected: None,
+        }
+    }
+
+    /// Require each approval to name and return to this exact X11 app window.
+    pub fn for_target(windows: Box<dyn Windows>, pid: u32, title: &str) -> Self {
+        Self::with_program_target("notify-send", windows, pid, title)
+    }
+
+    fn with_program_target(program: &str, windows: Box<dyn Windows>, pid: u32, title: &str) -> Self {
+        let mut confirmer = Self::new(windows);
+        confirmer.program = program.into();
+        confirmer.expected = Some((pid, title.to_string()));
+        confirmer
+    }
+
+    fn is_expected(&mut self, id: u32) -> bool {
+        match self.expected.as_ref() {
+            Some((pid, title)) => self.windows.process(id) == Some(*pid) && self.windows.title(id) == *title,
+            None => true,
         }
     }
 
@@ -105,6 +130,10 @@ impl Confirmer for Notifications {
             self.permits.insert(cmd_id, Permit::Denied);
             return Err("cannot ask: no window has the keyboard, so an answer would not say where it goes".into());
         };
+        if !self.is_expected(window) {
+            self.permits.insert(cmd_id, Permit::Denied);
+            return Err("cannot ask: the selected accessibility window is not in front".into());
+        }
         let title: String = self.windows.title(window).chars().take(80).collect();
         let child = match Command::new(&self.program)
             .args(["--app-name=Freefall", "--urgency=critical", "--wait"])
@@ -193,7 +222,7 @@ impl Confirmer for Notifications {
                 if Instant::now() >= until {
                     return Err(CONFIRM_DENIED.into());
                 }
-                if self.windows.front() != Some(window) {
+                if self.windows.front() != Some(window) || !self.is_expected(window) {
                     return Err(WINDOW_CHANGED.into());
                 }
                 Ok(())
@@ -236,6 +265,10 @@ mod tests {
         back: bool,
         front_calls: usize,
         after: u32,
+        pid: u32,
+        title: &'static str,
+        after_pid: Option<u32>,
+        after_title: Option<&'static str>,
     }
 
     impl Windows for Fixed {
@@ -245,7 +278,18 @@ mod tests {
             Some(current)
         }
         fn title(&mut self, _: u32) -> String {
-            "Notes".into()
+            if self.front_calls >= 2 {
+                self.after_title.unwrap_or(self.title).into()
+            } else {
+                self.title.into()
+            }
+        }
+        fn process(&mut self, _: u32) -> Option<u32> {
+            if self.front_calls >= 2 {
+                self.after_pid.or(Some(self.pid))
+            } else {
+                Some(self.pid)
+            }
         }
         fn bring_back(&mut self, _: u32) -> bool {
             self.back
@@ -256,6 +300,10 @@ mod tests {
         back: true,
         front_calls: 0,
         after: 7,
+        pid: 42,
+        title: "Notes",
+        after_pid: None,
+        after_title: None,
     };
 
     fn request(cmd_id: Option<&str>, countdown_s: f64) -> ConfirmRequest {
@@ -300,6 +348,7 @@ mod tests {
             back: true,
             front_calls: 0,
             after: 9,
+            ..SAME
         };
         assert_eq!(
             run("moved", "echo allow", 10.0, moved),
@@ -322,6 +371,46 @@ mod tests {
             Err(CONFIRM_DENIED.into()),
             "the approval cannot be replayed"
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn target_approval_requires_the_selected_process_and_title() {
+        let _one = one_at_a_time();
+        let path = std::env::temp_dir().join(format!("freefall-confirm-target-{}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\necho allow\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrong_pid = Fixed { pid: 43, ..SAME };
+        let mut n = Notifications::with_program_target(path.to_str().unwrap(), Box::new(wrong_pid), 42, "Notes");
+        assert!(n.ask(&request(Some("c_1"), 10.0)).is_err());
+        assert_eq!(n.ready("c_1"), Err(CONFIRM_DENIED.into()));
+
+        let wrong_title = Fixed {
+            title: "Browser",
+            ..SAME
+        };
+        let mut n = Notifications::with_program_target(path.to_str().unwrap(), Box::new(wrong_title), 42, "Notes");
+        assert!(n.ask(&request(Some("c_2"), 10.0)).is_err());
+        assert_eq!(n.ready("c_2"), Err(CONFIRM_DENIED.into()));
+
+        let changed = Fixed {
+            after_title: Some("Other"),
+            ..SAME
+        };
+        let mut n = Notifications::with_program_target(path.to_str().unwrap(), Box::new(changed), 42, "Notes");
+        n.ask(&request(Some("c_3"), 10.0)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let answers = loop {
+            let answers = n.answers();
+            if !answers.is_empty() || Instant::now() >= deadline {
+                break answers;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(answers, vec![("k_1".into(), true)]);
+        assert_eq!(n.ready("c_3"), Err(WINDOW_CHANGED.into()));
+
         let _ = std::fs::remove_file(path);
     }
 

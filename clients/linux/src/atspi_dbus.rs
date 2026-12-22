@@ -30,6 +30,7 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
 }
 
+#[derive(Clone)]
 pub struct DbusSource {
     conn: Connection,
 }
@@ -155,6 +156,14 @@ impl Source for DbusSource {
                 path: path.as_str().to_string(),
             })
             .collect())
+    }
+
+    fn parent(&mut self, o: &ObjRef) -> Option<ObjRef> {
+        let (bus, path): (String, OwnedObjectPath) = self.prop(&o.bus, &o.path, ACCESSIBLE, "Parent").ok()?;
+        Some(ObjRef {
+            bus,
+            path: path.as_str().to_string(),
+        })
     }
 
     fn text(&mut self, o: &ObjRef, max: i32) -> Option<String> {
