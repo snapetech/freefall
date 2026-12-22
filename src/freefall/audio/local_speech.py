@@ -23,11 +23,10 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
-
-import httpx
+from typing import Callable, Iterable, Protocol
 
 from .utterance import heard_speech
 from .vad import rms_dbfs
@@ -36,6 +35,11 @@ RATE = 16_000
 THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
 WHISPER_S = 30  # onnx-asr gives Whisper the first 30 s of a recording and drops the rest without an error
+
+
+class _DownloadClient(Protocol):
+    def stream(self, method: str, url: str) -> AbstractContextManager: ...
+    def close(self) -> None: ...
 
 
 if sys.platform == "win32":
@@ -251,10 +255,12 @@ def install(
     progress: Callable[[float], None] = lambda _: None,
     *,
     copies: Iterable[Path] | None = None,
-    http: httpx.Client | None = None,
+    http: _DownloadClient | None = None,
 ) -> Path:
     """Copy or download the model. A file appears under its name only after
     its hash matched, so a stopped download never looks installed."""
+    import httpx
+
     model = MODELS[spec]
     folder = model_dir(spec)
     try:
