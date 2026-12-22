@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import weakref
 from collections import deque
 
 from ..types import Frame
@@ -127,7 +128,7 @@ class FrameRing:
         late frame captured before the input is not taken in that gap. A client
         that sends no metadata at all only costs that wait."""
         loop = asyncio.get_running_loop()
-        seen: dict[int, float] = {}
+        seen: dict[int, tuple[weakref.ref[Frame], float]] = {}
         timers: dict[int, asyncio.TimerHandle] = {}
 
         def wake(key: int) -> None:
@@ -140,13 +141,23 @@ class FrameRing:
             if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
                 return True
             now = loop.time()
-            end = seen.setdefault(id(f), now) + META_GRACE_S
+            key = id(f)
+            prev = seen.get(key)
+            if prev is None or prev[0]() is not f:
+                seen[key] = (weakref.ref(f), now)
+                start = now
+                old = timers.pop(key, None)
+                if old is not None:
+                    old.cancel()
+            else:
+                start = prev[1]
+            end = start + META_GRACE_S
             if now >= end:
                 return True
             # wait_for wakes on a push only: wake it again when the grace ends,
             # or a client that sends no metadata waits out the whole timeout.
-            if id(f) not in timers:
-                timers[id(f)] = loop.call_at(end, wake, id(f))
+            if key not in timers:
+                timers[key] = loop.call_at(end, wake, key)
             return False
 
         try:

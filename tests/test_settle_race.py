@@ -249,6 +249,33 @@ def test_ring_metadata_without_captured_or_no_metadata_keeps_the_ack_rule():
     asyncio.run(go())
 
 
+def test_ring_reused_frame_id_gets_a_fresh_metadata_grace(monkeypatch):
+    """When an evicted frame's id() is reused by a newer frame, the newer frame
+    must still get its own META_GRACE_S wait instead of inheriting the old
+    frame's expired deadline."""
+    import freefall.capture.ring as ring_mod
+
+    monkeypatch.setattr(ring_mod, "id", lambda _obj: 42, raising=False)
+
+    async def go():
+        ring = FrameRing(1)
+        first = ring.push(Frame(b"", 1, 1, 10.5, changed=True))
+        waiter = asyncio.create_task(ring.wait_change_after(10.0, 0.2, client_t=1.5))
+        # Let first's grace window start, then evict it right before expiry and
+        # push a distinct frame whose id() collides with first.
+        await asyncio.sleep(META_GRACE_S - 0.015)
+        second = ring.push(Frame(b"", 1, 1, 10.5, changed=True))
+        assert second is not first
+        # Deliver second's pre-input metadata 25 ms after second arrived
+        # (inside second's own grace window, but after first's would expire).
+        await asyncio.sleep(0.025)
+        second.meta.update(captured=1.4, meta_received=True)
+        ring.notify()
+        assert await waiter is None
+
+    asyncio.run(go())
+
+
 def click_then_failed_type_brain(captured, failed_at):
     """#263: `click; type; done`, where the click succeeds (posted at 1.5 on
     the client clock) and the type is posted and then fails, its ack carrying
