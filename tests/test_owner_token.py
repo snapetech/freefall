@@ -13,8 +13,17 @@ from websockets.exceptions import ConnectionClosed
 from test_server import client, send
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
+from freefall import cli, server as server_mod
 from freefall.config import Config
-from freefall.server import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, OWNER_TOKEN_ENV, Hub, owner_proof, take_owner_token
+from freefall.server import (
+    OWNER_APP_ROLE,
+    OWNER_BRAIN_ROLE,
+    OWNER_TOKEN_ENV,
+    Hub,
+    owner_proof,
+    read_owner_token_stdin,
+    take_owner_token,
+)
 from freefall.server.session import LiveStartError, Session
 
 STRANGERS = [
@@ -217,3 +226,68 @@ def test_without_an_owner_token_no_client_is_the_owner():
     for fields in [owner_fields(), {"owner_token": APP_OWNER_TOKEN}, {}]:
         assert not hub.is_owner(fields)
     assert not hub.owner_only
+
+
+def test_read_owner_token_stdin_validates_and_clears_env(monkeypatch):
+    from io import BytesIO
+
+    monkeypatch.setenv(OWNER_TOKEN_ENV, "leftover-" + "0" * 32)
+    token = read_owner_token_stdin(BytesIO((APP_OWNER_TOKEN + "\r\n").encode("ascii")))
+    assert token == APP_OWNER_TOKEN
+    assert OWNER_TOKEN_ENV not in __import__("os").environ
+
+    for bad in (b"", b"\n", b"short\n", b" " + APP_OWNER_TOKEN.encode() + b"\n", b"\xff" * 40 + b"\n"):
+        with pytest.raises(ValueError, match="owner token on stdin"):
+            read_owner_token_stdin(BytesIO(bad))
+
+
+def test_cmd_serve_reads_owner_token_from_stdin_before_exit_watcher(monkeypatch, tmp_path):
+    from io import BytesIO
+
+    seen = {}
+
+    async def fake_serve(host, port, cfg, *, on_listening=None, owner_token=None):
+        seen["owner_token"] = owner_token
+        seen["rest"] = sys.stdin.buffer.read()
+        if on_listening is not None:
+            on_listening()
+
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server_mod, "serve", fake_serve)
+    monkeypatch.setattr(sys, "stdin", type("S", (), {"buffer": BytesIO((APP_OWNER_TOKEN + "\n").encode("ascii"))})())
+    args = cli.build_parser().parse_args(["serve", "--owner-token-stdin"])
+    cli.cmd_serve(args)
+    assert seen["owner_token"] == APP_OWNER_TOKEN
+    assert seen["rest"] == b""
+
+    monkeypatch.setattr(sys, "stdin", type("S", (), {"buffer": BytesIO(b"short\n")})())
+    assert cli.cmd_serve(args) == 2
+
+
+def test_serve_clears_owner_token_env_even_when_passed_explicitly(monkeypatch):
+    import os
+    from contextlib import asynccontextmanager
+
+    async def run():
+        @asynccontextmanager
+        async def fake_listen(*_args, **_kwargs):
+            yield
+
+        @asynccontextmanager
+        async def fake_control(*_args, **_kwargs):
+            yield
+
+        async def fake_start_control(_hub, _path):
+            return fake_control()
+
+        monkeypatch.setenv(OWNER_TOKEN_ENV, "leftover-" + "0" * 32)
+        monkeypatch.setattr(server_mod, "listen", fake_listen)
+        monkeypatch.setattr(server_mod, "_start_windows_control", fake_start_control)
+        monkeypatch.setattr(server_mod.asyncio, "start_unix_server", fake_start_control, raising=False)
+        task = asyncio.create_task(server_mod.serve("127.0.0.1", 0, Config(), owner_token=APP_OWNER_TOKEN))
+        await asyncio.sleep(0.02)
+        assert OWNER_TOKEN_ENV not in os.environ
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())

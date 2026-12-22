@@ -110,9 +110,9 @@ fn run_instant_check(mut cmd: Command, text: &str, wait: Duration, stop: &mut dy
     sent && status.is_some_and(|s| s.success()) && out == b"instant"
 }
 
-/// The brain command `freefall-brain.cmd` runs, on `addr`.
-/// `token`: the owner token the brain proves to this client.
-pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
+/// The brain command `freefall-brain.cmd` runs, on `addr`. Its owner token is
+/// sent on stdin (`--owner-token-stdin`), never in arguments or its environment.
+pub fn command(python: &Path, addr: SocketAddr) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain.cmd).
@@ -125,12 +125,12 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // user named one (config file, FREEFALL_DECIDER / _STT): a key
         // in the environment alone never sends anything to its company.
         .arg("--only-named-hosted")
+        // A brain given an owner token serves only the app holding it.
+        .arg("--owner-token-stdin")
         // The brain exits when its stdin closes: when this client exits,
         // even if it crashes, so no brain outlives the run.
         .env("FREEFALL_EXIT_WITH_APP", "1")
-        // A brain given an owner token serves only the app holding it.
-        // The brain reads it once and removes it from its environment.
-        .env(owner::TOKEN_ENV, token);
+        .env_remove(owner::TOKEN_ENV);
     cmd
 }
 
@@ -151,7 +151,18 @@ pub struct StartedBrain {
 impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+        Self::start_with_token(cmd, addr, wait, None)
+    }
+
+    /// Start `cmd`, write the optional token line while keeping stdin open for
+    /// `FREEFALL_EXIT_WITH_APP`, and wait for the brain to listen at `addr`.
+    pub fn start_with_token(
+        mut cmd: Command,
+        addr: SocketAddr,
+        wait: Duration,
+        token: Option<&str>,
+    ) -> Result<Self, String> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -170,6 +181,13 @@ impl StartedBrain {
         }
         if let Some(err) = child.stderr.take() {
             readers.push(read_lines(err, output.clone()));
+        }
+        if let Some(token) = token
+            && let Some(stdin) = child.stdin.as_mut()
+        {
+            let _ = stdin.write_all(token.as_bytes());
+            let _ = stdin.write_all(b"\n");
+            let _ = stdin.flush();
         }
         let mut brain = StartedBrain { child, output, readers };
         let start = Instant::now();
@@ -364,7 +382,7 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
             }
             eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            let started = StartedBrain::start_with_token(command(&python, addr), addr, wait, Some(&token))?;
             Ok(Ensured {
                 started: Some(started),
                 url: owner::url(addr),
@@ -483,7 +501,7 @@ mod tests {
     #[test]
     fn the_command_is_freefall_brain_cmd_on_the_clients_port() {
         let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
-        let cmd = command(Path::new("python.exe"), addr, &"a".repeat(64));
+        let cmd = command(Path::new("python.exe"), addr);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(
             args,
@@ -497,13 +515,13 @@ mod tests {
                 "127.0.0.1",
                 "--port",
                 "8799",
-                "--only-named-hosted"
+                "--only-named-hosted",
+                "--owner-token-stdin"
             ]
         );
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
-        let token = "a".repeat(64);
-        assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), Some(token.as_ref()))));
+        assert!(envs.contains(&(owner::TOKEN_ENV.as_ref(), None)));
     }
 
     #[test]
@@ -655,6 +673,26 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
         cmd
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_stays_open_after_the_token_line() {
+        // FREEFALL_EXIT_WITH_APP makes the brain exit at EOF; the pipe must
+        // stay open after the token until this client run ends.
+        let addr = free_addr();
+        let script = format!(
+            "exec python3 -c 'import socket, sys; print(\"note: token\", sys.stdin.readline().strip(), flush=True); \
+             s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); \
+             s.bind((\"127.0.0.1\", {})); s.listen(); sys.stdin.read()'",
+            addr.port()
+        );
+        let token = "a".repeat(64);
+        let mut brain =
+            StartedBrain::start_with_token(sh(&script), addr, Duration::from_secs(20), Some(&token)).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(brain.exited(), None, "stdin closed while the run was on");
+        assert_eq!(brain.notes(), [format!("note: token {token}")]);
     }
 
     #[cfg(unix)]

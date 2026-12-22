@@ -1772,6 +1772,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="use a hosted safety checker or speech-to-text only when you named it (config file, "
         "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
     )
+    serve.add_argument(
+        "--owner-token-stdin",
+        action="store_true",
+        help="read a one-line owner token from stdin at startup instead of FREEFALL_OWNER_TOKEN",
+    )
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -2069,7 +2074,15 @@ def _host_is_loopback(host: str) -> bool:
 
 
 def cmd_serve(args):
-    from .server import serve
+    from .server import read_owner_token_stdin, serve
+
+    owner_token = None
+    if getattr(args, "owner_token_stdin", False):
+        try:
+            owner_token = read_owner_token_stdin()
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     if not _host_is_loopback(args.host) and not getattr(args, "allow_remote", False):
         print(
@@ -2127,7 +2140,7 @@ def cmd_serve(args):
         )
 
     try:
-        asyncio.run(serve(args.host, args.port, cfg, on_listening=announce_listening))
+        asyncio.run(serve(args.host, args.port, cfg, on_listening=announce_listening, owner_token=owner_token))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):

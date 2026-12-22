@@ -160,8 +160,9 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   belong only in the URL. Passing just `--port` leaves the brain on IPv4.
 
 - **The brain proves it is ours.** A brain the client or the Start menu entry
-  starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
-  entry makes it with the bundled Python). Every client run sends a fresh
+  starts gets a fresh 32-byte owner token. The client writes it to the brain's
+  stdin (`serve --owner-token-stdin`); the entry makes it with the bundled
+  Python and still passes it in `FREEFALL_OWNER_TOKEN`. Every client run sends a fresh
   nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
   `session.create` and needs HMAC-SHA256(token, "freefall owner brain\n" +
   nonce) back in `session.created`: the Mac app's handshake. Until then the

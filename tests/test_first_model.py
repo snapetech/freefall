@@ -139,7 +139,7 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty
     monkeypatch.setattr(cli, "load_config", lambda path, overrides: load_config(empty_config, overrides))
     seen = []
 
-    async def fake_serve(host, port, cfg, *, on_listening=None):
+    async def fake_serve(host, port, cfg, *, on_listening=None, owner_token=None):
         seen.append(cfg.provider)
         if on_listening is not None:
             on_listening()

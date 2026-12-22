@@ -44,9 +44,9 @@ def socket_path(port):
     return directory / f"control-{port}.sock"
 
 
-# The app that starts this brain puts a fresh random token here (public
-# #958). Read once and removed from the environment, so programs the brain
-# starts never inherit it; never logged, never written anywhere.
+# Legacy fallback for launchers that cannot pipe stdin (public #958). Python
+# removes this from os.environ so child processes do not inherit it, though the
+# OS retains the initial environment block; prefer --owner-token-stdin.
 OWNER_TOKEN_ENV = "FREEFALL_OWNER_TOKEN"
 
 # The token itself never crosses the socket. The app sends a fresh nonce and
@@ -57,9 +57,28 @@ OWNER_APP_ROLE = b"freefall owner app\n"
 OWNER_BRAIN_ROLE = b"freefall owner brain\n"
 
 
+def _valid_owner_token(token: str) -> str | None:
+    return token if token and len(token) >= 32 and token.isascii() and token.strip() == token else None
+
+
 def take_owner_token() -> str | None:
     token = os.environ.pop(OWNER_TOKEN_ENV, None)
-    return token if token and len(token) >= 32 else None
+    return _valid_owner_token(token) if token is not None else None
+
+
+def read_owner_token_stdin(stdin=None) -> str:
+    """Read one owner-token line before the stdin EOF watcher starts."""
+    os.environ.pop(OWNER_TOKEN_ENV, None)
+    stream = stdin if stdin is not None else sys.stdin.buffer
+    raw = stream.readline(4096)
+    try:
+        line = raw.decode("ascii").rstrip("\r\n")
+    except UnicodeDecodeError:
+        raise ValueError("owner token on stdin must be ASCII") from None
+    token = _valid_owner_token(line)
+    if token is None:
+        raise ValueError("missing or invalid owner token on stdin")
+    return token
 
 
 def owner_proof(token: str, role: bytes, nonce: str) -> str:
@@ -285,8 +304,9 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg, *, on_listening=None):
-    hub = Hub(cfg, owner_token=take_owner_token())
+async def serve(host, port, cfg, *, on_listening=None, owner_token: str | None = None):
+    env_token = take_owner_token()
+    hub = Hub(cfg, owner_token=owner_token if owner_token is not None else env_token)
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":

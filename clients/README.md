@@ -182,8 +182,9 @@ portal does not identify its owner. If no stop shortcut is available in
 dry-run or guide mode, press Ctrl+C in the terminal to exit.
 
 Owner proof: a launcher that starts the brain (AppRun, `freefall.cmd`, the
-Windows client's own start) gives it a fresh 32-byte token in
-`FREEFALL_OWNER_TOKEN`, and the client the same token with
+Windows client's own start) gives it a fresh 32-byte token. The Windows
+client writes it to the brain's stdin (`serve --owner-token-stdin`); AppRun and
+`freefall.cmd` pass it in `FREEFALL_OWNER_TOKEN`, and the client the same token with
 `FREEFALL_OWNER_BRAIN` naming that brain's URL. The client proves the token
 with HMAC-SHA256 over a fresh nonce in `session.create` and stops with "brain
 not verified" before any frame unless the brain proves it back in
