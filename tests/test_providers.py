@@ -512,3 +512,12 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+@pytest.mark.parametrize("error", [None, "a string", ["list"], 7])
+def test_anthropic_reports_an_error_event_without_an_object(mock, monkeypatch, error):
+    mock(lambda _: sse([{"type": "error", "error": error}, {"type": "message_stop"}]))
+    provider = get_provider("anthropic:test-model", cfg_with(monkeypatch, ANTHROPIC_API_KEY="fake-test-key"))
+    with pytest.raises(ProviderError, match="Anthropic error: unknown"):
+        collect(provider, images=())
+    assert provider.timing.done_at is None

@@ -121,7 +121,9 @@ class AnthropicProvider:
                     if not saw_text:
                         raise ProviderError("Anthropic response cut off at the token limit (max_tokens)")
             elif kind == "error":
-                raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
+                error = ev.get("error")
+                detail = error.get("type") if isinstance(error, dict) else None
+                raise ProviderError(f"Anthropic error: {detail or 'unknown'}")
             elif kind == "message_stop":
                 self.empty_reply_note = note
                 self.timing.mark_done()
