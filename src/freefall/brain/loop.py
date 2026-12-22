@@ -454,6 +454,7 @@ class Brain:
         pointer=None,
         elements=None,
         app_notes=None,
+        instructions=None,
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
@@ -485,6 +486,9 @@ class Brain:
         self._target_pending = False
         # The user's per-app notes (app_notes.AppNotes); None = none sent.
         self.app_notes = app_notes
+        # The user's standing instructions for every task
+        # (instructions.Instructions); None = none sent.
+        self.instructions = instructions
         # Pointer lane for `point "..."` lines; None = not available here.
         self.pointer = pointer
         # Accessibility element tables from the client (elements.ElementStore);
@@ -1937,6 +1941,7 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            user_instructions=self.instructions.lines if self.instructions else None,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(

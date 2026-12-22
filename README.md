@@ -236,6 +236,8 @@ freefall notes                                                         # list th
 freefall notes remove Mail                                             # or: freefall notes clear
 ```
 
+User-level instructions are standing preferences the model follows in every task, for example "My default browser is not Safari. Use Safari only when I say so." Write them in `~/.freefall/instructions.md` (or `instructions.md` inside your `data_dir`), one rule per line, plain text or simple Markdown. They are added to the planner's system prompt on every task, capped at 40 lines and 2,000 characters, and never turn confirmations off or override the safety rules. Set `instructions = false` in the config to never send them.
+
 ## Search local CLI tasks
 
 `freefall history "release" --status done --limit 5` finds the five newest matching
