@@ -423,19 +423,13 @@ class ProviderGrounder:
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
         # Only a single click identifies the target. A scroll anchor can be
         # the centre of the screen even when the target is nowhere in sight.
-        lines = [line for line in text.splitlines() if line.strip()]
-        if not lines:
+        # Only a single click identifies the target. A scroll anchor can be
+        # the centre of the screen even when the target is nowhere in sight.
+        lines = text.strip().splitlines()
+        if len(lines) != 1:
             return None
         width, height = (GRID + 1, GRID + 1) if grid else (frame.width, frame.height)
-        parsed = [parse_line(line, width=width, height=height) for line in lines]
-        if any(not isinstance(cmd, Command) for cmd in parsed):
-            return None
-        clicks = [cmd for cmd in parsed if cmd.verb == "click"]
-        if len(clicks) != 1 or any(cmd.verb not in {"click", "say"} for cmd in parsed):
-            return None
-        if any("not found" in str(cmd.args.get("text", "")).casefold() for cmd in parsed if cmd.verb == "say"):
-            return None
-        cmd = clicks[0]
+        cmd = parse_line(lines[0], width=width, height=height)
         if not isinstance(cmd, Command) or cmd.verb != "click":
             return None
         if cmd.args["button"] != "left" or cmd.args["count"] != 1:

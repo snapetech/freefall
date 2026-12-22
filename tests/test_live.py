@@ -1017,13 +1017,8 @@ def test_grounder_follows_the_provider_coordinate_space():
     assert asyncio.run(grounder(px).locate("Search", frame)) == (500, 500)
     assert "1000x800" in px.prompt
 
-    # Benign narration may precede the one primary click. Other actions do not
-    # identify a target, and "not found" cannot be followed by a guessed click.
-    reply = 'say "Here is Search"\nclick 250 200'
-    assert asyncio.run(grounder(Stub("pixels", reply)).locate("Search", frame)) == (250, 200)
-    assert asyncio.run(grounder(Stub("norm1000", reply)).locate("Search", frame)) == (250, 160)
-
-    # A document scroll is anchored at the screen center, not on Search.
+    # Only one primary click identifies a target. A scroll anchor may be the
+    # screen center, and narration or another action makes the point ambiguous.
     for reply in (
         "scroll 500 400 0 100",
         "scroll 500 400 0 100\nclick 20 30",
@@ -1033,6 +1028,8 @@ def test_grounder_follows_the_provider_coordinate_space():
         "click 20 30 left x3",
         "click 20 30\nclick 40 50",
         'say "not found"\nclick 20 30',
+        'say "Here is Search"\nclick 250 200',
+        'click 250 200\nsay "Here is Search"',
     ):
         assert asyncio.run(grounder(Stub("pixels", reply)).locate("Search", frame)) is None
 
