@@ -133,6 +133,8 @@ def test_open_note_does_not_claim_the_keyboard_after_a_later_click(monkeypatch):
         ("drive", {"via": "workspace", "open": "app", "opened_app": "Safari"}),  # Drive brings it forward
         ("background", {"via": "workspace", "open": "folder"}),  # a folder names no app for keys
         ("background", {"via": "workspace", "open": "url"}),
+        ("background", {"via": "workspace", "open": ["app"]}),
+        ("drive", {"via": "workspace", "open": {}, "opened_app": "Safari"}),
         ("background", {"via": "workspace"}),  # an older client that does not say what it opened
     ],
 )
