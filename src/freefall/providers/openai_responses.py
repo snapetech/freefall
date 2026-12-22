@@ -123,15 +123,18 @@ class OpenAIResponses:
                         "response.incomplete",
                         "response.refusal.done",
                     ):
-                        raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
+                        raise ProviderError(
+                            f"OpenAI Responses: {kind}" + _event_reason(event),
+                            code=(_event_error(event) or event).get("code"),
+                            in_stream=True,
+                        )
                 if not saw_event:
                     kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
                     raise ProviderError(f"{host} sent no stream events (reply type {kind})")
                 raise ProviderError("Responses stream ended prematurely")
 
 
-def _event_reason(event: dict) -> str:
-    """Return a scrubbed reason for a failed stream, or an empty string."""
+def _event_error(event: dict) -> dict:
     err = event.get("error")
     if not isinstance(err, dict):
         response = event.get("response")
@@ -144,7 +147,13 @@ def _event_reason(event: dict) -> str:
             err = {"message": message, "code": code}
         elif isinstance(code, str) and code.strip():
             err = {"message": code}
-    if not isinstance(err, dict):
+    return err if isinstance(err, dict) else {}
+
+
+def _event_reason(event: dict) -> str:
+    """Return a scrubbed reason for a failed stream, or an empty string."""
+    err = _event_error(event)
+    if not err:
         return ""
     text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)
     return f": {text}" if text else ""

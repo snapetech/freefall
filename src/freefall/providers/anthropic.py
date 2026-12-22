@@ -123,7 +123,8 @@ class AnthropicProvider:
             elif kind == "error":
                 error = ev.get("error")
                 detail = error.get("type") if isinstance(error, dict) else None
-                raise ProviderError(f"Anthropic error: {detail or 'unknown'}")
+                name = detail or "unknown"
+                raise ProviderError(f"Anthropic error: {name}", code=name, in_stream=True)
             elif kind == "message_stop":
                 self.empty_reply_note = note
                 self.timing.mark_done()

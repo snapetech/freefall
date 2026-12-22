@@ -133,7 +133,11 @@ class GeminiProvider:
                             status = "unknown"
                         status = redact_provider_text(status)[:200]
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        raise ProviderError(
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            code=err.get("code"),
+                            in_stream=True,
+                        )
                     feedback = ev.get("promptFeedback")
                     if isinstance(feedback, dict) and feedback.get("blockReason"):
                         raise ProviderError("Gemini blocked the prompt")

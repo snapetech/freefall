@@ -65,7 +65,14 @@ class ProviderError(RuntimeError):
     configured keys and token shapes (`freefall.redact`) as a backstop;
     adapters should still never put a key in it."""
 
-    def __init__(self, *args: object, status: int | None = None, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        *args: object,
+        status: int | None = None,
+        retry_after: float | None = None,
+        code: object = None,
+        in_stream: bool = False,
+    ) -> None:
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
@@ -73,13 +80,16 @@ class ProviderError(RuntimeError):
         # seconds, when there was one (blip_delay and next_step read them).
         self.status = status
         self.retry_after = retry_after
+        # The code of an error event inside a stream that began with HTTP 200.
+        self.code = code
+        self.in_stream = in_stream
 
 
 # A model blip: the server was busy or failed, or the connection did. Planning
 # the same turn once more usually works (fix for "a single network error ends
 # the task"). Anything else (a refused key, a bad request, a missing model) is
-# not retried.
-BLIP_STATUS = frozenset({500, 502, 503, 504})
+# not retried. 529 is Anthropic's "overloaded".
+BLIP_STATUS = frozenset({429, 500, 502, 503, 504, 529})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
 LIMIT_MAX_WAIT_S = 60.0
@@ -91,7 +101,9 @@ _NO_PICTURES = re.compile(
     r"at most 0 image|not a multimodal model|not support images(?=[.,;\"]|$)|image inputs are not supported",
     re.I,
 )
-_HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+# The adapters' own form for an HTTP error, "HTTP 503 from host: ...", at the
+# start of the message. A quoted status further on is not this reply's status.
+_HTTP_STATUS = re.compile(r"HTTP (\d{3}) from ")
 
 
 def reads_text_only(error: str) -> bool:
@@ -143,11 +155,17 @@ def _request_refusal(exc: BaseException) -> ProviderError | None:
 
 
 def _status(e: BaseException) -> int | None:
-    status = getattr(e, "status", None) if isinstance(e, ProviderError) else None
-    if status is None and isinstance(e, ProviderError):
-        m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
-        status = int(m.group(1)) if m else None
-    return status
+    if not isinstance(e, ProviderError):
+        return None
+    status = e.status
+    if status is not None:
+        return status
+    if e.in_stream:
+        # An error event inside a stream: its own code decides, and with no
+        # code it is not retried. Never an "HTTP 529" quoted by its message.
+        return stream_status(e.code)
+    m = _HTTP_STATUS.match(str(e))
+    return int(m.group(1)) if m else None
 
 
 def _network(e: BaseException) -> bool:
@@ -158,6 +176,35 @@ def _network(e: BaseException) -> bool:
     import httpx
 
     return isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
+
+
+# Anthropic can also say it is overloaded inside a stream that began with HTTP 200.
+_ANTHROPIC_OVERLOADED = "Anthropic error: overloaded_error"
+
+
+def _overloaded(e: BaseException) -> bool:
+    # Only that exact error; HTTP errors and other providers' messages still
+    # use their status or code.
+    return isinstance(e, ProviderError) and e.status is None and str(e) == _ANTHROPIC_OVERLOADED
+
+
+# What OpenAI and Anthropic call a server failure or request limit in a stream.
+STREAM_CODES = {
+    "server_error": 500,
+    "server_is_overloaded": 503,
+    "rate_limit_exceeded": 429,
+    "slow_down": 429,
+    "api_error": 500,
+    "timeout_error": 504,
+    "rate_limit_error": 429,
+}
+
+
+def stream_status(code: object) -> int | None:
+    """Translate known numeric or named in-stream errors to a retry status."""
+    if isinstance(code, str):
+        return STREAM_CODES.get(code)
+    return code if type(code) is int and code in BLIP_STATUS else None
 
 
 def _limit(e: BaseException) -> bool:
@@ -202,7 +249,7 @@ def blip_delay(exc: BaseException) -> float | None:
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
-        if _network(e):
+        if _network(e) or _overloaded(e):
             return BLIP_WAIT_S
     return None
 
@@ -288,7 +335,7 @@ def next_step(exc: BaseException) -> str | None:
             return "Today's limit for this model is used up. Pick another model or try again tomorrow."
         if _limit(e):
             return _limit_step(getattr(e, "retry_after", None) or 0.0)
-        if status in BLIP_STATUS:
+        if status in BLIP_STATUS or _overloaded(e):
             return "Try again in a minute or pick another model."
         if _refused_on_this_computer(e):
             return (
