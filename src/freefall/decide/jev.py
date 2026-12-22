@@ -7,12 +7,12 @@ POST /decisions), so one OpenRouter key covers planner and decider.
 
 import base64
 import json
-import os
 from time import perf_counter
 from uuid import uuid4
 
 import httpx
 
+from ..config import env_key
 from .structured import answers, levels, validate
 
 
@@ -60,7 +60,10 @@ class JevDecider:
         if not questions:
             return []
         validate(questions)
-        key = self.api_key or os.environ["OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"]
+        name = "OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"
+        key = self.api_key or env_key(name)
+        if not key:
+            raise RuntimeError(f"no key for the Jev checker (set {name})")
         start = perf_counter()
         evidence = {"text": text, "context": state or {}}
         body = {"model": self.model, "state": evidence, "questions": systemone_questions(questions)}

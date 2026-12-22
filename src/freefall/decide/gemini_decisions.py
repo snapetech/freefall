@@ -29,12 +29,12 @@ decider, like any other. Errors never echo the reply body, the URL or the key.
 from __future__ import annotations
 
 import json
-import os
 import re
 from time import perf_counter
 
 import httpx
 
+from ..config import env_key
 from ..providers._http import client
 from .base import MalformedDecision
 from .structured import answers, levels, validate
@@ -152,7 +152,7 @@ class GeminiDecider:
         for q in questions:
             if not _KEY.fullmatch(q.name):
                 raise ValueError("Gemini Decisions needs question names of 1 to 64 letters, digits, _ or -")
-        key = self.api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        key = self.api_key or env_key("GEMINI_API_KEY", "GOOGLE_API_KEY")
         if not key:
             raise RuntimeError("no Gemini API key (set GEMINI_API_KEY)")
         start = perf_counter()
