@@ -53,6 +53,62 @@ const _: () = {
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
 
+/// How long a press waits for a slow click; the brain gives a command 30 s.
+const CLICK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Presses a Windows Forms button with a posted click; None for anything else.
+/// Such a button answers UI Automation only when its click code is over. If that
+/// shows a dialog, the call waits for the dialog to close and UI Automation reads
+/// nothing of the app until then. The same click as a message leaves both free.
+/// A button that is off, or behind the dialog of its own window, is left to UI
+/// Automation, which refuses it; the message would press it.
+/// An error that says "click sent" must not lead to a second press: the brain
+/// stops the task at it.
+fn click_forms_button(live: &IUIAutomationElement) -> Option<Result<(), String>> {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_CLICK, GA_ROOT, GetAncestor, GetClassNameW, IsWindow, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW,
+        WM_NULL,
+    };
+    // SAFETY: a property read on a live element, a class name into our buffer,
+    // and messages without pointers to the element's own window.
+    unsafe {
+        let hwnd = live.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid())?;
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
+        let on = IsWindowEnabled(hwnd).as_bool() && IsWindowEnabled(GetAncestor(hwnd, GA_ROOT)).as_bool();
+        if !class.starts_with("windowsforms10.button.") || !on {
+            return None;
+        }
+        if let Err(e) = PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) {
+            return Some(Err(err("act")(e)));
+        }
+        // Until the app answers again, so the next picture shows what a slow
+        // click did; an open dialog answers at once. Twice, because an app that
+        // was busy answers the first before it gets to the click. No answer from
+        // a button that is gone is fine: the click closed its window.
+        let end = Instant::now() + CLICK_WAIT;
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(30));
+            let left = end.saturating_duration_since(Instant::now()).as_millis() as u32;
+            if SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, left.max(1), None).0 == 0 {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let s = CLICK_WAIT.as_secs();
+                    return Some(Err(format!(
+                        "click sent, effect unknown: the app has not answered for {s} seconds"
+                    )));
+                }
+                break;
+            }
+        }
+        Some(Ok(()))
+    }
+}
+
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
 }
@@ -282,6 +338,11 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        if matches!(act, UiaAct::Invoke | UiaAct::DefaultAction)
+            && let Some(clicked) = click_forms_button(&live)
+        {
+            return clicked.map(|()| act.via());
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

@@ -39,7 +39,7 @@ pub trait Transport {
 }
 
 /// Parse `ws://HOST:PORT/v1/session` and refuse anything that is not loopback.
-pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
+pub fn loopback_addrs(url: &str) -> Result<Vec<SocketAddr>, String> {
     let rest = url
         .strip_prefix("ws://")
         .ok_or("only ws:// to a local brain is supported")?;
@@ -57,11 +57,18 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
         .to_socket_addrs()
         .map_err(|e| format!("bad brain address: {e}"))?
         .collect();
-    let addr = addrs.first().copied().ok_or("bad brain address")?;
+    if addrs.is_empty() {
+        return Err("bad brain address".into());
+    }
     if !addrs.iter().all(|a| a.ip().is_loopback()) {
         return Err("the brain must be on this machine (loopback)".into());
     }
-    Ok(addr)
+    Ok(addrs)
+}
+
+/// The first address, for callers that only use one.
+pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
+    loopback_addrs(url).map(|addrs| addrs[0])
 }
 
 /// Chunks the reader thread may hand over before it waits for `recv` to catch

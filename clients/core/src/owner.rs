@@ -77,7 +77,12 @@ pub enum Listener {
 /// Probe `addr`: the connect within `timeout`, then the handshake and the
 /// close within `timeout` more, however much the program there sends.
 pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
-    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) else {
+    listener_with_connect_limit(addr, timeout, timeout)
+}
+
+/// Limit only the TCP connection. A peer that answers gets the usual handshake wait.
+pub fn listener_with_connect_limit(addr: SocketAddr, timeout: Duration, connect_limit: Duration) -> Listener {
+    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout.min(connect_limit)) else {
         return Listener::Nothing;
     };
     let deadline = Instant::now() + timeout;

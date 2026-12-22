@@ -117,6 +117,13 @@ for f in "$APPDIR"/python/lib/python3*/site-packages/*.dist-info/direct_url.json
   rm -f "$f"
   sed -i "\#^$(basename "$dist")/direct_url.json,#d" "$dist/RECORD"
 done
+# Byte-compile once here, as the DMG and the MSI do: the image is read-only,
+# so without this every start would compile the brain again and keep nothing.
+# unchecked-hash: valid whatever the file times are in the image. -s and -p:
+# no build folder in the .pyc files. -B and -f: the modules compileall imports
+# itself would otherwise be cached with full paths first and then skipped.
+"$APPDIR/python/bin/python3" -I -B -m compileall -f -q -j 0 --invalidation-mode unchecked-hash \
+  -s "$APPDIR/python" -p / "$APPDIR/python/lib"
 
 echo "5/6 no build machine paths in what we ship"
 SITE=$(echo "$APPDIR"/python/lib/python3*/site-packages)

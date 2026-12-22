@@ -328,7 +328,12 @@ def action_to_lines(
         text = data.get("text")
         if isinstance(text, str) and text:
             for idx in range(0, len(text), MAX_TYPE_CHARS):
-                lines.append(f"type {quote_arg(text[idx : idx + MAX_TYPE_CHARS])}")
+                chunk = text[idx : idx + MAX_TYPE_CHARS]
+                # quote_arg already emitted a newline for the previous chunk's trailing CR.
+                if idx and text[idx - 1] == "\r":
+                    chunk = chunk.removeprefix("\n")
+                if chunk:
+                    lines.append(f"type {quote_arg(chunk)}")
         if data.get("press_enter"):
             lines.append("press return")
         if not lines:

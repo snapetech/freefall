@@ -134,9 +134,11 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
     cmd
 }
 
+const LISTEN_WAIT: Duration = Duration::from_millis(300);
+
 /// Whether something accepts connections at `addr`.
 pub fn listening(addr: SocketAddr) -> bool {
-    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    TcpStream::connect_timeout(&addr, LISTEN_WAIT).is_ok()
 }
 
 /// A brain this client started. Dropping it stops the brain.
@@ -291,6 +293,44 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
     ensure_with(url, exe, wait, owner::from_env(url))
 }
 
+/// Only an unanswered address permits trying another address of the same URL.
+/// Keep the existing occupied-port policy and never adopt a neighbouring port.
+fn place_for_url(addrs: &[SocketAddr], probe: &dyn Fn(SocketAddr) -> owner::Listener) -> Result<Place, String> {
+    let (&first, rest) = addrs.split_first().ok_or("bad brain address")?;
+    if !addrs
+        .iter()
+        .all(|addr| addr.ip().is_loopback() && addr.port() == first.port())
+    {
+        return Err("expected loopback addresses for the same port".into());
+    }
+    let place = owner::place(first, probe)?;
+    if matches!(place, Place::Start { moved: None, .. })
+        && let Some(&other) = rest.iter().find(|&&addr| addr != first)
+        && probe(other) == owner::Listener::Freefall
+    {
+        return Ok(Place::Use(other));
+    }
+    Ok(place)
+}
+
+/// Keep the selected endpoint and the original launcher's proof requirement
+/// together, including a brain that answered only on the second check.
+fn use_existing(url: &str, addr: SocketAddr, launcher: Option<String>) -> Result<Ensured, String> {
+    let selected = owner::url(addr);
+    // The runner also checks the final URL. Do not silently inherit a
+    // launcher credential that did not match the original URL.
+    if launcher.is_none() && selected != url && owner::from_env(&selected).is_some() {
+        return Err(format!(
+            "Use --brain {selected} to verify the brain started by the launcher."
+        ));
+    }
+    Ok(Ensured {
+        started: None,
+        url: selected,
+        owner_token: launcher,
+    })
+}
+
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
     let unverified = || Ensured {
@@ -298,23 +338,26 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
         url: url.to_string(),
         owner_token: None,
     };
-    let addr = freefall_client_core::transport::loopback_addr(url)?;
+    let addrs = freefall_client_core::transport::loopback_addrs(url)?;
     // The launcher's brain, while it still listens. If it has gone (its
     // window was closed), start our own below with a fresh token, as when no
     // launcher was involved.
-    if let Some(token) = launcher
-        && listening(addr)
-    {
-        return Ok(Ensured {
-            owner_token: Some(token),
-            ..unverified()
-        });
+    if launcher.is_some() && listening(addrs[0]) {
+        return use_existing(url, addrs[0], launcher);
     }
     let Some(python) = bundled_python(exe) else {
         return Ok(unverified());
     };
-    match owner::place(addr, &|a| owner::listener(a, PROBE_WAIT))? {
-        Place::Use(_) => Ok(unverified()),
+    let probe = |addr: SocketAddr| {
+        // Preserve the first check and the existing neighbouring-port policy.
+        if addr == addrs[0] || addr.port() != addrs[0].port() {
+            owner::listener(addr, PROBE_WAIT)
+        } else {
+            owner::listener_with_connect_limit(addr, PROBE_WAIT, LISTEN_WAIT)
+        }
+    };
+    match place_for_url(&addrs, &probe)? {
+        Place::Use(addr) => use_existing(url, addr, launcher),
         Place::Start { addr, moved } => {
             if let Some(note) = moved {
                 eprintln!("{note}");
@@ -344,6 +387,83 @@ mod tests {
 
     fn free_addr() -> SocketAddr {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+    }
+
+    #[test]
+    fn a_second_answer_to_the_same_name_can_already_be_the_brain() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        for (first, other) in [(v4, v6), (v6, v4)] {
+            let called = std::cell::RefCell::new(Vec::new());
+            let place = place_for_url(&[first, first, other], &|addr| {
+                called.borrow_mut().push(addr);
+                if addr == other {
+                    owner::Listener::Freefall
+                } else {
+                    owner::Listener::Nothing
+                }
+            });
+            assert_eq!(place, Ok(Place::Use(other)));
+            assert_eq!(*called.borrow(), [first, other]);
+        }
+    }
+
+    #[test]
+    fn an_invalid_list_is_rejected_before_the_first_probe() {
+        let local: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.1:8765".parse().unwrap();
+        let other_port: SocketAddr = "[::1]:8766".parse().unwrap();
+        for addrs in [&[][..], &[local, remote], &[remote, local], &[local, other_port]] {
+            assert!(place_for_url(addrs, &|_| panic!("no probe expected")).is_err());
+        }
+    }
+
+    #[test]
+    fn a_reply_or_an_explicit_address_does_not_start_a_family_search() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        let unused = |addr| {
+            assert_eq!(addr, v4);
+            owner::Listener::Nothing
+        };
+        assert_eq!(
+            place_for_url(&[v4], &unused),
+            Ok(Place::Start { addr: v4, moved: None })
+        );
+        let p = place_for_url(&[v4, v6], &|addr| {
+            assert_ne!(addr, v6);
+            if addr == v4 {
+                owner::Listener::Other
+            } else {
+                owner::Listener::Nothing
+            }
+        })
+        .unwrap();
+        assert!(matches!(p, Place::Start { addr, moved: Some(_) } if addr.ip() == v4.ip() && addr.port() == 8766));
+    }
+
+    #[test]
+    fn choosing_a_numeric_address_keeps_the_launchers_proof_requirement() {
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        let asked = "ws://localhost:8765/v1/session";
+        let result = use_existing(asked, v6, Some("fixture".into())).unwrap();
+        assert!(result.started.is_none());
+        assert_eq!(result.url, "ws://[::1]:8765/v1/session");
+        assert_eq!(result.owner_token.as_deref(), Some("fixture"));
+    }
+
+    #[test]
+    fn an_idle_first_address_adds_at_most_one_more_check() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let other = SocketAddr::from(([127, 0, 0, 2], 8765));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        let seen = std::cell::RefCell::new(Vec::new());
+        let answer = place_for_url(&[v4, v4, other, v6], &|addr| {
+            seen.borrow_mut().push(addr);
+            owner::Listener::Nothing
+        });
+        assert_eq!(answer, Ok(Place::Start { addr: v4, moved: None }));
+        assert_eq!(*seen.borrow(), [v4, other]);
     }
 
     #[test]

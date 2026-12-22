@@ -30,6 +30,25 @@ _AUTH_SCHEMES = (
 # a few hundred characters by every caller, and a provider's whole error body
 # must not cost the brain seconds.
 MAX_SCAN = 64 * 1024
+# The window the patterns read is a little longer than what is kept, so a
+# secret that starts inside the limit and ends past it is read whole instead
+# of being cut in half and kept as plain text (GHSA-63v5-4m2x-25qh). Anything
+# longer than this and shorter than MAX_SCAN would still be cut, so a
+# configured value widens the window to its own length.
+_SCAN_OVERLAP = 4096
+
+
+def _cut_after_scrub(out: str) -> str:
+    """`out` cut to MAX_SCAN characters, backing up rather than cutting a
+    replacement in half: "[redact" in a log line looks like a bug and hides
+    that the value was scrubbed."""
+    if len(out) <= MAX_SCAN:
+        return out
+    cut = MAX_SCAN
+    start = out.rfind(MARK, 0, cut)
+    if start != -1 and start + len(MARK) > cut:
+        cut = start
+    return out[:cut]
 _TOKEN = re.compile(r"\S+")
 
 
@@ -179,13 +198,14 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     `extra` values, URL credentials and token shapes scrubbed."""
     if not text:
         return text
-    text = text[:MAX_SCAN]
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
     candidates = (*proxy_passwords(), *extra)
     values = sorted(
         {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
     )
+    window = MAX_SCAN + max([_SCAN_OVERLAP, *(len(v) for v in values)])
+    text = text[:window]
     for value in values:
         if value in text:
             text = text.replace(value, MARK)
@@ -193,7 +213,7 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
         text = _TOKEN.sub(_scrub_url_credentials, text)
     for pattern, repl in _PATTERNS:
         text = pattern.sub(repl, text)
-    return text
+    return _cut_after_scrub(text)
 
 
 # A run of key characters, or one with a "****" mask in it (a server echoing
@@ -271,7 +291,7 @@ def scrub_long_tokens(text: str) -> str:
     words, paths, hosts, model ids and UUIDs are left as they are."""
     if not text:
         return text
-    return _KEYISH_RUN.sub(_scrub_keyish, text[:MAX_SCAN])
+    return _cut_after_scrub(_KEYISH_RUN.sub(_scrub_keyish, text[: MAX_SCAN + _SCAN_OVERLAP]))
 
 
 def redact_provider_text(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
