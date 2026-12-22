@@ -19,8 +19,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GWL_STYLE,
-    GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW,
+    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_PARENT, GA_ROOT, GA_ROOTOWNER, GUITHREADINFO,
+    GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_CAPTION, WindowFromPoint,
 };
@@ -61,6 +61,19 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 /// foreground or clicked Store app without matching other Store apps.
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::owner_of(h).0 == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+}
+
+/// The window a wheel message for `h` goes to. In Edge, Chrome and Electron
+/// apps the page is a window inside the browser's, and a message posted there
+/// scrolls twice as far as the real wheel. One posted to the window around it
+/// scrolls once.
+fn wheel_window(h: HWND, target: TargetBinding) -> HWND {
+    if probe::class_name(h) != "Chrome_RenderWidgetHostHWND" {
+        return h;
+    }
+    // SAFETY: a plain query; null without a parent.
+    let around = unsafe { GetAncestor(h, GA_PARENT) };
+    if owned_by(around, target) { around } else { h }
 }
 
 /// The main window `h` belongs to: a control's or a dialog's, 0 when it is gone.
@@ -227,7 +240,7 @@ fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBindi
             Msg::Wheel { msg, x, y, delta } => {
                 let (h, screen) = window_at(x, y, target)?;
                 post(
-                    h,
+                    wheel_window(h, target),
                     msg,
                     ((delta as u16) as usize) << 16,
                     background::point_lparam(screen.x, screen.y),
@@ -591,6 +604,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_scroll_over_a_web_page_goes_to_the_window_around_it() {
+        let make_window = |class: PCWSTR, inside: Option<HWND>| {
+            let made = WNDCLASSW {
+                lpfnWndProc: Some(window),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let style = if inside.is_some() {
+                windows::Win32::UI::WindowsAndMessaging::WS_CHILD
+            } else {
+                WS_POPUP
+            };
+            // SAFETY: static class names and a procedure owned by this test process.
+            unsafe {
+                assert_ne!(RegisterClassW(&made), 0);
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    made.lpszClassName,
+                    w!(""),
+                    style,
+                    0,
+                    0,
+                    9,
+                    9,
+                    inside,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let pid = std::process::id();
+        let mine = TargetBinding {
+            pid,
+            start_time: probe::start_time(pid).unwrap(),
+        };
+        let browser = make_window(w!("Chrome_WidgetWin_1"), None);
+        let page = make_window(w!("Chrome_RenderWidgetHostHWND"), Some(browser));
+        let list = make_window(w!("FreefallList"), Some(browser));
+        assert_eq!(wheel_window(page, mine), browser);
+        assert_eq!(wheel_window(browser, mine), browser);
+        assert_eq!(wheel_window(list, mine), list);
+        // A page inside another program's window is not the target's.
+        let other = TargetBinding { pid: 1, ..mine };
+        assert_eq!(wheel_window(page, other), page);
+        // SAFETY: this test owns the parent window and its child windows.
+        unsafe { DestroyWindow(browser) }.unwrap();
     }
 
     unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
