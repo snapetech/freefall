@@ -13,6 +13,10 @@ on:
 # Scorecard's result signing allows nothing at the top level but permissions.
 permissions: {}
 
+concurrency:
+  group: check-scorecard-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+
 jobs:
   scorecard:
     name: scorecard

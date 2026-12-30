@@ -29,6 +29,7 @@ jobs:
       security-events: write  # upload results to code scanning
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           - { language: python, os: ubuntu-latest, build-mode: none }
